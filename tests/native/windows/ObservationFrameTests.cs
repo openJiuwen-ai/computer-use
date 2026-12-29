@@ -105,6 +105,62 @@ namespace ComputerUse.Windows
             }
         }
 
+        static void UnchangedRows()
+        {
+            var frames = new NativeObservationFrames();
+            var row = Wire.Obj("id", "root", "payload", new string('x', 180000) + "变🟢");
+            string previous = null;
+            for (int i = 1; i <= 3; i++)
+            {
+                var graph = Wire.Obj("session", "s", "roots", new[] { "root" },
+                    "nodes", new object[] { row }, "timestamp", i);
+                var envelope = Wire.Obj("id", i, "result", graph);
+                // Size the full public reply before replacing the row with a worker reference.
+                var fullReply = Wire.Json(envelope);
+                long fullUtf16Bytes = (long)fullReply.Length * sizeof(char);
+                if (i > 1) graph["nodes"] = new object[] { 0 };
+                var publication = frames.Accept(graph, i, i, i - 1);
+                if (Wire.Json(envelope) != fullReply)
+                    throw new Exception("The worker reference did not restore the complete graph.");
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var wireReply = publication.Reply(envelope);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                if (i > 1 && allocated >= fullUtf16Bytes)
+                    throw new Exception("An unchanged frame rebuilt a complete UTF-16 observation.");
+                var delivered = i == 1 ? wireReply : Restore(wireReply, previous, i - 1);
+                if (delivered != fullReply) throw new Exception("A reused byte span changed the public frame.");
+                previous = delivered;
+            }
+        }
+
+        static void MaterializedRows()
+        {
+            var frames = new NativeObservationFrames();
+            var rows = Enumerable.Range(0, 12).Select(i => Wire.Obj("id", "n" + i,
+                "properties", new object[] { Wire.Obj("property", 3), Wire.Obj("value", "编\n辑🟢" + i),
+                                             Wire.Obj("value", i / 3.0) })).ToArray();
+            var graph = Parse(Wire.Json(Wire.Obj("session", "s", "roots", new[] { "n0" }, "nodes", rows)));
+            var envelope = Wire.Obj("id", 1, "result", graph);
+            var expected = Wire.Json(envelope);
+            System.Web.Script.Serialization.JavaScriptSerializer.SerializedNodes = 0;
+            var publication = frames.Accept(graph, 2, 1, 0);
+            if (System.Web.Script.Serialization.JavaScriptSerializer.SerializedNodes != 0)
+                throw new Exception("New rows should share an encoder instead of serializing each complete node.");
+            if (publication.Reply(envelope) != expected)
+                throw new Exception("Materialized rows changed the bytes of the public frame.");
+            graph["nodes"] = new object[] { "invalid" };
+            try
+            {
+                frames.Accept(graph, 3, 2, 0);
+                throw new Exception("Invalid rows cannot be accepted as JSON scalars.");
+            }
+            catch (Failure failure)
+            {
+                if (failure.Code != "invalid_request") throw;
+            }
+        }
+
         internal static void Run()
         {
             var sample = Parse("{\"values\":[1,1.5,true,false,null,\"ok\"]}");
@@ -112,6 +168,8 @@ namespace ComputerUse.Windows
             if (!values.SequenceEqual(new object[] { 1, 1.5, true, false, null, "ok" }))
                 throw new Exception("Portable frame decoding must preserve JSON scalar types.");
             WholeWindow();
+            UnchangedRows();
+            MaterializedRows();
             Query(0);
             Query(9007199254740991L);
             foreach (var invalid in new object[] { -1, 9007199254740992L, 3.2, true, "1", null })

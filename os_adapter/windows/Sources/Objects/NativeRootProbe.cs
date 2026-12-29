@@ -40,6 +40,70 @@ namespace ComputerUse.Windows
             thread.Start();
         }
 
+        // Reuse the worker's MTA. Only the COM call runs here, never the
+        // request's cache, store, traversal or error handling.
+        internal Leaf FirstChild(UiaElement element, Request request, double until)
+        {
+            if (blocked)
+                return null;
+            var completion = new TaskCompletionSource<UiaElement>();
+            work.Add(() =>
+            {
+                try { completion.SetResult(UiaClient.FirstChild(element)); }
+                catch (Exception error) { completion.SetException(error); }
+            });
+            return new Leaf(this, completion.Task, request, until);
+        }
+
+        // The provider cannot be interrupted safely. Stop waiting at the
+        // original observation boundary and retire the worker after reply.
+        internal sealed class Leaf : IDisposable
+        {
+            readonly NativeRootProbe worker;
+            readonly Task<UiaElement> task;
+            readonly Request request;
+            readonly double until;
+
+            internal Leaf(NativeRootProbe worker, Task<UiaElement> task, Request request, double until)
+            {
+                this.worker = worker;
+                this.task = task;
+                this.request = request;
+                this.until = until;
+            }
+
+            internal UiaElement Read()
+            {
+                if (!WaitForProbe(task, request, until))
+                    throw new NativeFieldUnavailable("timeout", "UIA first-child probe exceeded the observation budget");
+                return task.GetAwaiter().GetResult();
+            }
+
+            public void Dispose()
+            {
+                // Field collection may fail before Read. Never join a stalled
+                // provider in cleanup or overwrite the original exception.
+                if (!task.IsCompleted)
+                    worker.blocked = true;
+            }
+        }
+
+        static bool WaitForProbe(Task task, Request request, double until)
+        {
+            request.Check();
+            if (task.IsCompleted)
+                return true;
+            until = Math.Min(until, request.Deadline);
+            Task[] tasks = { task };
+            while (!task.IsCompleted && Wire.Now < until)
+            {
+                // Wake on completion, and check cancellation during a stall.
+                Task.WaitAny(tasks, Math.Min(10, Math.Max(1, (int)Math.Ceiling(until - Wire.Now))));
+                request.Check();
+            }
+            return task.IsCompleted;
+        }
+
         internal sealed class Root
         {
             internal UiaElement Element;
@@ -115,22 +179,13 @@ namespace ComputerUse.Windows
             double until = Math.Min(request.Deadline, Wire.Now + 1000);
             try
             {
-                while (!completion.Task.IsCompleted && Wire.Now < until)
-                {
-                    request.Check();
-                    Thread.Sleep(10);
-                }
-
-                request.Check();
+                return WaitForProbe(completion.Task, request, until)
+                           ? completion.Task.GetAwaiter().GetResult() : null;
             }
-            catch
+            finally
             {
                 blocked = !completion.Task.IsCompleted;
-                throw;
             }
-
-            blocked = !completion.Task.IsCompleted;
-            return blocked ? null : completion.Task.GetAwaiter().GetResult();
         }
     }
 }

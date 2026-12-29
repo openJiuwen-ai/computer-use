@@ -129,14 +129,17 @@ class FrameStream:
         if self._validate is not None:
             self._validate()
 
-    def _wait(self, timeout, *, after=None, confirmed_after=None):
+    def _wait(self, timeout, *, after=None, confirmed_after=None, utc_floor=None):
         if not math.isfinite(timeout):
             raise local_failure("timeout must be finite")
         # Native marks may use QPC on Python versions whose event loop uses GetTickCount64.
         started_ns = frame_clock_ns()
         started = time.monotonic()
         deadline = started + max(0.0, timeout)
-        confirm = self._confirm if confirmed_after is not None else None
+        # The desktop's wall-clock barrier can predate this read. Use QPC
+        # only to request an additional sample if no qualifying frame arrives.
+        checkpoint = started_ns if utc_floor is not None else confirmed_after
+        confirm = self._confirm if checkpoint is not None else None
         confirm_at = started + 0.025
         retry = False
         while True:
@@ -152,7 +155,7 @@ class FrameStream:
                             raise RuntimeError("frame geometry changed")
                         self._ring, self._renderer = self._renew(self._ring, deadline)
                         self._seen, after = 0, None
-                    slot = self._ring.latest(after=after, confirmed_after=confirmed_after)
+                    slot = self._ring.latest(after=after, confirmed_after=confirmed_after, utc_floor=utc_floor)
                     self._check()
                 except (RuntimeError, OSError, ValueError) as error:
                     raise local_failure(str(error), "observation_unavailable") from error
@@ -166,7 +169,7 @@ class FrameStream:
             if confirm is not None and now >= confirm_at and remaining > 0.04:
                 # Always check the ring first. An idle producer can request
                 # one retry within this wait, using the original checkpoint.
-                delay = confirm(confirmed_after, deadline)
+                delay = confirm(checkpoint, deadline)
                 if retry or delay is None:
                     confirm = None
                 else:

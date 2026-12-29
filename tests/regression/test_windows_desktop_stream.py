@@ -45,6 +45,14 @@ def test_wgc_checkpoint_can_request_a_sample_between_scheduled_frames():
         assert after.frame_id.partition(":")[0] == first.frame_id.partition(":")[0]
         qpc_age = (time.perf_counter_ns() - after.confirmed_monotonic_ns) / 1e9
         assert abs(time.time() - after.confirmed_at - qpc_age) < 0.05
+        # Alternate another checkpoint with frame delivery. A stale pool
+        # wakeup must neither satisfy the mark nor swallow the next request.
+        for _ in range(4):
+            mark = stream.checkpoint()
+            frame = stream.latest(confirmed_after=mark, timeout=0.75)
+            assert frame.confirmed_monotonic_ns >= mark
+            assert len(frame.pixels) == 4 * frame.width * frame.height
+            assert frame.frame_id.partition(":")[0] == first.frame_id.partition(":")[0]
 
 
 def test_desktop_screen_copy_publishes_fresh_full_monitor_pixels_on_the_original_ring():

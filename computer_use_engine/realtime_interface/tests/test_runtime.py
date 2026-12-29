@@ -65,7 +65,7 @@ def rig(mode="hybrid", **options):
     elif mode != "ax":
         clients.append(camera)
     reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
-    window = SimpleNamespace(app_is_foreground=True, app_id=7)
+    window = SimpleNamespace(app_is_foreground=True, app_id=7, window_ref=1, title="A")
     reader.list_windows.return_value.windows = (window,)
     reader.app.return_value.read.return_value.text = "Window 1\nTree: full\n0 button Test"
     camera.watch.return_value.latest.side_effect = latest
@@ -534,13 +534,165 @@ class HybridTests(unittest.TestCase):
             self.assertIsNone(rt.execute('select "ABC"', frame=partial).dispatch_ns)
             self.assertEqual(element.select_text.call_count, 1)
 
+    def test_windows_rebuilt_tree_encodes_once_without_a_cache_candidate(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            reader.app.return_value.read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            latest = camera.watch.return_value.latest
+            latest.reset_mock()
+            rt.observe(after=first, timeout=2)
+            self.assertEqual(latest.call_count, 1)
+
+    def test_windows_post_input_recheck_keeps_latest_bindings_for_identical_text(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            newest = captured("A", native=25)
+            read = reader.app.return_value.read
+            updated = threading.Event()
+
+            def sample(**_kwargs):
+                if read.call_count == 3:
+                    updated.set()
+                    return newest
+                return captured("A")
+
+            def current_frame(**_kwargs):
+                return pixels(3 if updated.is_set() else 2)
+
+            read.side_effect = sample
+            first = rt.observe(timeout=2)
+            receipt = rt.execute("key enter", frame=first)
+            camera.watch.return_value.latest.side_effect = current_frame
+            second = rt.observe(after=receipt, timeout=2)
+            self.assertEqual(read.call_count, 3)
+            self.assertIs(second._capture, newest)  # pylint: disable=protected-access
+            self.assertEqual(second.image.frame.frame_id, "3")
+
+    def test_windows_encodes_during_render_only_after_live_uia_reply(self):
+        from computer_use.interaction.read.acquisition.facts import tree_cache
+
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            live = threading.Event()
+            encoded = threading.Event()
+            reader.app.return_value.read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            camera.watch.return_value.latest.reset_mock()
+
+            def read(**_kwargs):
+                live.set()
+                scope = SimpleNamespace(request=SimpleNamespace(scope_kind="window"))
+                profile = SimpleNamespace(scope=scope, options={"visible_only": True})
+                tree_cache.record_batch(None, SimpleNamespace(profile=profile, reply=None))
+                self.assertTrue(encoded.wait(1))
+                return captured("A")
+
+            def frame(**_kwargs):
+                self.assertTrue(live.is_set())
+                image = pixels(7)
+                encoded.set()
+                return image
+
+            reader.app.return_value.read.side_effect = read
+            camera.watch.return_value.latest.side_effect = frame
+            second = rt.observe(after=first, timeout=2)
+            self.assertEqual(second.image.frame.frame_id, "7")
+            self.assertEqual(camera.watch.return_value.latest.call_count, 1)
+
+            def another_batch(**kwargs):
+                result = read(**kwargs)
+                tree_cache.record_batch(None, SimpleNamespace(profile=SimpleNamespace(
+                    scope=SimpleNamespace(request=SimpleNamespace(scope_kind="element"))
+                )))
+                return result
+
+            def batch_frame(**kwargs):
+                return pixels(8) if encoded.is_set() else frame(**kwargs)
+
+            # A later acquisition makes that early frame insufficient,
+            # even if both renderings have the same text.
+            encoded.clear()
+            reader.app.return_value.read.side_effect = another_batch
+            camera.watch.return_value.latest.side_effect = batch_frame
+            self.assertEqual(rt.observe(after=second, timeout=2).image.frame.frame_id, "8")
+
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
+    def test_windows_discards_speculative_image_after_same_text_full_walk(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            # A provider can move controls without changing the printable text.
+            reader.app.return_value.read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            older = [pixels(10)]
+
+            def next_frame(**_kwargs):
+                return older.pop() if older else pixels(11)
+
+            camera.watch.return_value.latest.side_effect = next_frame
+            second = rt.observe(after=first, timeout=2)
+            self.assertEqual(second.image.frame.frame_id, "11")
+
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
+    def test_windows_reconfirms_same_text_after_a_foreground_change(self):
+        from computer_use.interaction.read.acquisition.facts import tree_cache
+
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            epochs = []
+
+            def same_text(**_kwargs):
+                epochs.append(tree_cache.desktop_epoch())
+                return captured("A")
+
+            read = reader.app.return_value.read
+            read.side_effect = same_text
+            window, = reader.list_windows.return_value.windows
+            window.window_ref, window.title = 4, "first"
+            first = rt.observe(timeout=2)
+            second = rt.observe(after=first, timeout=2)
+            self.assertIsNotNone(epochs[0])
+            self.assertIs(epochs[0], epochs[1])
+            for name, value in (("window_ref", 5), ("title", "second")):
+                with self.subTest(name=name):
+                    setattr(window, name, value)
+                    frames = iter((pixels(10), None))
+
+                    def next_frame(it=frames, **_kwargs):
+                        return next(it) or pixels(11)
+
+                    camera.watch.return_value.latest.side_effect = next_frame
+                    second = rt.observe(after=second, timeout=2)
+                    self.assertEqual(second.image.frame.frame_id, "11")
+                    self.assertIsNot(epochs[-1], epochs[-2])
+
+    @patch(MODULE + ".desktop.tree_cache.desktop_candidate", lambda _: True)
+    def test_windows_overlaps_an_idle_pair_and_reconfirms_a_changed_tree(self):
+        with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
+            read = reader.app.return_value.read
+            read.return_value = captured("A")
+            first = rt.observe(timeout=2)
+            started = threading.Event()
+            older = pixels(10)
+
+            def change(**_kwargs):
+                self.assertTrue(started.wait(1))
+                return captured("B")
+
+            def frame(**_kwargs):
+                if not started.is_set():
+                    started.set()
+                    return older
+                return pixels(11)
+
+            read.side_effect = change
+            camera.watch.return_value.latest.side_effect = frame
+            second = rt.observe(after=first, timeout=2)
+            self.assertEqual(second.state()["tree"], "B")
+            self.assertEqual(second.image.frame.frame_id, "11")
+
     def test_windows_active_hwnd_overrides_first_sibling(self):
         from computer_use.identity import FrozenRecord
         from computer_use.session.window_catalogue import retain_foreground_window
 
         with rig(interval=None) as (rt, _, reader, _), rt:
             windows = [
-                FrozenRecord({"app_is_foreground": True, "app_id": 7, "window_ref": i})
+                FrozenRecord({"app_is_foreground": True, "app_id": 7, "window_ref": i, "title": "A"})
                 for i in (3, 6)
             ]
             retain_foreground_window(windows[1])

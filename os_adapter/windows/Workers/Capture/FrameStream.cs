@@ -7,6 +7,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
+using System.Threading.Tasks;
 using Windows.Graphics.Capture;
 using Windows.Graphics.DirectX;
 using Windows.Graphics.Imaging;
@@ -48,6 +49,32 @@ namespace ComputerUse.Windows
             finally
             {
                 Marshal.Release(pointer);
+            }
+        }
+
+        // A checkpoint can arrive between draining the pool and waiting.
+        // Keep that wakeup without making a callback touch the pool or ring.
+        sealed class FrameWake
+        {
+            readonly object gate = new object();
+            bool ready;
+
+            internal void Signal()
+            {
+                lock (gate)
+                {
+                    ready = true;
+                    Monitor.Pulse(gate);
+                }
+            }
+
+            internal void Wait(int milliseconds)
+            {
+                lock (gate)
+                {
+                    if (!ready) Monitor.Wait(gate, milliseconds);
+                    ready = false;
+                }
             }
         }
 
@@ -117,6 +144,7 @@ namespace ComputerUse.Windows
                 long bytes = HeaderSize + (long)slotBytes * slots;
                 int stopped = 0;
                 long requested = 0;
+                var wake = new FrameWake();
                 var waiter = new Thread(() =>
                 {
                     try
@@ -128,11 +156,14 @@ namespace ComputerUse.Windows
                             // Only this thread posts checkpoints. A retry from a slower
                             // reader must not replace a newer request awaiting capture.
                             if (mark > Interlocked.Read(ref requested))
+                            {
                                 Interlocked.Exchange(ref requested, mark);
+                                wake.Signal();
+                            }
                         }
                     }
                     catch (System.IO.IOException) { } // Parent pipe closed.
-                    finally { Interlocked.Exchange(ref stopped, 1); }
+                    finally { Interlocked.Exchange(ref stopped, 1); wake.Signal(); }
                 });
                 waiter.IsBackground = true;
                 waiter.Start();
@@ -153,6 +184,7 @@ namespace ComputerUse.Windows
                 using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), format, 2, size))
                 using (var session = pool.CreateCaptureSession(item))
                 {
+                    pool.FrameArrived += (sender, args) => wake.Signal();
                     StartFrames(session);
                     // A blocked WGC startup can outlive termination of this process.
                     // Leave the subscription name free for the replacement producer.
@@ -182,7 +214,8 @@ namespace ComputerUse.Windows
                         long now = Stopwatch.GetTimestamp();
                         if (now < next && mark <= last)
                         {
-                            Thread.Sleep(1);
+                            int left = (int)Math.Ceiling(1000.0 * (next - now) / Stopwatch.Frequency);
+                            wake.Wait(Math.Min(15, left));
                             continue;
                         }
                         // WGC may stop producing entirely on a static display.
@@ -199,7 +232,7 @@ namespace ComputerUse.Windows
                         {
                             if (frame == null)
                             {
-                                Thread.Sleep(1);
+                                wake.Wait(15);
                                 continue;
                             }
                             if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
@@ -382,6 +415,8 @@ namespace ComputerUse.Windows
         static Direct3D11CaptureFrame Sample(
             Direct3D11CaptureFramePool pool, GraphicsCaptureSession session, long checkpoint)
         {
+            var wake = new FrameWake();
+            pool.FrameArrived += (sender, args) => wake.Signal();
             StartFrames(session);
             var timer = Stopwatch.StartNew();
             while (timer.ElapsedMilliseconds < 120)
@@ -392,7 +427,7 @@ namespace ComputerUse.Windows
                     if (frame.SystemRelativeTime.Ticks * 100 >= checkpoint) return frame;
                     frame.Dispose();
                 }
-                Thread.Sleep(2);
+                wake.Wait(15);
             }
             return null;
         }
@@ -404,10 +439,28 @@ namespace ComputerUse.Windows
             void GetBuffer(out IntPtr data, out uint capacity);
         }
 
-        static void ReadPixels(Direct3D11CaptureFrame frame, byte[] pixels, int x, int y, int stride, int height)
+        static SoftwareBitmap Readback(Direct3D11CaptureFrame frame)
         {
             var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied);
-            using (var bitmap = PreviewResult(copy, Stopwatch.StartNew()))
+            try
+            {
+                // A polling sleep can cost an entire scheduler tick even
+                // when GPU readback finished in a fraction of that time.
+                var completion = new TaskCompletionSource<bool>();
+                copy.Completed = (work, status) => completion.TrySetResult(true);
+                if (!completion.Task.Wait(2000))
+                {
+                    copy.Cancel();
+                    throw new TimeoutException("frame readback timed out");
+                }
+                return copy.GetResults();
+            }
+            finally { copy.Close(); }
+        }
+
+        static void ReadPixels(Direct3D11CaptureFrame frame, byte[] pixels, int x, int y, int stride, int height)
+        {
+            using (var bitmap = Readback(frame))
             using (var buffer = bitmap.LockBuffer(BitmapBufferAccessMode.Read))
             using (var reference = buffer.CreateReference())
             {

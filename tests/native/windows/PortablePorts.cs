@@ -11,9 +11,12 @@ namespace System.Web.Script.Serialization
         public int MaxJsonLength { get; set; }
         public int RecursionLimit { get; set; }
         [System.ThreadStatic] internal static int Serializations;
+        [System.ThreadStatic] internal static int SerializedNodes;
         public string Serialize(object value)
         {
             Serializations++;
+            var node = value as System.Collections.Generic.Dictionary<string, object>;
+            if (node != null && node.ContainsKey("id") && node.ContainsKey("properties")) SerializedNodes++;
             return System.Text.Json.JsonSerializer.Serialize(value);
         }
         public object DeserializeObject(string value)

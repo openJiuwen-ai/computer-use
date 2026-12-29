@@ -66,11 +66,14 @@ namespace ComputerUse.Windows
             internal object[] Rows;
             internal string[] Fragments;
             internal byte[] Data;
+            internal int Size;
+            internal ArraySegment<byte>[] Spans;
             internal readonly Dictionary<string, ArraySegment<byte>> Ranges =
                 new Dictionary<string, ArraySegment<byte>>();
         }
 
         Frame last;
+        byte[] spare;
 
         internal static string Scope(Dictionary<string, object> graph)
         {
@@ -103,7 +106,9 @@ namespace ComputerUse.Windows
             var rows = Wire.Array(graph["nodes"]);
             var fragments = new string[rows.Length];
             var next = new Frame { Rows = rows, Fragments = fragments, Scope = scope, WorkerId = workerId, PublicId = publicId };
+            next.Spans = new ArraySegment<byte>[rows.Length];
             var used = new HashSet<int>();
+            NativeObservationGraph.RowEncoder encoder = null;
             for (int i = 0; i < rows.Length; i++)
             {
                 if (rows[i] is int)
@@ -113,36 +118,70 @@ namespace ComputerUse.Windows
                         throw new Failure("observation_unavailable", "invalid worker observation reference");
                     rows[i] = prior.Rows[index];
                     fragments[i] = prior.Fragments[index];
+                    next.Spans[i] = prior.Spans[index];
                 }
                 else
-                    fragments[i] = Wire.Json(Wire.Object(rows[i]));
+                {
+                    if (encoder == null) encoder = new NativeObservationGraph.RowEncoder();
+                    fragments[i] = encoder.Encode(Wire.Object(rows[i]));
+                }
             }
             graph["nodes"] = rows;
             return new NativeObservationGraph.Publication(graph, fragments,
-                (line, first) => Publish(line, first, next, prior, (string)graph["session"]));
+                (prefix, suffix) => Publish(prefix, suffix, next, prior, (string)graph["session"]));
         }
 
-        string Publish(string line, int first, Frame next, Frame prior, string session)
+        string Publish(string prefix, string suffix, Frame next, Frame prior, string session)
         {
-            if (line.Length > Limit) return line;
-            int size = Encoding.UTF8.GetByteCount(line);
-            if (size < Minimum || size > Limit) return line;
-            next.Data = Encoding.UTF8.GetBytes(line);
-            int offset = Encoding.UTF8.GetByteCount(line.Substring(0, first));
+            // Validated references already name exact UTF-8 bytes. Assemble
+            // a delta without materializing a second full UTF-16 JSON line.
+            var utf8 = Encoding.UTF8;
+            int offset = utf8.GetByteCount(prefix);
+            int size = offset + utf8.GetByteCount(suffix) + Math.Max(0, next.Rows.Length - 1);
+            for (int i = 0; i < next.Rows.Length; i++)
+                size += next.Spans[i].Array != null ? next.Spans[i].Count : utf8.GetByteCount(next.Fragments[i]);
+            if (size < Minimum || size > Limit) return null;
+            // A changing title or text token should not allocate a new large
+            // array every frame. Only Size bytes belong to the response.
+            next.Size = size;
+            next.Data = spare != null && spare.Length >= size ? spare : new byte[(size + 65535) & ~65535];
+            spare = null;
+            utf8.GetBytes(prefix, 0, prefix.Length, next.Data, 0);
             var patch = new Patch();
             for (int i = 0; i < next.Rows.Length; i++)
             {
+                if (i != 0) next.Data[offset++] = (byte)',';
                 var id = Wire.Str(Wire.Object(next.Rows[i]), "id");
-                int length = Encoding.UTF8.GetByteCount(next.Fragments[i]);
-                var range = new ArraySegment<byte>(next.Data, offset, length);
-                next.Ranges.Add(id, range);
-                ArraySegment<byte> source;
-                if (prior != null && prior.Ranges.TryGetValue(id, out source))
-                    patch.Match(range, source);
-                offset += length + 1;
+                var retained = next.Spans[i];
+                int length;
+                if (retained.Array != null)
+                {
+                    length = retained.Count;
+                    Buffer.BlockCopy(retained.Array, retained.Offset, next.Data, offset, length);
+                    patch.Copy(offset, retained.Offset, length);
+                }
+                else
+                {
+                    string fragment = next.Fragments[i];
+                    length = utf8.GetBytes(fragment, 0, fragment.Length, next.Data, offset);
+                    ArraySegment<byte> source;
+                    if (prior != null && prior.Ranges.TryGetValue(id, out source))
+                        patch.Match(new ArraySegment<byte>(next.Data, offset, length), source);
+                }
+                next.Spans[i] = new ArraySegment<byte>(next.Data, offset, length);
+                next.Ranges.Add(id, next.Spans[i]);
+                offset += length;
+            }
+            utf8.GetBytes(suffix, 0, suffix.Length, next.Data, offset);
+            // Recycle only the discarded storage. The previous observation
+            // has no live content after matching all spans.
+            if (prior != null)
+            {
+                spare = prior.Data;
+                Array.Clear(spare, 0, spare.Length);
             }
             last = next;
-            return prior == null ? line : patch.Encode(prior.PublicId, next, session) ?? line;
+            return prior == null ? null : patch.Encode(prior.PublicId, next, session);
         }
 
         // Text ranges get fresh tokens even if the rest of the control is
@@ -153,7 +192,7 @@ namespace ComputerUse.Windows
             readonly List<int[]> copies = new List<int[]>();
             int cursor, saved;
 
-            void Copy(int current, int source, int length)
+            internal void Copy(int current, int source, int length)
             {
                 if (length < 64 || copies.Count >= MaxCopies) return;
                 copies.Add(new[] { current - cursor, source, length });
@@ -176,7 +215,7 @@ namespace ComputerUse.Windows
 
             internal string Encode(long basis, Frame next, string session)
             {
-                int size = next.Data.Length;
+                int size = next.Size;
                 if (saved < size / 2) return null;
                 using (var literal = new MemoryStream(size - saved))
                 {

@@ -42,7 +42,8 @@ namespace ComputerUse.Windows
         {
             get {
                 return ReadCapabilities.Concat(writer == null ? new string[0] : writer.Capabilities)
-                    .Concat(reader is INativeReadEventBackend ? new[] { "nativeReadEvents" } : new string[0])
+                    .Concat(reader is INativeReadEventBackend
+                        ? new[] { "nativeReadEvents", "nativeReadChangePollV1" } : new string[0])
                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
                     .Concat(new[] { "nativeFrameStreamV1", "nativeDesktopFrameQpcV1" })

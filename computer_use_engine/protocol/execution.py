@@ -620,7 +620,11 @@ _inspect_queries = {
             length=number(integer=True, min=2, max=16_384),
         )
     ),
-    "readChange": obj(dict(kind=enum("readChange"), after=identity, timeoutMs=number(integer=True, min=1, max=400))),
+    "readChange": obj({
+        "kind": enum("readChange"),
+        "after": identity,
+        "timeoutMs": number(integer=True, min=0, max=400),
+    }),
 }
 
 

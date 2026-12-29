@@ -493,6 +493,43 @@ async def test_captured_text_budget_counts_astral_characters_and_lone_surrogates
 
 
 @pytest.mark.anyio
+async def test_only_negotiated_windows_foreground_trees_prime_the_subscription():
+    from computer_use.native.queries import foreground_tree
+
+    target = Binding("session", None, None, None)
+    query = {"kind": "surfaces", "application": "application"}
+    for features in (("nativeDirectory",), ("nativeDirectory", "nativeReadChangePollV1")):
+        port = app_port({**surfaces(), "platform": "windows"}, platform="windows", capabilities=features)
+        await port.directory("read", target, query, 500)
+        assert port.connection.request.await_args.args[1]["query"] == query
+        with foreground_tree():
+            await port.directory("read", target, query, 500)
+            sent = port.connection.request.await_args.args[1]["query"]
+            assert (sent.get("profile") == "foreground") == ("nativeReadChangePollV1" in features)
+            image = dict(query, includeAccessibility=False)
+            await port.directory("read", target, image, 500)
+            assert port.connection.request.await_args.args[1]["query"] == image
+
+
+@pytest.mark.anyio
+async def test_window_event_snapshot_requires_negotiated_poll_support():
+    reply = {
+        "kind": "readChange", "session": "session", "surface": "surface", "after": "v1",
+        "reason": "timeout", "events": [], "elapsedMs": 0,
+    }
+    target = Binding("session", "instance", "window", "surface", "root")
+    legacy = app_port(reply, platform="windows", capabilities=("nativeReadEvents",))
+    with pytest.raises(ValueError):
+        await legacy.wait_for_change("read", target, "v1", 0, 500)
+    legacy.connection.request.assert_not_called()
+    port = app_port(reply, platform="windows", capabilities=("nativeReadEvents", "nativeReadChangePollV1"))
+    assert await port.wait_for_change("read", target, "v1", 0, 500) == reply
+    _, parameters, options = port.connection.request.await_args.args
+    assert parameters["query"] == {"kind": "readChange", "after": "v1", "timeoutMs": 0}
+    assert options == {"timeoutMs": 500}
+
+
+@pytest.mark.anyio
 async def test_window_event_wait_rejects_capture_scope_before_send_and_drift_after_receive():
     reply = {
         "kind": "readChange",

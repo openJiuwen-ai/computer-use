@@ -19,7 +19,7 @@ from computer_use.interaction.read.acquisition.facts.model import (
 from computer_use.interaction.read.acquisition.facts.passes import collect_native_facts
 from computer_use.native.contracts import Binding
 from computer_use.native.lifecycle import OperationLease
-from computer_use.native.queries import write_result_observation
+from computer_use.native.queries import foreground_tree, write_result_observation
 
 ROOT = Binding("session", "app", "window", "surface", "root")
 
@@ -166,6 +166,55 @@ def test_explicit_element_reads_and_short_budgets_never_probe(port):
         changed = replace(profile.scope, request=replace(request, read=lease))
         assert collect(port, replace(profile, scope=changed)).reply is not first.reply
     port.wait_for_change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("port", ["windows"], indirect=True)
+@pytest.mark.parametrize("root_lease", [True, False])
+def test_desktop_window_root_checks_subscription_in_one_input_epoch(port, root_lease):
+    profile = plan()
+    request = profile.scope.request
+    request = replace(request, read=replace(request.read, target=ROOT) if root_lease else request.read, node=None)
+    scope = replace(profile.scope, request=request)
+    visible = FactProfile(scope, ["Name"], 40, {"visible_only": True, "strict_window": True})
+    epoch = object()
+    # Older drivers do not observe all the state needed for a desktop poll.
+    with tree_cache.desktop_observation(epoch):
+        assert collect(port, visible).reply is not collect(port, visible).reply
+    port.capabilities.add("nativeReadChangePollV1")
+    with tree_cache.desktop_observation(epoch) as initial:
+        first = collect(port, visible)
+        assert not initial.verified
+        assert initial.sampled_at is not None
+        assert tree_cache.desktop_candidate(epoch)
+        assert not tree_cache.desktop_candidate(object())
+    with tree_cache.desktop_observation(epoch) as live:
+        tree_cache.record_batch(None, first)
+        assert live.sampled_at is not None and not live.verified
+    with foreground_tree(), tree_cache.desktop_observation(epoch) as sample:
+        assert collect(port, visible).reply is first.reply
+        assert sample.verified
+        assert sample.sampled_at is None
+        port.wait_for_change.assert_awaited_once_with("lease", ROOT, "subscription:1", 0, 100)
+        # An element detail or a non-foreground read is not a window sample.
+        detail = replace(scope, request=replace(request, scope_kind=None))
+        for other in (replace(visible, scope=detail), replace(visible, options={})):
+            assert collect(port, other).reply is not collect(port, other).reply
+        assert not sample.verified
+    with tree_cache.desktop_observation(epoch) as invalidated:
+        port.wait_for_change.return_value = {"reason": "event", "events": ["selection"]}
+        changed = collect(port, visible)
+        assert changed.reply is not first.reply
+        assert not invalidated.verified
+        assert invalidated.sampled_at is not None
+        collect(port, visible)
+        assert invalidated.sampled_at is None
+        port.wait_for_change.return_value = {"reason": "timeout", "events": []}
+    with tree_cache.desktop_observation(object()):
+        assert collect(port, visible).reply is not changed.reply
+        assert tree_cache.stats()["entries"] == 1
+        assert not tree_cache.desktop_candidate(epoch)
+    if root_lease:
+        assert collect(port, visible).reply is not collect(port, visible).reply
 
 
 def test_directory_generation_takes_precedence_over_window_capability(port):
