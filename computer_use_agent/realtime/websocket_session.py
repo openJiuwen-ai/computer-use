@@ -16,6 +16,11 @@ from .diagnostics import ServiceError
 from .session import FunctionCall, Response
 
 
+def _reject_redirect(error):
+    # Return the handshake error so the client never forwards credentials to another endpoint.
+    return error
+
+
 def _function(item):
     args = json.loads(item["arguments"])
     call_id, name = item["call_id"], item["name"]
@@ -97,13 +102,16 @@ class WebSocketSession(ABC):
         # Websocket DEBUG traces include headers and media payloads.
         logger = logging.getLogger(__name__ + ".transport")
         logger.setLevel(logging.WARNING)
-        self._ws = await connect(
+        connection = connect(
             self.url,
             logger=logger,
-            additional_headers={"Authorization": f"Bearer {self._key}"},
+            additional_headers={"Authorization": f"Bearer {self._key}"} if self._key else {},
             open_timeout=self._timeout,
             compression=None,
         )
+        if hasattr(connection, "process_redirect"):
+            connection.process_redirect = _reject_redirect
+        self._ws = await connection
         try:
             await self._wait("session.created")
             await self._send("session.update", session=self._options)

@@ -50,9 +50,18 @@ def test_rebuild_does_not_reuse_a_different_electron_version(tmp_path):
 def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_path):
     import pytest
 
+    from scripts.desktop_ui import copy_ui
+
     monkeypatch.setenv("JIUWEN_CUA_DESKTOP_ROOT", str(tmp_path))
     monkeypatch.setattr(desktop_build, "_prepare", lambda: pytest.fail("npm"))
     monkeypatch.setattr(desktop_build, "panel_executable", lambda: pytest.fail("swiftc"))
+    source = tmp_path / "desktop"
+    (source / "dist").mkdir(parents=True)
+    for name in ("dist/main.js", "index.html", "dropdown.html", "package.json", "panel.css"):
+        (source / name).touch()
+    copy_ui(source, tmp_path / "ui")
+    dropdown = tmp_path / "ui/dropdown.html"
+    assert dropdown.is_file()
     for platform, executable in [
         ("win32", "electron/electron.exe"),
         ("darwin", "Electron.app/Contents/MacOS/Electron"),
@@ -60,14 +69,7 @@ def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_pat
         monkeypatch.setattr(desktop_build.sys, "platform", platform)
         with pytest.raises(desktop_build.DesktopBuildError):
             desktop_build.desktop_command()
-        for name in (
-            "ui/package.json",
-            "ui/dist/main.js",
-            "ui/index.html",
-            "ui/panel.css",
-            "Panel.app/Contents/MacOS/JiuwenCUA",
-            executable,
-        ):
+        for name in ("Panel.app/Contents/MacOS/JiuwenCUA", executable):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -76,6 +78,10 @@ def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_pat
         assert "--native" in command
         if platform == "darwin":
             assert str(tmp_path / "Panel.app") in command
+        dropdown.unlink()
+        with pytest.raises(desktop_build.DesktopBuildError):
+            desktop_build.desktop_command()
+        dropdown.touch()
 
 
 def test_swiftpm_build_and_product_path_share_the_packaging_architecture(tmp_path, monkeypatch):

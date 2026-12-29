@@ -35,6 +35,7 @@ class DashScopeRealtime(WebSocketSession):
         *,
         workspace_id: str,
         api_key: str,
+        endpoint: str | None = None,
         model: str = DEFAULT_MODEL,
         region: str = "cn-beijing",
         instructions: str = "",
@@ -42,16 +43,17 @@ class DashScopeRealtime(WebSocketSession):
         tools: tuple[ToolSpec, ...] = (),
         timeout: float = 30,
     ):
-        if not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", workspace_id):
+        if not endpoint and not re.fullmatch(r"[a-zA-Z0-9-]{1,63}", workspace_id):
             raise ValueError("Set a valid DASHSCOPE_WORKSPACE_ID")
         if region not in ("cn-beijing", "ap-southeast-1"):
             raise ValueError("Unsupported DashScope region")
-        if not api_key.strip() or "\n" in api_key or "\r" in api_key:
+        if (not endpoint and not api_key.strip()) or any(c in api_key for c in "\r\n"):
             raise ValueError("Set DASHSCOPE_API_KEY")
         if not model.strip():
             raise ValueError("A model is required")
         query = urlencode({"model": model})
-        url = f"wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime?{query}"
+        base = endpoint or f"wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime"
+        url = f"{base}?{query}"
         self._guidance = ("", None)
         self._spacing = 0
         self._typed = text is not None

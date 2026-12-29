@@ -8,6 +8,7 @@
     <script defer src="dist/renderer-state.js"></script>
     <script defer src="dist/renderer-view.js"></script>
     <script defer src="dist/renderer-debug.js"></script>
+    <script defer src="dist/renderer-models.js"></script>
     <script defer src="dist/renderer.js"></script>
   </head>
   <body>
@@ -15,25 +16,73 @@
       <section class="panel">
         <div id="passive" role="status"></div>
         <header class="head"></header>
+        <section id="modelSettings" hidden aria-labelledby="modelTitle">
+          <div class="row modelHeading">
+            <h2 id="modelTitle" class="grow"></h2>
+            <button data-act="cancelModel" id="cancelModel">返回</button>
+          </div>
+          <fieldset id="modelForm" hidden>
+            <div class="modelColumns">
+              <label>服务商
+                <select id="provider">
+                  <option value="custom">自定义</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="dashscope">百炼</option>
+                </select>
+              </label>
+              <label>协议
+                <select id="protocol">
+                  <option value="chat_completions">Chat Completions</option>
+                  <option value="responses">Responses</option>
+                  <option value="realtime">Realtime</option>
+                </select>
+              </label>
+            </div>
+            <div class="modelColumns" id="workspaceFields" hidden>
+              <label>地域
+                <select id="region">
+                  <option value="cn-beijing">北京</option>
+                  <option value="ap-southeast-1">新加坡</option>
+                </select>
+              </label>
+              <label>工作空间 ID
+                <input id="workspaceId" autocomplete="off" spellcheck="false" maxlength="63"
+                  placeholder="填写后自动生成地址">
+              </label>
+            </div>
+            <label>服务地址 · Base URL
+              <input id="baseUrl" type="url" autocomplete="off" spellcheck="false" maxlength="2048"
+                placeholder="https://example.com/v1" required>
+            </label>
+            <label>模型名
+              <input id="modelName" autocomplete="off" spellcheck="false" maxlength="512"
+                placeholder="支持图片与流式输出的模型 ID" required>
+            </label>
+            <label>别名（选填）
+              <input id="modelLabel" autocomplete="off" maxlength="128" placeholder="默认使用模型名">
+            </label>
+            <div>
+              <div class="row">
+                <label for="apiKey" class="grow">API Key</label>
+                <label id="clearKeyLabel" hidden><input type="checkbox" id="clearKey">清除已存密钥</label>
+              </div>
+              <input id="apiKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
+            </div>
+            <p class="modelNote" id="modelHint"></p>
+            <div class="row modelActions">
+              <button data-act="testModel">测试连接</button>
+              <button data-act="saveModel" class="primary">保存并使用</button>
+            </div>
+          </fieldset>
+          <fieldset id="modelList" hidden>
+            <div id="modelRows"></div>
+            <button data-act="addModel" class="primary">添加模型</button>
+          </fieldset>
+          <div id="modelStatus" role="status"></div>
+        </section>
         <div id="environment"></div>
         <div id="issue" role="alert"></div>
-        <section id="credentials" hidden>
-          <label for="provider">桌面助手模型</label>
-          <select id="provider"></select>
-          <div id="customFields" hidden>
-            <label for="baseUrl">服务地址（Base URL）</label>
-            <input id="baseUrl" type="url" autocomplete="off" maxlength="2048" spellcheck="false" placeholder="https://example.org/v1">
-            <label for="customModel">模型 ID</label>
-            <input id="customModel" autocomplete="off" maxlength="512" spellcheck="false" placeholder="支持图片和流式输出的模型">
-          </div>
-          <label for="apiKey">API Key</label>
-          <input id="apiKey" type="password" autocomplete="off" maxlength="4096" spellcheck="false">
-          <p class="note">连接信息和 API Key 将明文保存到本机配置文件。助手可操作全局键鼠，并向所选模型发送指令、截图和无障碍信息。</p>
-          <div class="row">
-            <button id="cancelKey" data-act="cancelKey">取消</button>
-            <button id="applyKey" data-act="applyKey">开启新会话</button>
-          </div>
-        </section>
         <div id="scope"></div>
         <div id="content">
           <div id="miniClose"></div>

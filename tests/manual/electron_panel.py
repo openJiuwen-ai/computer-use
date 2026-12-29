@@ -4,6 +4,7 @@
 import asyncio
 import json
 import runpy
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +43,9 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
 
     def window(**options):
         executable, root, *flags = command(**options)
+        # Replay voice events in the renderer. Native warmup can resize the
+        # window or menu midway through a theme switch on a cold model cache.
+        flags = [flag for flag in flags if flag in ("--dev", "--realtime")]
         return [executable, str(Path(__file__).with_suffix(".cjs").resolve()), root, str(report), *flags]
 
     def delay(delta):
@@ -51,9 +55,12 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
     server.on_delta = delay
     monkeypatch.setattr(live, "desktop_command", window)
     monkeypatch.setattr(live, "build", lambda settings, *, workspace: build(settings, workspace=tmp_path))
-    monkeypatch.setattr(
-        live, "_driver_permissions", lambda guide: {"input": True, "screenCapture": True, "accessibility": True}
+    permissions = (
+        {"ready": True, "desktopState": "available"}
+        if sys.platform == "win32"
+        else {"input": True, "screenCapture": True, "accessibility": True}
     )
+    monkeypatch.setattr(live, "_driver_permissions", lambda guide: permissions)
     settings = {
         "api_key": "test-only",
         "api_base": server.api_base,
@@ -68,7 +75,11 @@ def test_electron_panel(dev, tmp_path, monkeypatch):
         assert result.get("stop") and result.get("newSession"), result
         assert len(server.requests) == 4
         if result["transparent"]:
-            for suffix in (".png", "-folded.png"):
+            suffixes = [".png", "-folded.png"]
+            if sys.platform in {"darwin", "win32"}:
+                for theme in ("light", "dark"):
+                    suffixes.extend([f"-{theme}.png", f"-{theme}-folded.png", f"-{theme}-dropdown.png"])
+            for suffix in suffixes:
                 with Image.open(str(report) + suffix) as snapshot:
                     alpha = snapshot.getchannel("A")
                     for x in (0, alpha.width - 1):

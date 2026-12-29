@@ -26,17 +26,18 @@ class OpenAIRealtime(WebSocketSession):
         self,
         *,
         api_key: str,
+        endpoint: str | None = None,
         model: str = DEFAULT_MODEL,
         instructions: str = "",
         text: str | None = None,
         tools: tuple[ToolSpec, ...] = (),
         timeout: float = 30,
     ):
-        if not api_key or not all((api_key.isascii(), api_key.isprintable(), " " not in api_key)):
+        if (not endpoint and not api_key) or not all((api_key.isascii(), api_key.isprintable(), " " not in api_key)):
             raise ValueError("Set OPENAI_REALTIME_API_KEY")
         if not model.strip():
             raise ValueError("A model is required")
-        url = "wss://api.openai.com/v1/realtime?" + urlencode({"model": model})
+        url = (endpoint or "wss://api.openai.com/v1/realtime") + "?" + urlencode({"model": model})
         options = {
             "type": "realtime",
             "output_modalities": ["text"],

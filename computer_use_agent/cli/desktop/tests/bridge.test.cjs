@@ -3,6 +3,49 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge } = require("../dist/bridge.js");
 
+test("a failed model startup releases early input and allows repair", () => {
+  const host = [], view = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native() {}, releaseFocus() {},
+  }, false);
+  bridge.command({ action: "submit", text: "early text" });
+  bridge.host({ type: "status", configured: false, configError: "invalid model" });
+  assert.equal(view.at(-2).type, "error");
+  assert.equal(view.at(-2).id, view[0].id);
+  assert.equal(view.at(-2).restoreDraft, true);
+  bridge.command({ action: "save_model", request: "repair", modelId: "work" });
+  assert.equal(host.at(-1).action, "save_model");
+});
+
+test("model management keeps credentials on the private host pipe and only save replaces the session", () => {
+  const host = [], view = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  }, false);
+  const draft = {
+    modelId: "", label: "My model", baseUrl: "https://example.invalid/v1", model: "example",
+    protocol: "responses", apiKey: "private-key", clearKey: false,
+  };
+  bridge.command({ action: "test_model", request: "test", ...draft, hidden: "ignored" });
+  assert.deepEqual(host.at(-1), { action: "test_model", request: "test", ...draft, generation: undefined });
+  bridge.host({ type: "model_result", success: true, request: "test" });
+  assert.equal(view.at(-1).type, "model_result");
+  bridge.command({ action: "save_model", request: "save", ...draft });
+  assert.equal(host.at(-1).apiKey, draft.apiKey);
+  bridge.host({ type: "mode", request: "save", success: true, generation: "next", mode: "normal" });
+  for (const action of ["default_model", "delete_model"]) {
+    bridge.command({ action, request: action, modelId: "one", apiKey: "ignored" });
+    assert.deepEqual(host.at(-1), { action, request: action, modelId: "one", generation: "next" });
+    bridge.host({ type: "model_result", success: true, request: action, generation: "next" });
+  }
+  bridge.command({ action: "submit", text: "after" });
+  assert.equal(host.at(-1).generation, "next");
+  bridge.command({ action: "test_model", request: "busy", ...draft });
+  assert.equal(view.at(-1).success, false);
+  assert.equal(view.at(-1).type, "model_result");
+  assert(!JSON.stringify([view, native]).includes(draft.apiKey));
+});
+
 function windowsPort(t) {
   const { EventEmitter } = require("node:events");
   const { PassThrough } = require("node:stream");
@@ -244,6 +287,24 @@ test("a multi-frame tool result reaches the developer view only once", () => {
     view.filter((m) => m.type === "trace"),
     [{ ...frame, text: "大回执" }],
   );
+});
+
+test("desktop permission checks go only to the host and survive a session change", () => {
+  const host = [], native = [], view = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), native: m => native.push(m), view: m => view.push(m), releaseFocus() {},
+  }, false);
+  bridge.command({ action: "new_session", request: "switch" });
+  bridge.host({ type: "session", request: "switch", success: true, generation: "next" });
+  for (const action of ["check_permissions", "open_permission_guide"]) {
+    const request = "request-" + action;
+    bridge.command({ action, request });
+    assert.deepEqual(host.at(-1), { action, request });
+    const response = { type: "permissions", request, accessibility: true, input: true, screenCapture: false };
+    bridge.host(response);
+    assert.deepEqual(view.at(-1), response);
+  }
+  assert.deepEqual(native, []);
 });
 
 test("an unavailable voice helper turns the microphone off", async () => {
@@ -924,14 +985,27 @@ test("recording requires an explicit new desktop conversation, never a renderer-
   assert.ok(!mic.host.some(m => m.diagnostics));
 });
 
+test("the managed desktop assistant keeps diagnostics available after model setup", () => {
+  const host = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view() {}, native() {}, releaseFocus() {},
+  }, false);
+  bridge.host({ type: "status", asyncAgent: true, manageModels: true, configured: false });
+  bridge.command({ action: "save_model", request: "save", modelId: "", apiKey: "new" });
+  assert.deepEqual(host.map(msg => msg.action), ["save_model"]);
+  bridge.host({ type: "mode", request: "save", success: true, asyncAgent: true, manageModels: true, generation: "a" });
+  bridge.command({ action: "new_session", request: "record", diagnostics: true });
+  assert.equal(host.at(-1).diagnostics, true);
+});
+
 test("custom model connection settings travel only to the desktop host", () => {
   const host = [], view = [];
   const bridge = new Bridge({
     host: m => host.push(m), view: m => view.push(m), native() {}, releaseFocus() {},
   }, false);
-  bridge.host({ type: "status", asyncAgent: true, configured: false });
-  const custom = { action: "configure_model", modelId: "custom", apiKey: "custom-key", request: "apply",
-    baseUrl: "https://example.org/v1", model: "lab/vlm" };
+  bridge.host({ type: "status", asyncAgent: true, manageModels: true, configured: false });
+  const custom = { action: "save_model", modelId: "", apiKey: "custom-key", request: "apply",
+    baseUrl: "https://example.org/v1", model: "lab/vlm", protocol: "chat_completions" };
   bridge.command({ ...custom, unrelated: true });
   assert.deepEqual(host, [{ ...custom, generation: undefined }]);
   assert.doesNotMatch(JSON.stringify(view), /custom-key|example\.org/);
@@ -942,11 +1016,11 @@ test("the desktop agent keeps the API key out of commands, UI events and native 
   const bridge = new Bridge({
     host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
   }, false);
-  bridge.host({ type: "status", asyncAgent: true, configured: false });
-  bridge.command({ action: "configure_model", modelId: "bailian", apiKey: "bad key", request: "invalid" });
+  bridge.host({ type: "status", asyncAgent: true, manageModels: true, configured: false });
+  bridge.command({ action: "save_model", modelId: "bailian", apiKey: "bad key", request: "invalid" });
   assert.equal(host.pop().request, "invalid");
   bridge.host({ type: "mode", request: "invalid", success: false });
-  const setup = { action: "configure_model", modelId: "bailian", apiKey: "only-host", request: "init" };
+  const setup = { action: "save_model", modelId: "bailian", apiKey: "only-host", request: "init" };
   bridge.command(setup);
   assert.deepEqual(host, [{ ...setup, generation: undefined }]);
   bridge.host({ type: "mode", asyncAgent: true, request: "init", success: true, generation: "new", mode: "normal" });
