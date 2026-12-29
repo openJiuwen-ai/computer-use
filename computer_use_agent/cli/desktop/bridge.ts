@@ -39,8 +39,6 @@ export class Bridge {
   private recordings = new Map<string, LocalCapture>();
   private queuedText = "";
   private waiting = false;
-  private grants: Frame = {};
-  private local: Frame = {};
   private opening?: Promise<void>;
   private realtime: boolean;
   private asyncAgent = false;
@@ -208,7 +206,6 @@ export class Bridge {
         break;
       case "check_permissions":
       case "open_permission_guide":
-        this.ports.native({ action: "permissions" });
         this.ports.host({ action, request });
         break;
       case "switch_mode":
@@ -385,12 +382,6 @@ export class Bridge {
       this.downloading = false;
       this.ports.view({ type: "voice_model", downloading: false, error: "听写模型准备中断，请重新开麦。" });
     }
-    if (msg.type === "ready" && !this.windows) this.ports.native({ action: "permissions" });
-    if (msg.type === "permissions") {
-      this.local = { microphone: msg.microphone };
-      if (this.grants.type) this.ports.view({ ...this.grants, ...this.local, request: undefined });
-      return;
-    }
     if (!this.realtime) {
       if (msg.type === "unavailable") {
         for (const recording of this.recordings.values()) {
@@ -463,11 +454,7 @@ export class Bridge {
       if (this.parts.length) msg = { ...msg, text: this.parts.join("") + msg.text };
     }
     this.parts = [];
-    if (msg.type === "permissions") {
-      this.grants = msg;
-      this.ports.view({ ...msg, ...this.local });
-      return;
-    }
+    if (msg.type === "permissions") return this.ports.view(msg);
     if (msg.type === "mode" || msg.type === "session") {
       if (!this.switching || msg.request !== this.switching) return;
       this.switching = undefined;

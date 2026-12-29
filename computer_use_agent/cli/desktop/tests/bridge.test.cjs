@@ -246,6 +246,24 @@ test("a multi-frame tool result reaches the developer view only once", () => {
   );
 });
 
+test("desktop permission checks go only to the host and survive a session change", () => {
+  const host = [], native = [], view = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), native: m => native.push(m), view: m => view.push(m), releaseFocus() {},
+  }, false);
+  bridge.command({ action: "new_session", request: "switch" });
+  bridge.host({ type: "session", request: "switch", success: true, generation: "next" });
+  for (const action of ["check_permissions", "open_permission_guide"]) {
+    const request = "request-" + action;
+    bridge.command({ action, request });
+    assert.deepEqual(host.at(-1), { action, request });
+    const response = { type: "permissions", request, accessibility: true, input: true, screenCapture: false };
+    bridge.host(response);
+    assert.deepEqual(view.at(-1), response);
+  }
+  assert.deepEqual(native, []);
+});
+
 test("an unavailable voice helper turns the microphone off", async () => {
   const { bridge, view } = setup();
   await bridge.native({ type: "unavailable" });

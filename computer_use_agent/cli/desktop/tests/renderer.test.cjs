@@ -6,9 +6,12 @@ const { test } = require("node:test");
 const vm = require("node:vm");
 
 function panel(dev = true, voice = false, windows = false) {
+  let platform = "Linux x86_64";
+  if (windows) platform = "Win32";
+  else if (voice) platform = "MacIntel";
   const context = vm.createContext({
     window: { panel: { dev, voice, windows } },
-    navigator: { platform: windows ? "Win32" : "MacIntel" },
+    navigator: { platform },
     performance,
     editor: { value: "" },
   });
@@ -38,6 +41,22 @@ test("diagnostics show recording scope and privacy before opt-in and export only
   assert.match(popup(), /导出本会话 ZIP/);
   configure({type:"mode", asyncAgent:true, configured:true});
   assert.doesNotMatch(popup(), /导出本会话/);
+});
+
+test("desktop assistant keeps diagnostics reachable alongside native menus in both views", () => {
+  for (const windows of [false, true]) {
+    for (const dev of [false, true]) {
+      const { configure, environment, popup, ui } = panel(dev, true, windows);
+      configure({ type: "status", asyncAgent: true, configured: true });
+      ui.menu = "commands";
+      assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms", "diagnostics"]);
+      if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
+      ui.menu = "diagnostics";
+      assert.match(popup(), /开启并新建会话/);
+      ui.menu = "model";
+      assert.match(popup(), /模型与 API Key/);
+    }
+  }
 });
 
 test("live timing shares follow the active call and freeze when it ends", () => {
@@ -109,6 +128,42 @@ test("missing boundaries never become completed durations", () => {
   assert.doesNotMatch(debugView(), /进行中/);
 });
 
+test("macOS counts only the two desktop grants in the guide, even with the microphone denied", () => {
+  for (const dev of [false, true]) {
+    const { settings, ui, popup, environment } = panel(dev, true);
+    settings.permissions = { accessibility: true, input: true, screenCapture: true, microphone: false };
+    ui.menu = "perms";
+    const html = popup();
+    assert.match(html, /辅助功能.*已授权.*屏幕录制.*已授权.*打开授权引导/s);
+    assert.doesNotMatch(html, /键鼠输入|麦克风|语音权限/);
+    assert.match(environment(), /权限 2\/2/);
+    ui.menu = "commands";
+    assert.doesNotMatch(popup(), /需授权/);
+  }
+});
+
+test("macOS reports limited event posting under Accessibility without counting it twice", () => {
+  const { settings, ui, popup, environment } = panel(true, true);
+  ui.menu = "perms";
+  settings.permissions = { accessibility: true, input: false, screenCapture: true };
+  assert.match(popup(), /辅助功能.*无法模拟点击和按键/s);
+  assert.match(environment(), /辅助功能受限/);
+  settings.permissions.accessibility = false;
+  assert.match(environment(), /缺少辅助功能/);
+  assert.doesNotMatch(environment(), /等 2 项/);
+  settings.permissions = { accessibility: true, screenCapture: true };
+  assert.match(environment(), /权限未知/);
+});
+
+test("Linux continues to show input availability separately from accessibility", () => {
+  const { settings, ui, popup, environment } = panel();
+  settings.permissions = { ready: true, accessibility: true, input: false, screenCapture: true };
+  ui.menu = "perms";
+  assert.match(popup(), /键鼠输入.*未授权/s);
+  assert.match(environment(), /缺少键鼠输入/);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
 test("Windows offers both microphone modes without macOS permissions", () => {
   const ui = panel(false, true, true);
   ui.configure({ mode: "normal" });
@@ -122,18 +177,80 @@ test("Windows offers both microphone modes without macOS permissions", () => {
   assert.match(ui.inputControls(), /开启麦克风/);
 });
 
-test("close follows other controls only on Windows in both views", () => {
+function actions(html) {
+  return Array.from(html.matchAll(/data-act="([^"]+)"/g), (match) => match[1]);
+}
+
+test("macOS release puts New Session immediately before More and keeps only three menu commands", () => {
+  const { heading, ui, popup } = panel(false, true);
+  assert.deepEqual(actions(heading), ["close", "new", "commands"]);
+  assert.match(heading, /data-act="new"[^>]*aria-label="新会话"/);
+  ui.menu = "commands";
+  assert.deepEqual(actions(popup()), ["fold", "model", "perms"]);
+  assert.doesNotMatch(popup(), /新会话|语音与隐私/);
+});
+
+test("macOS developer header exposes New Session and Fold directly, keeping the three contextual menus", () => {
+  const { heading, environment, developerTask, PanelTask, setTask, ui, popup } = panel(true, true);
+  assert.match(heading, />DEV</);
+  assert.deepEqual(actions(heading), ["close", "new", "fold"]);
+  assert.match(heading, /data-act="fold"[^>]*aria-label="收为状态条"/);
+  assert.deepEqual(actions(environment()), ["model", "perms"]);
+  const task = new PanelTask("1", { kind: "text", text: "打开日历" });
+  setTask(task);
+  task.receive({ type: "done", outcome: "completed", text: "已打开" });
+  assert.deepEqual(actions(developerTask()), ["result"]);
+  for (const menu of ["commands", "prefs"]) {
+    ui.menu = menu;
+    assert.equal(popup(), "");
+  }
+});
+
+test("macOS and Windows developer status strips omit Close and keep task controls", () => {
+  for (const windows of [false, true]) {
+    const { developerStrip, PanelTask, setTask, ui } = panel(true, true, windows);
+    ui.folded = true;
+    assert.deepEqual(actions(developerStrip()), ["mic", "fold"]);
+    setTask(new PanelTask("1", { kind: "text", text: "打开日历" }));
+    assert.deepEqual(actions(developerStrip()), ["mic", "stop", "fold"]);
+    assert.match(developerStrip(), /data-clock/);
+  }
+});
+
+test("Windows puts New Session in the header and keeps Close on the right", () => {
   for (const dev of [false, true]) {
-    for (const [voice, windows] of [
-      [true, false],
-      [false, false],
-      [false, true],
-    ]) {
-      const { heading, developerStrip } = panel(dev, voice, windows);
-      const actions = (html) => Array.from(html.matchAll(/data-act="([^"]+)"/g), (m) => m[1]);
-      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
-      if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
+    for (const voice of [false, true]) {
+      const { heading } = panel(dev, voice, true);
+      assert.deepEqual(actions(heading), ["new", dev ? "fold" : "commands", "close"]);
     }
+  }
+});
+
+test("Windows removes privacy settings and only offers More in the release view", () => {
+  for (const dev of [false, true]) {
+    const { ui, popup } = panel(dev, true, true);
+    ui.menu = "commands";
+    assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms"]);
+    ui.menu = "prefs";
+    assert.equal(popup(), "");
+  }
+});
+
+test("Windows permissions keep desktop readiness and microphone guidance", () => {
+  const { settings, ui, popup } = panel(false, true, true);
+  settings.permissions = { ready: true, desktopState: "active" };
+  ui.menu = "perms";
+  assert.match(popup(), /桌面.*就绪.*桌面状态.*active.*Windows 麦克风隐私设置/s);
+  assert.doesNotMatch(popup(), /打开授权引导/);
+});
+
+test("Linux retains More, privacy and a left-side Close in both views", () => {
+  for (const dev of [false, true]) {
+    const { heading, developerStrip, ui, popup } = panel(dev);
+    assert.deepEqual(actions(heading), ["close", "commands"]);
+    if (dev) assert.equal(actions(developerStrip())[0], "close");
+    ui.menu = "commands";
+    assert.match(popup(), /data-act="new".*data-act="prefs"/s);
   }
 });
 
@@ -537,13 +654,13 @@ test("release puts device and configuration errors in More alongside permission 
   }
 });
 
-test("release explains unavailable session actions in the menu only while blocked", () => {
-  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true);
-  ui.menu = "commands";
+test("Windows release explains session restrictions in the model menu while blocked", () => {
+  const { PanelTask, ui, popup, voiceState, setTask } = panel(false, true, true);
+  ui.menu = "model";
   const task = new PanelTask("1", { kind: "voice" });
   setTask(task);
   voiceState.active = true;
-  assert.match(popup(), /data-act="new"[^>]*disabled[^]*请先停止并关麦/);
+  assert.match(popup(), /请先停止并关麦/);
   task.receive({ type: "done", outcome: "completed" });
   assert.match(popup(), /请先关麦/);
   voiceState.active = false;

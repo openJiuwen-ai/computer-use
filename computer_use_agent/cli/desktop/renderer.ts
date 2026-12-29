@@ -7,6 +7,8 @@ const baseUrl = document.querySelector<HTMLInputElement>("#baseUrl")!;
 const customModel = document.querySelector<HTMLInputElement>("#customModel")!;
 const rootPanel = document.querySelector<HTMLElement>(".panel")!;
 const headerBar = document.querySelector("header")!;
+headerBar.innerHTML = heading;
+const newSessionButton = headerBar.querySelector<HTMLButtonElement>("[data-act=new]");
 const element = (id: string) => document.getElementById(id)!;
 const toast = element("toast");
 let toastTimer = 0;
@@ -71,8 +73,9 @@ function tick() {
     });
   }
 }
+const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
-  const width = dev ? 424 : ui.folded && !passive ? 246 : bridge.windows ? 380 : 300;
+  const width = ui.folded && !passive && !dev && !macOrWindows ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
   if (!passive && !element("editor").hidden) {
     editor.style.height = "21px";
@@ -88,6 +91,35 @@ function fitWindow() {
   if (lastSize !== size) bridge.resize(width, height);
   lastSize = size;
 }
+let dropdown: import("./dropdown").Dropdown | undefined;
+let menuOpener = "";
+function renderMenu() {
+  const html = popup();
+  if (!bridge.dropdown) return update(element("menu"), html);
+  // Permissions can open directly from the panel or as a submenu of More.
+  const selector = "[data-act=commands], [data-act=model], [data-act=perms], [data-act=result], [data-act=diagnostics]";
+  let trigger: HTMLElement | undefined;
+  for (const button of rootPanel.querySelectorAll<HTMLElement>(selector)) {
+    const expanded = !!html && button.dataset.act === menuOpener;
+    button.setAttribute("aria-haspopup", button.dataset.act === "commands" ? "menu" : "dialog");
+    button.setAttribute("aria-expanded", String(expanded));
+    if (expanded) trigger = button;
+  }
+  if (!trigger) {
+    if (dropdown) bridge.dropdown();
+    dropdown = undefined;
+    return;
+  }
+  const rect = trigger.getBoundingClientRect();
+  const alignLeft = trigger.dataset.act === "model";
+  const x = Math.round(alignLeft ? rect.left : rect.right);
+  const top = Math.round(rect.top);
+  const bottom = Math.round(rect.bottom);
+  if (dropdown?.html === html && dropdown.x === x && dropdown.top === top && dropdown.bottom === bottom &&
+      dropdown.alignLeft === alignLeft) return;
+  dropdown = { html, x, top, bottom, alignLeft };
+  bridge.dropdown(dropdown);
+}
 function render() {
   if (passive) {
     rootPanel.className = "panel release passive";
@@ -101,7 +133,11 @@ function render() {
   if (setup) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
   headerBar.hidden = ui.folded;
-  update(headerBar, heading);
+  if (newSessionButton) {
+    const restriction = settings.switching ? "正在开启会话" : sessionRestriction();
+    newSessionButton.disabled = !!restriction;
+    newSessionButton.title = `新会话（${restriction || (bridge.windows ? "Ctrl+N" : "⌘N")}）`;
+  }
   update(element("environment"), dev && !ui.folded ? environment() : "");
   update(element("issue"), (dev || setup || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
   element("credentials").hidden = !setup;
@@ -122,12 +158,12 @@ function render() {
     scope
       ? `<div class="row">${settings.diagnostics ? `<span class="warn">${logStatus}</span>` : ""}
         ${missingAX ? '<span class="warn">本轮有观察仅含截图</span>' : settings.diagnostics ? "全局键鼠" : "全局键鼠 · 截图与无障碍树"}
-        ${button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
+        ${dev && !ui.folded ? "" : button("perms", escapeText(permissionSummary().label), "查看本机权限", "accent-ink")}</div>`
       : "",
   );
   const mini = ui.folded && !dev;
   element("content").className = dev ? "" : mini ? "mini" : "body";
-  update(element("miniClose"), mini ? closeButton : "");
+  update(element("miniClose"), mini && !macOrWindows ? closeButton : "");
   update(element("miniExpand"), mini ? expandButton : "");
   update(
     element("task"),
@@ -141,7 +177,7 @@ function render() {
   update(element("controls"), element("editor").hidden ? "" : inputControls());
   update(element("foot"), dev && !ui.folded ? developerFooter() : "");
   update(element("debug"), dev && !ui.folded && ui.debug ? debugView() : "");
-  update(element("menu"), popup());
+  renderMenu();
   tick();
   fitWindow();
 }
@@ -331,6 +367,10 @@ function receive(message: PanelEvent) {
   switch (message.type) {
     case "passive":
       passive = message.active === true;
+      if (passive && ui.menu) {
+        ui.menu = "";
+        renderMenu();
+      }
       break;
     case "diagnostics":
       if (message.incomplete) settings.incompleteLog = true;
@@ -379,8 +419,10 @@ function receive(message: PanelEvent) {
 document.addEventListener("click", (event) => {
   if (!(event.target instanceof Element)) return;
   const target = event.target.closest("button");
-  if (target?.dataset.act) act(target.dataset.act);
-  else if (ui.menu && !event.target.closest(".pop")) act("back");
+  if (target?.dataset.act) {
+    menuOpener = target.dataset.act;
+    act(menuOpener);
+  } else if (ui.menu && !event.target.closest(".pop")) act("back");
 });
 document.addEventListener("dblclick", (event) => {
   if (!(event.target instanceof Element) || event.target.closest("button,textarea")) return;
@@ -391,10 +433,11 @@ document.addEventListener("keydown", (event) => {
   const mod = event.metaKey || event.ctrlKey;
   let action = "";
   if (ui.setup && event.key === "Enter" && event.target === apiKey) action = "applyKey";
+  else if (event.key === "Escape" && ui.menu && bridge.dropdown) action = "back";
   else if (ui.setup && event.key === "Escape") action = "cancelKey";
   else if (event.key === "Escape") action = "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
-  else if (mod && event.key === ",") action = "prefs";
+  else if (!macOrWindows && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
     action = voiceState.speaking && mod ? "finish_voice" : "submit";
   if (action) {
@@ -412,11 +455,14 @@ editor.addEventListener("input", () => {
   fitWindow();
 });
 document.documentElement.dataset.material = bridge.material;
+if (macOS) document.documentElement.classList.add("macos");
 // A clarification can grow downward without moving the editor or its microphone.
 if (!dev) element("editor").after(element("task"));
-if (bridge.windows) {
-  document.documentElement.classList.add("windows");
-  element("content").append(element("miniClose"));
+if (bridge.windows) document.documentElement.classList.add("windows");
+if (bridge.dropdown) {
+  bridge.onMenuAction((action) => {
+    if (ui.menu) act(action);
+  });
 }
 bridge.onEvent(receive);
 window.setInterval(tick, dev ? 100 : 500);
