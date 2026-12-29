@@ -40,7 +40,10 @@ namespace ComputerUse.Windows
         {
             ChangedRegion();
             RepeatEvidence();
+            GraphFragments();
+            RowEncoding();
             CurrentProjections();
+            AlternatingProjections();
             ParentBoundary();
             PrefetchRetry();
             OwnershipPath();
@@ -242,6 +245,46 @@ namespace ComputerUse.Windows
                     throw new Exception("A changed value, annotation, issue or relation reused old evidence: " + i);
         }
 
+        static void AlternatingProjections()
+        {
+            var rows = new List<object>();
+            var expected = new List<object>();
+            var names = new[] { "role", "link" };
+            for (int i = 0; i < 6; i++)
+            {
+                string name = i == 1 ? "b" : "a";
+                var role = new NativeObservationValue("UIA.ControlType", i == 1 ? 50020 : 50000,
+                    NativeObservationGraph.Pair("enum_name", i == 3 ? "other" : name));
+                if (i == 4) role.Api = "other";
+                var target = new NativeObservationReference("target" + i);
+                var action = Wire.Obj("name", name, "description", i == 5 ? "changed" : name);
+                var actions = Wire.Obj("state", "complete", "items", new List<object> { action }, "total", 1);
+                rows.Add(Wire.Obj("node", "n" + i, "requestedFields", names, "fieldStatus", Wire.Obj(),
+                    "values", Wire.Obj("role", role, "link", target), "actions", actions));
+                expected.Add(NativeObservationGraph.Property("role", role, true));
+            }
+            var result = NativeObservationGraph.Encode("session", "window",
+                Wire.Obj("id", "read", "startedAt", 1, "completedAt", 2), new[] { "n0" },
+                rows, new object[0], new string[0], new string[0], new string[0]);
+            var observed = new Dictionary<string, object[]>();
+            foreach (var row in Wire.Array(result.Graph["nodes"]))
+            {
+                var node = Wire.Object(row);
+                if (node["properties"] != null) observed[(string)node["id"]] = Wire.Array(node["properties"]);
+            }
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var props = observed["n" + i];
+                if (Wire.Json(props[0]) != Wire.Json(expected[i]) || !Wire.Json(props[1]).Contains("target" + i))
+                    throw new Exception("Typed projection changed an annotation or a resource reference.");
+                if (Wire.Json(props[2]).Contains("changed") != (i == 5))
+                    throw new Exception("An action must preserve its current description.");
+            }
+            if (!ReferenceEquals(observed["n0"][0], observed["n2"][0]) ||
+                !ReferenceEquals(observed["n0"][2], observed["n2"][2]))
+                throw new Exception("Repeated roles and actions in alternating controls rebuilt their evidence.");
+        }
+
         static void RepeatEvidence()
         {
             var graph = Wire.Obj();
@@ -265,15 +308,73 @@ namespace ComputerUse.Windows
             NativeObservationGraph.CompactProperties(graph, rows);
             var pool = Wire.Array(graph["propertyPool"]);
             if (pool.Length != 1) throw new Exception("Reference-bearing properties must stay inline.");
+            var marker = Wire.Array(rows[0]["properties"])[0];
             for (int i = 0; i < rows.Count; i++)
             {
                 var properties = Wire.Array(rows[i]["properties"]);
+                if (!ReferenceEquals(properties[0], marker))
+                    throw new Exception("A single pooled property should not allocate a new marker for each row.");
                 var common = NativeObservationGraph.PropertyRecord(properties[0], pool);
                 if ((int)Wire.Object(common["read"])["metadataRead"] != 0 ||
                     (int)Wire.Object(Wire.Object(properties[1])["read"])["detail"] != i ||
                     !Wire.Object(Wire.Object(properties[2])["read"]).ContainsKey("nested"))
                     throw new Exception("Pooling lost a local fact or a resource dependency.");
             }
+        }
+
+        static void GraphFragments()
+        {
+            string label = "a\"\\\r\n\t\0\u0085\u2028\u2029<&>'🟢";
+            var fields = new[] { "Name", "Value", "Missing" };
+            foreach (bool pool in new[] { true, false })
+            {
+                var rows = new List<object>();
+                for (int i = 0; i < 16; i++)
+                {
+                    var payload = new object[] { i, i / 3.0, Double.Epsilon, Double.MaxValue, -0.0,
+                        Double.PositiveInfinity, Double.NaN, Int64.MinValue, UInt64.MaxValue, 0.1f, 0.1m,
+                        null, false, new byte[] { 0, 1, 255 }, "\ud800", label, Wire.Obj("nested", label + i) };
+                    rows.Add(Wire.Obj("node", "n" + i, "requestedFields", fields,
+                        "values", Wire.Obj("Name", label, "Value", payload), "fieldStatus",
+                        Wire.Obj("Missing", Wire.Obj("state", "unsupported", "detail", "")),
+                        "actions", Wire.Obj("items", new string[0], "state", "complete")));
+                }
+                var result = NativeObservationGraph.Encode("s", "window",
+                    Wire.Obj("id", "read", "startedAt", 1, "completedAt", 2), new[] { "n0" },
+                    rows, new object[0], new string[0], new string[0], new string[0],
+                    poolReadMetadata: pool, poolProperties: pool);
+                var nodes = Wire.Array(result.Graph["nodes"]);
+                if (result.Fragments.Length != rows.Count) throw new Exception("Lost graph fragments.");
+                for (int i = 0; i < nodes.Length; i++)
+                    if (Wire.Json(nodes[i]) != result.Fragments[i])
+                        throw new Exception("A graph fragment changed JSON escaping, precision or order.");
+                var envelope = Wire.Obj("id", 17, "result", result.Graph);
+                if (result.Reply(envelope) != Wire.Json(envelope))
+                    throw new Exception("Fragment assembly must preserve the entire JSON response.");
+            }
+        }
+
+        static void RowEncoding()
+        {
+            var encoder = new NativeObservationGraph.RowEncoder();
+            var row = Wire.Obj("Name\n", "编\t辑", "requestedFields", new[] { "Name", "Value" },
+                               "items", new List<object> { true, null, "编\t辑", Wire.Obj("property", 7) });
+            var expected = Wire.Json(row);
+            if (encoder.Encode(row) != expected) throw new Exception("Raw node encoding changed.");
+            JavaScriptSerializer.Serializations = 0;
+            if (encoder.Encode(row) != expected || JavaScriptSerializer.Serializations != 0)
+                throw new Exception("Repeated JSON tokens should be encoded once per observation.");
+            row["Name\n"] = "new";
+            if (encoder.Encode(row) != Wire.Json(row)) throw new Exception("A mutable node was retained.");
+            var cycle = Wire.Obj();
+            cycle["value"] = cycle;
+            try
+            {
+                encoder.Encode(cycle);
+                throw new Exception("Circular input must still fail.");
+            }
+            catch (System.Text.Json.JsonException) { }
+            if (encoder.Encode(row) != Wire.Json(row)) throw new Exception("Invalid input corrupted the next row.");
         }
 
         static void ParentBoundary()

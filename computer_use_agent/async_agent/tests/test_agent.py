@@ -122,7 +122,9 @@ class Entry(unittest.IsolatedAsyncioTestCase):
             client.__enter__.return_value = client
         writer, reader = clients
         reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
-        reader.list_windows.return_value.windows = [SimpleNamespace(app_is_foreground=True, app_id=2)]
+        reader.list_windows.return_value.windows = [
+            SimpleNamespace(app_is_foreground=True, app_id=2, window_ref=1, title="A")
+        ]
         sent = SimpleNamespace(
             status="dispatched", detail="", impact=None, observation_status="available"
         )

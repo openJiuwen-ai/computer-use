@@ -1,5 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+using System;
+
 namespace ComputerUse.Windows
 {
     // Prefetch can reuse the Raw View walk parent for ordinary content. Combo,
@@ -20,6 +22,13 @@ namespace ComputerUse.Windows
             if (nodeType == 0 || parentType == 0)
                 return true;
             return BoundaryControl(nodeType) || BoundaryControl(parentType);
+        }
+
+        // A host HWND can change ownership even if UIA returns the same proxy.
+        // KeepRelated also propagates input restrictions on observed relations.
+        internal static bool CanReuseBody(IntPtr? handle, bool childObservationOnly, bool parentObservationOnly)
+        {
+            return handle == IntPtr.Zero && !childObservationOnly && !parentObservationOnly;
         }
 
         internal static bool BoundaryControl(int controlType)

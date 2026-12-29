@@ -31,12 +31,23 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
             return None
         stamp = tree_cache.generation()
         epoch = tree_cache.window_epoch()
+        desktop = None
         if epoch is None:
             return None
         if stamp is None:
             if "nativeReadEvents" not in reader.port.capabilities or request.scope_kind != "window":
                 return None
-            if request.read.target.node is not None or request.settle_result_rows or request.text_page:
+            if request.settle_result_rows or request.text_page:
+                return None
+            if tree_cache.desktop_epoch() is not None and reader.port.platform == "windows":
+                # Both a pre-opened window lease and a lease directly on its
+                # root belong to the same uninterrupted desktop input epoch.
+                if not plan.options.get("visible_only") or "nativeReadChangePollV1" not in reader.port.capabilities:
+                    return None
+                if request.node is not None or request.fields is not None:
+                    return None
+                desktop = tree_cache.desktop_epoch()
+            elif request.read.target.node is not None:
                 return None
             stamp = {"session": target.session}
         elif (
@@ -49,6 +60,7 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
             token=stamp.get("token"),
             incarnation=stamp.get("incarnation"),
             write_epoch=epoch,
+            desktop=desktop,
             application=stamp.get("application"),
             instance=target.instance,
             root_window=target.root_window,
@@ -95,7 +107,7 @@ def create(*, reader: NativeReader) -> Callable[[FactProfile, Control], Awaitabl
         if key is not None:
             retained = await tree_cache.lookup_verified(key, plan, reader.port, timeout_ms)
             if retained is not None:
-                return tree_cache.record_batch(key, retained)
+                return tree_cache.record_batch(key, retained, reused=True)
             if key.token is None:
                 timeout_ms = min(read.remaining(), query_remaining()) if query_remaining else read.remaining()
         reply = await reader.port.nodes(
