@@ -2,22 +2,31 @@
 import { BrowserWindow, screen } from "electron";
 import { join } from "node:path";
 
+export interface Dropdown {
+  html: string;
+  x: number;
+  top: number;
+  bottom: number;
+  alignLeft: boolean;
+}
+
 // Vibrancy covers the entire native window. Keep the dropdown in its own bounds
 // so opening it leaves both the panel and the desktop around the menu untouched.
 export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
+  const owner = panel.webContents;
   let menu: BrowserWindow | undefined;
   let ready: Promise<void>;
   let revision = 0;
-  let anchor: { right: number; top: number; bottom: number } | undefined;
+  let anchor: Dropdown | undefined;
 
   function select(action: string) {
-    if (anchor && !panel.isDestroyed()) panel.webContents.send("menu-action", action);
+    if (anchor && !owner.isDestroyed()) owner.send("menu-action", action);
   }
 
   function dismissOutside() {
     // A click back in the panel is handled by its own buttons and outside-click handler.
     setImmediate(() => {
-      if (menu?.isVisible() && !menu.isFocused() && !panel.isFocused()) select("back");
+      if (anchor && menu?.isVisible() && !menu.isFocused() && !panel.isFocused()) select("back");
     });
   }
 
@@ -47,9 +56,11 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
       const down = below + height <= bottom || bottom - below >= above - area.y;
       width = Math.min(width, area.width);
       height = Math.min(height, down ? bottom - below : above - area.y);
-      const x = Math.max(area.x, Math.min(p.x + anchor.right - width, area.x + area.width - width));
+      const start = p.x + anchor.x - (anchor.alignLeft ? 0 : width);
+      const x = Math.max(area.x, Math.min(start, area.x + area.width - width));
       child.setBounds({ x, y: down ? below : above - height, width, height });
       if (!child.isVisible()) child.show();
+      else if (panel.isFocused()) child.focus();
     });
     child.on("blur", dismissOutside);
     child.on("closed", () => {
@@ -61,19 +72,23 @@ export function attachDropdown(panel: BrowserWindow, opaque: boolean) {
   }
 
   panel.on("blur", dismissOutside);
-  panel.on("closed", () => menu?.destroy());
-  panel.webContents.ipc.on("dropdown", async (_event, html, right, top, bottom) => {
+  // The panel's renderer can disappear before its child emits "closed".
+  owner.once("destroyed", () => {
+    anchor = undefined;
+    revision++;
+  });
+  panel.once("closed", () => menu?.destroy());
+  owner.ipc.on("dropdown", async (_event, next?: Dropdown) => {
     const id = ++revision;
-    if (!html) {
-      anchor = undefined;
+    anchor = next;
+    if (!next) {
       menu?.hide();
       return;
     }
-    anchor = { right: Math.round(right), top: Math.round(top), bottom: Math.round(bottom) };
     menu ??= createMenu();
     try {
       await ready;
-      if (id === revision) menu?.webContents.send("menu-content", id, html);
+      if (id === revision) menu?.webContents.send("menu-content", id, next.html);
     } catch {
       menu?.destroy();
     }

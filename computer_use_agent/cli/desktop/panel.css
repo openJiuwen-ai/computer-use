@@ -722,6 +722,9 @@ button.windowClose {
 .strip {
   padding-left: 9px;
 }
+.macos .strip {
+  padding-left: 19px;
+}
 .pop.commands {
   top: 35px;
   width: 186px;
@@ -777,11 +780,11 @@ button.mic:not(.live):hover,
 .release.panel {
   border-radius: 21px;
 }
-.macos .release.panel {
+.macos .panel {
   border-color: transparent;
   box-shadow: none;
 }
-.macos[data-material="translucent"] .release.panel {
+.macos[data-material="translucent"] .panel {
   --glass: rgb(247 249 252 / 96%);
 }
 .release .head {
@@ -1150,7 +1153,7 @@ textarea,
 .pop .option small {
   white-space: nowrap;
 }
-.head [data-act="commands"][aria-expanded="true"] {
+.panel button[aria-expanded="true"] {
   background: #34517416;
   color: var(--accent-ink);
 }

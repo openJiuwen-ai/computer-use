@@ -20,10 +20,10 @@ function launch() {
   const width = dev ? 424 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
-  // Native vibrancy fills the corners outside the release panel's CSS outline.
+  // Native vibrancy fills the corners outside the panel's CSS outline.
   // Keep those pixels transparent even when the panel itself must be solid.
-  const material = opaque ? "solid" : mac && dev ? "glass" : "translucent";
-  const transparent = windows || (mac && !dev) || !opaque;
+  const material = opaque ? "solid" : "translucent";
+  const transparent = windows || mac || !opaque;
   const win = new BrowserWindow({
     title: "openJiuwen CUA",
     width,
@@ -39,9 +39,7 @@ function launch() {
     resizable: false,
     fullscreenable: false,
     backgroundColor: transparent ? "#00000000" : "#fafcff",
-    ...(mac
-      ? { type: "panel", vibrancy: material === "glass" ? "popover" : undefined, visualEffectState: "active" }
-      : {}),
+    ...(mac ? { type: "panel" } : {}),
     webPreferences: {
       preload: join(__dirname, "preload.js"),
       sandbox: true,
@@ -52,16 +50,17 @@ function launch() {
       additionalArguments: ["--material=" + material, ...(dev ? ["--cua-dev"] : [])],
     },
   });
+  const contents = win.webContents;
   if (!mac) win.removeMenu();
-  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  win.webContents.on("will-navigate", (event) => event.preventDefault());
-  win.webContents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
-  if (mac && !dev) attachDropdown(win, opaque);
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event) => event.preventDefault());
+  contents.session.setPermissionRequestHandler((_web, _permission, callback) => callback(false));
+  if (mac) attachDropdown(win, opaque);
   const queued: Frame[] = [];
   let listening = false;
   function view(frame: Frame) {
     if (!listening) queued.push(frame);
-    else if (!win.isDestroyed()) win.webContents.send("event", frame);
+    else if (!contents.isDestroyed()) contents.send("event", frame);
   }
   const nativeIndex = process.argv.indexOf("--native");
   const realtime = process.argv.includes("--realtime");
@@ -143,7 +142,7 @@ function launch() {
     input.close();
     app.quit();
   });
-  win.webContents.on("render-process-gone", () => app.exit(1));
+  contents.on("render-process-gone", () => app.exit(1));
   void win.loadFile(join(__dirname, "../index.html")).catch(() => {
     // Host disconnect can cancel navigation after the renderer has sent its first request.
     if (!closing) app.exit(1);

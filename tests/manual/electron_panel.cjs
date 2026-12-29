@@ -6,6 +6,12 @@ const dev = process.argv.includes("--dev"),
   result = process.argv[3];
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const report = { dev };
+// Report teardown failures to pytest instead of waiting on an Electron error dialog.
+process.on("uncaughtException", error => {
+  report.error = error.stack;
+  fs.writeFileSync(result, JSON.stringify(report));
+  app.exit(1);
+});
 app.on("browser-window-created", (_, win) => {
   if (win.getParentWindow()) return;
   win.webContents.once("did-finish-load", async () => {
@@ -23,41 +29,71 @@ app.on("browser-window-created", (_, win) => {
           JSON.stringify(text) +
           ';editor.dispatchEvent(new Event("input"));document.querySelector("[data-act=submit]").click()',
       );
-    const macRelease = process.platform === "darwin" && !dev;
+    const mac = process.platform === "darwin";
+    const macDev = mac && dev;
+    const escapePanel = () => run('document.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"}))');
+    const commands = [];
+    win.webContents.ipc.on("command", (_, message) => commands.push(message.action));
+    const openDropdown = async (action, above = false) => {
+      const panel = win.getBounds();
+      const selector = `[data-act=${action}]`;
+      const trigger = await run(`document.querySelector("${selector}").getBoundingClientRect().toJSON()`);
+      await run(`document.querySelector("${selector}").click()`);
+      for (let i = 0; i < 50 && !win.getChildWindows().some(child => child.isVisible()); i++) await wait(40);
+      assert.deepEqual(win.getBounds(), panel, `opening ${action} must not enlarge or move the panel`);
+      const dropdown = win.getChildWindows().find(child => child.isVisible());
+      assert(dropdown, `${action} should open a separate dropdown`);
+      const bounds = dropdown.getBounds();
+      const left = action === "model";
+      const offset = left ? bounds.x - trigger.left : bounds.x + bounds.width - trigger.right;
+      assert.ok(Math.abs(offset - panel.x) <= 1, `${action} must align with its button`);
+      if (above) assert.ok(bounds.y + bounds.height <= panel.y + trigger.top);
+      else assert.ok(bounds.y >= panel.y + trigger.bottom && bounds.y < panel.y + trigger.bottom + 8);
+      assert(await run(`document.querySelector('${selector}').getAttribute("aria-expanded") === "true"`));
+      return dropdown;
+    };
+    const waitClosed = async dropdown => {
+      await until('!ui.menu');
+      for (let i = 0; i < 50 && dropdown.isVisible(); i++) await wait(40);
+      assert(!dropdown.isVisible());
+      assert(await run('!document.querySelector("[aria-expanded=true]")'));
+    };
     const checkFrame = async (folded) => {
       const windows = process.platform === "win32";
       const foldedBar = dev ? ".strip" : ".mini";
       const bar = folded ? foldedBar : ".head";
       const bounds = (selector) => run(`document.querySelector("${bar} ${selector}").getBoundingClientRect().toJSON()`);
-      const adjacent = await bounds(folded ? "[data-act=fold]" : "[data-act=commands]");
-      if (macRelease) {
+      const adjacent = await bounds(folded || macDev ? "[data-act=fold]" : "[data-act=commands]");
+      if (mac) {
         assert(win.hasShadow());
         assert.notEqual(await run("bridge.material"), "glass", "native glass fills the transparent corners");
         assert.equal(await run("getComputedStyle(rootPanel).boxShadow"), "none");
         assert.equal(await run("getComputedStyle(rootPanel).borderTopColor"), "rgba(0, 0, 0, 0)");
         if (folded) {
           assert.deepEqual(
-            { width: win.getSize()[0], close: await run('!!document.querySelector(".mini [data-act=close]")') },
+            { width: win.getSize()[0], close: await run(`!!document.querySelector("${bar} [data-act=close]")`) },
             { width: report.size[0], close: false },
           );
           const mic = await bounds("[data-act=mic]");
           assert.ok(mic.right <= adjacent.left && adjacent.width > 0 && adjacent.right <= report.size[0]);
-          await run("editor.focus()");
-          assert(await run('editor.closest(".mini").matches(":focus-within")'));
-          assert.equal(await run('getComputedStyle(editor.closest(".mini")).boxShadow'), "none");
-          await run("editor.blur()");
+          if (!dev) {
+            await run("editor.focus()");
+            assert(await run('editor.closest(".mini").matches(":focus-within")'));
+            assert.equal(await run('getComputedStyle(editor.closest(".mini")).boxShadow'), "none");
+            await run("editor.blur()");
+          }
         }
       }
       const image = await win.capturePage();
       fs.writeFileSync(result + (folded ? "-folded.png" : ".png"), image.toPNG());
-      if (macRelease && folded) return;
+      if (mac && folded) return;
       const close = await bounds("[data-act=close]");
       if (windows) {
         assert.ok(adjacent.right <= close.left && close.right <= win.getSize()[0]);
         if (!folded) assert.ok((await bounds(".title")).right <= adjacent.left);
       } else {
         assert.ok(close.right <= adjacent.left);
-        if (macRelease) {
+        if (mac) {
           const title = await bounds(".title");
           const session = await bounds("[data-act=new]");
           assert.ok(Math.abs(title.left + title.right - win.getSize()[0]) <= 1);
@@ -92,8 +128,7 @@ app.on("browser-window-created", (_, win) => {
       await wait(300);
       report.size = win.getSize();
       report.focus = win.isFocused();
-      report.transparent = process.platform === "win32" || (process.platform === "darwin" && !dev) ||
-        (await run("bridge.material !== 'solid'"));
+      report.transparent = process.platform === "win32" || mac || (await run("bridge.material !== 'solid'"));
       const releaseWidth = process.platform === "win32" ? 380 : 300;
       assert.equal(report.size[0], dev ? 424 : releaseWidth);
       assert.equal(app.getName(), "openJiuwen CUA");
@@ -103,79 +138,84 @@ app.on("browser-window-created", (_, win) => {
       const voice = process.platform === "darwin" || process.platform === "win32";
       assert.equal(await run('!!document.querySelector("[data-act=mic]")'), voice);
       await checkFrame(false);
-      if (process.platform === "darwin") {
+      if (mac) {
         assert.equal(await run("permissionSummary().label"), "权限 2/2");
-        let menu = run;
-        if (dev) await run('act("perms")');
-        else {
-          const panel = win.getBounds();
-          const trigger = await run('document.querySelector("[data-act=commands]").getBoundingClientRect().toJSON()');
-          await run('document.dispatchEvent(new KeyboardEvent("keydown", {key:",", metaKey:true}))');
-          assert.equal(await run("ui.menu"), "");
-          await run('document.querySelector("[data-act=commands]").click()');
-          for (let i = 0; i < 50 && !win.getChildWindows().some(child => child.isVisible()); i++) await wait(40);
-          assert.deepEqual(win.getBounds(), panel, "opening More must not enlarge or move the panel");
-          const dropdown = win.getChildWindows().find(child => child.isVisible());
-          assert(dropdown, "More should open a separate dropdown");
-          const bounds = dropdown.getBounds();
-          assert.ok(Math.abs(bounds.x + bounds.width - panel.x - trigger.right) <= 1);
-          assert.ok(bounds.y >= panel.y + trigger.bottom && bounds.y < panel.y + trigger.bottom + 8);
-          menu = str => dropdown.webContents.executeJavaScript(str);
-          await wait(100);
-          fs.writeFileSync(result + "-dropdown.png", (await dropdown.capturePage()).toPNG());
-          const key = keyCode => dropdown.webContents.sendInputEvent({ type: "keyDown", keyCode });
-          key("Down");
-          await until('document.activeElement.dataset.act === "fold"', menu);
-          key("Escape");
-          await until('!ui.menu');
-          for (let i = 0; i < 50 && dropdown.isVisible(); i++) await wait(40);
-          assert(!dropdown.isVisible());
-          assert.deepEqual(win.getBounds(), panel);
-          const area = require("electron").screen.getDisplayMatching(panel).workArea;
-          win.setPosition(panel.x, area.y + area.height - panel.height - 8);
-          const lowPanel = win.getBounds();
-          await run('document.querySelector("[data-act=commands]").click()');
-          await until('!!document.querySelector(".head [aria-expanded=true]")');
-          for (let i = 0; i < 50 && !dropdown.isVisible(); i++) await wait(40);
-          assert(dropdown.isVisible());
-          assert.deepEqual(win.getBounds(), lowPanel);
-          const above = dropdown.getBounds();
-          assert.ok(above.y + above.height <= lowPanel.y + trigger.top);
-          win.setPosition(panel.x, panel.y);
-          await menu('document.querySelector("[data-act=perms]").click()');
-          await until('!!document.querySelector("#menu .kv")', menu);
-        }
+        await run('document.dispatchEvent(new KeyboardEvent("keydown", {key:",", metaKey:true}))');
+        assert.equal(await run("ui.menu"), "");
+        const panel = win.getBounds();
+        const action = dev ? "perms" : "commands";
+        let dropdown = await openDropdown(action);
+        const menu = str => dropdown.webContents.executeJavaScript(str);
+        await wait(100);
+        fs.writeFileSync(result + "-dropdown.png", (await dropdown.capturePage()).toPNG());
+        const key = keyCode => dropdown.webContents.sendInputEvent({ type: "keyDown", keyCode });
+        key("Down");
+        await until(`document.activeElement.dataset.act === "${dev ? "back" : "fold"}"`, menu);
+        key("Escape");
+        await waitClosed(dropdown);
+        assert.deepEqual(win.getBounds(), panel);
+        const area = require("electron").screen.getDisplayMatching(panel).workArea;
+        win.setPosition(panel.x, area.y + area.height - panel.height - 8);
+        dropdown = await openDropdown(action, true);
+        win.setPosition(panel.x, panel.y);
+        if (!dev) await menu('document.querySelector("[data-act=perms]").click()');
+        await until('!!document.querySelector("#menu .kv")', menu);
         const labels = await menu(
           'Array.from(document.querySelectorAll("#menu .kv span:first-child"), el => el.textContent)',
         );
         assert.deepEqual(labels, ["辅助功能", "屏幕录制"]);
         await menu('document.querySelector("[data-act=back]").click()');
-        await until(`!ui.menu && innerHeight === ${report.size[1]}`);
-        assert.deepEqual(win.getSize(), report.size);
+        await waitClosed(dropdown);
+        assert.deepEqual(win.getBounds(), panel);
       }
       await checkDrag(".head .title");
-      if (process.platform === "darwin") await checkDrag(".head .title", false);
+      if (mac) await checkDrag(".head .title", false);
       if (dev) {
         const label = 'document.querySelector(".env .model .name")';
         assert.ok(await run(`${label}.clientWidth === ${label}.offsetWidth`), "model label has a scrollbar");
-        await run('document.querySelector(".env .model").click()');
-        await until('ui.menu === "model" && !!document.querySelector("#menu .pop")');
-        await run('act("back")');
+        if (mac) {
+          const dropdown = await openDropdown("model");
+          assert(await dropdown.webContents.executeJavaScript('!!document.querySelector(".option.on")'));
+          // Switching via another panel button returns focus to the parent before the click.
+          win.focus();
+          await run('document.querySelector(".env [data-act=perms]").click()');
+          const menu = str => dropdown.webContents.executeJavaScript(str);
+          await until('!!document.querySelector("#menu .kv")', menu);
+          await wait(120);
+          assert(dropdown.isFocused(), "keyboard navigation should follow the new dropdown");
+          const current = await menu("document.activeElement.dataset.act");
+          const next = current === "back" ? "refresh" : "back";
+          dropdown.webContents.sendInputEvent({ type: "keyDown", keyCode: "Down" });
+          await until(`document.activeElement.dataset.act === "${next}"`, menu);
+          await escapePanel();
+          await waitClosed(dropdown);
+          assert(!commands.includes("interrupt"), "Esc should only close the dropdown");
+        } else {
+          await run('document.querySelector(".env .model").click()');
+          await until('ui.menu === "model" && !!document.querySelector("#menu .pop")');
+          await run('act("back")');
+        }
       }
       const expanded = win.getBounds();
       const textLeft = () => run("editor.getBoundingClientRect().left");
       const editorLeft = await textLeft();
-      await run('act("fold")');
+      if (macDev) await run('document.querySelector(".head [data-act=fold]").click()');
+      else await run('act("fold")');
       await wait(180);
       await checkFrame(true);
-      if (macRelease) {
+      if (mac) {
         assert.equal(win.getBounds().x, expanded.x);
-        assert.equal(await textLeft(), editorLeft);
+        if (!dev) assert.equal(await textLeft(), editorLeft);
       }
       if (dev) await checkDrag(".strip .status");
-      await run('document.querySelector("[data-act=fold]").click()');
+      await run('document.querySelector("#content [data-act=fold]").click()');
       await wait(180);
-      if (macRelease) assert.deepEqual(win.getBounds(), expanded);
+      if (mac) assert.deepEqual(win.getBounds(), expanded);
+      if (macDev) {
+        await run('receive({type:"voice", active:true})');
+        assert(await run('document.querySelector(".head [data-act=new]").disabled'));
+        await run('receive({type:"voice", active:false})');
+      }
       if (!dev && voice) {
         // Replay renderer events only. Do not start capture or request system permissions.
         const micBounds = () => run('document.querySelector("[data-act=mic]").getBoundingClientRect().toJSON()');
@@ -216,6 +256,12 @@ app.on("browser-window-created", (_, win) => {
       await until('activeTask?.id==="1" && !activeTask.running');
       if (dev) {
         assert.equal(await run("activeTask.reply"), "四十二");
+        if (mac) {
+          const dropdown = await openDropdown("result");
+          assert(await dropdown.webContents.executeJavaScript('!!document.querySelector("[data-act=copy]")'));
+          await escapePanel();
+          await waitClosed(dropdown);
+        }
       } else {
         assert.equal(await run('document.querySelector("#task").innerText'), "");
         assert(await run('!document.querySelector("#editor").hidden'));
@@ -259,9 +305,16 @@ app.on("browser-window-created", (_, win) => {
       await submit("你好");
       await until('activeTask?.id==="3" && activeTask.running');
       await wait(280);
+      if (mac) assert(await run('document.querySelector(".head [data-act=new]").disabled'));
+      if (macDev) {
+        const dropdown = await openDropdown("perms");
+        await escapePanel();
+        await waitClosed(dropdown);
+        assert(!commands.includes("interrupt"), "Esc in a dropdown must not stop the active task");
+        assert(await run("activeTask.running"));
+      }
       if (!dev) {
         const [width, height] = win.getSize();
-        if (process.platform === "darwin") assert(await run('document.querySelector(".head [data-act=new]").disabled'));
         assert.equal(width, report.size[0]);
         assert.ok(height > report.size[1]);
         assert.equal(await run('document.querySelector("#task .question").innerText'), "你好");
@@ -291,12 +344,19 @@ app.on("browser-window-created", (_, win) => {
       }
       report.stop = true;
       await run('act("fold")');
-      if (process.platform === "darwin" && !dev) {
+      if (mac) {
         assert(await run('!document.querySelector(".head [data-act=new]").disabled'));
         await run('document.querySelector(".head [data-act=new]").click()');
       } else await run('act("new")');
       await until("!settings.switching && !activeTask");
       report.newSession = true;
+      if (macDev) {
+        await escapePanel();
+        await wait(100);
+        assert(commands.includes("interrupt"), "Esc with no menu must still interrupt");
+      }
+      // The host can exit with the child window still open.
+      if (mac) await openDropdown(dev ? "perms" : "commands");
     } catch (e) {
       report.error = String(e);
       report.text = await run("document.body.innerText.slice(0,300)");

@@ -86,19 +86,33 @@ function fitWindow() {
   if (lastSize !== size) bridge.resize(width, height);
   lastSize = size;
 }
-let dropdownContent: string | undefined;
+let dropdown: import("./dropdown").Dropdown | undefined;
 function renderMenu() {
   const html = popup();
   if (!bridge.dropdown) return update(element("menu"), html);
-  if (html === dropdownContent) return;
-  const trigger = headerBar.querySelector<HTMLElement>("[data-act=commands]")!;
-  trigger.setAttribute("aria-haspopup", "menu");
-  trigger.setAttribute("aria-expanded", String(!!html));
-  const wasOpen = !!dropdownContent;
-  dropdownContent = html;
-  if (!html && !wasOpen) return;
-  const rect = (ui.folded ? rootPanel : trigger).getBoundingClientRect();
-  bridge.dropdown(html, rect.right, rect.top, rect.bottom);
+  // The release panel also opens its submenus from More. DEV has separate triggers.
+  const selector = dev ? "[data-act=model], [data-act=perms], [data-act=result]" : "[data-act=commands]";
+  let trigger: HTMLElement | undefined;
+  for (const button of rootPanel.querySelectorAll<HTMLElement>(selector)) {
+    const expanded = !!html && (!dev || button.dataset.act === ui.menu);
+    button.setAttribute("aria-haspopup", dev ? "dialog" : "menu");
+    button.setAttribute("aria-expanded", String(expanded));
+    if (expanded) trigger = button;
+  }
+  if (!trigger) {
+    if (dropdown) bridge.dropdown();
+    dropdown = undefined;
+    return;
+  }
+  const rect = trigger.getBoundingClientRect();
+  const alignLeft = trigger.dataset.act === "model";
+  const x = Math.round(alignLeft ? rect.left : rect.right);
+  const top = Math.round(rect.top);
+  const bottom = Math.round(rect.bottom);
+  if (dropdown?.html === html && dropdown.x === x && dropdown.top === top && dropdown.bottom === bottom &&
+      dropdown.alignLeft === alignLeft) return;
+  dropdown = { html, x, top, bottom, alignLeft };
+  bridge.dropdown(dropdown);
 }
 function render() {
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}`;
@@ -334,7 +348,7 @@ document.addEventListener("keydown", (event) => {
   let action = "";
   if (event.key === "Escape") action = ui.menu && bridge.dropdown ? "back" : "interrupt";
   else if (mod && event.key.toLowerCase() === "n") action = "new";
-  else if (!macRelease && mod && event.key === ",") action = "prefs";
+  else if (!macOS && mod && event.key === ",") action = "prefs";
   else if (event.key === "Enter" && !event.shiftKey && (mod || event.target === editor))
     action = voiceState.speaking && mod ? "finish_voice" : "submit";
   if (action) {

@@ -68,11 +68,10 @@ const closeButton = button(
 const withClose = (content: string) => (bridge.windows ? content + closeButton : closeButton + content);
 const expandButton = icon("fold", "down", "展开悬浮窗");
 const macOS = navigator.platform.startsWith("Mac");
-const macRelease = macOS && !dev;
-const moreButton = icon("commands", "more", "更多操作");
-const headerActions = macRelease
-  ? `<div class="headActions">${icon("new", "new", "新会话")}${moreButton}</div>`
-  : moreButton;
+const headerAction = macOS && dev ? icon("fold", "fold", "收为状态条") : icon("commands", "more", "更多操作");
+const headerActions = macOS
+  ? `<div class="headActions">${icon("new", "new", "新会话")}${headerAction}</div>`
+  : headerAction;
 const heading = withClose(
   `<div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${headerActions}`,
 );
@@ -286,11 +285,12 @@ function developerStrip() {
       ? `${task.count} 次工具调用`
       : task.progress || (voiceEnabled() ? audioStatus() : "正在处理")
     : task?.question || "点击展开，输入指令";
-  return withClose(`<div class="grow"><div class="row">
+  const content = `<div class="grow"><div class="row">
       <span class="status ${task?.warning ? "warn" : "accent-ink"}">${task?.running ? spinner : ""}${phase}</span>
       <span class="ellipsis">${escapeText(modelName(settings.current))}</span>${task ? '<span class="mono muted" data-clock></span>' : ""}</div>
       <div class="desc ellipsis">${escapeText(description)}</div></div>
-      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`);
+      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
+  return macOS ? content : withClose(content);
 }
 function releaseTask() {
   const task = visibleTask();
@@ -328,14 +328,14 @@ function popup() {
     );
   let title = "",
     body = "";
-  const mod = macOS ? "⌘" : "Ctrl+";
   switch (ui.menu) {
     case "commands": {
+      if (macOS && dev) return "";
       const restriction = dev ? "" : sessionRestriction();
-      const newSession = macRelease ? "" : item("new", "new", "新会话", restriction || mod + "N", !!restriction);
-      const prefs = macRelease
+      const newSession = macOS ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
+      const prefs = macOS
         ? ""
-        : item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", mod + ",");
+        : item("prefs", voiceEnabled() ? "mic" : "shield", voiceEnabled() ? "语音与隐私…" : "隐私说明…", "Ctrl+,");
       const extra = dev
         ? ""
         : item("model", "model", "模型", modelName(settings.current)) +
@@ -381,6 +381,7 @@ function popup() {
       else if (macOS) body += option("guide", "打开授权引导", symbolPath("right", 14));
       break;
     case "prefs":
+      if (macOS) return "";
       title = voiceEnabled() ? "语音与隐私" : "隐私说明";
       body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
       if (voiceEnabled()) {

@@ -144,9 +144,12 @@ test("Windows offers both microphone modes without macOS permissions", () => {
   assert.match(ui.inputControls(), /开启麦克风/);
 });
 
+function actions(html) {
+  return Array.from(html.matchAll(/data-act="([^"]+)"/g), (match) => match[1]);
+}
+
 test("macOS release puts New Session immediately before More and keeps only three menu commands", () => {
   const { heading, ui, popup } = panel(false, true);
-  const actions = html => Array.from(html.matchAll(/data-act="([^"]+)"/g), m => m[1]);
   assert.deepEqual(actions(heading), ["close", "new", "commands"]);
   assert.match(heading, /data-act="new"[^>]*aria-label="新会话"/);
   ui.menu = "commands";
@@ -154,18 +157,43 @@ test("macOS release puts New Session immediately before More and keeps only thre
   assert.doesNotMatch(popup(), /新会话|语音与隐私/);
 });
 
-test("close follows other controls only on Windows in both views", () => {
+test("macOS developer header exposes New Session and Fold directly, keeping the three contextual menus", () => {
+  const { heading, environment, developerTask, PanelTask, setTask, ui, popup } = panel(true, true);
+  assert.match(heading, />DEV</);
+  assert.deepEqual(actions(heading), ["close", "new", "fold"]);
+  assert.match(heading, /data-act="fold"[^>]*aria-label="收为状态条"/);
+  assert.deepEqual(actions(environment()), ["model", "perms"]);
+  const task = new PanelTask("1", { kind: "text", text: "打开日历" });
+  setTask(task);
+  task.receive({ type: "done", outcome: "completed", text: "已打开" });
+  assert.deepEqual(actions(developerTask()), ["result"]);
+  for (const menu of ["commands", "prefs"]) {
+    ui.menu = menu;
+    assert.equal(popup(), "");
+  }
+});
+
+test("macOS developer status strip omits Close and keeps task controls", () => {
+  const { developerStrip, PanelTask, setTask, ui } = panel(true, true);
+  ui.folded = true;
+  assert.deepEqual(actions(developerStrip()), ["mic", "fold"]);
+  setTask(new PanelTask("1", { kind: "text", text: "打开日历" }));
+  assert.deepEqual(actions(developerStrip()), ["mic", "stop", "fold"]);
+  assert.match(developerStrip(), /data-clock/);
+});
+
+test("Linux and Windows retain More and the platform-specific close position in both views", () => {
   for (const dev of [false, true]) {
     for (const [voice, windows] of [
-      [true, false],
       [false, false],
       [false, true],
+      [true, true],
     ]) {
-      const { heading, developerStrip } = panel(dev, voice, windows);
-      const actions = (html) => Array.from(html.matchAll(/data-act="([^"]+)"/g), (m) => m[1]);
-      const buttons = !dev && voice && !windows ? ["new", "commands"] : ["commands"];
-      assert.deepEqual(actions(heading), windows ? [...buttons, "close"] : ["close", ...buttons]);
+      const { heading, developerStrip, ui, popup } = panel(dev, voice, windows);
+      assert.deepEqual(actions(heading), windows ? ["commands", "close"] : ["close", "commands"]);
       if (dev) assert.equal(actions(developerStrip()).at(windows ? -1 : 0), "close");
+      ui.menu = "commands";
+      assert.match(popup(), /data-act="new".*data-act="prefs"/s);
     }
   }
 });
