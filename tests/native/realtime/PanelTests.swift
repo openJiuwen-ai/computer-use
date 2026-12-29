@@ -96,6 +96,8 @@ import Foundation
     @MainActor static func main() async {
         checkDecoderFailure()
         checkLocalPositions()
+        await checkBackgroundAtBoundaries()
+        await checkLocalBackground()
         await checkShortPause()
         await checkDrainAndReopen()
         await checkScopedCancel()
@@ -197,6 +199,57 @@ import Foundation
         mic.feed(3, count: 2)
         precondition(frames.last?["type"] as? String == "decode")
         voice.stop()
+    }
+
+    @MainActor static func checkBackgroundAtBoundaries() async {
+        let test = TestDictation()
+        let room = Data(repeating: 1, count: 3200)
+        await test.listen("quiet")
+        for _ in 0..<6 { test.mic.chunk?(room, 0.013) }
+        precondition(test.events("quiet") == ["ready"] && test.phrases.isEmpty, "Quiet background started dictation")
+        test.control("drain", "quiet")
+        precondition(test.events("quiet") == ["ready", "drained"] && test.phrases.isEmpty)
+
+        await test.listen("normal")
+        test.mic.feed(2, count: 2)
+        test.control("finish", "normal")
+        test.mic.chunk?(room, 0.013)
+        test.control("finish", "normal")
+        test.mic.feed(3)
+        test.phrases[0].report(.transcript("第一句", final: true))
+        precondition(test.phrases.count == 1, "Quiet audio crossed a queued phrase boundary")
+        test.control("drain", "normal")
+        precondition(test.phrases.count == 2 && test.phrases[1].finishes == 1)
+        precondition(test.phrases[1].pcm == Data(repeating: 3, count: 3200))
+        test.capture.stop()
+    }
+
+    @MainActor static func checkLocalBackground() async {
+        let test = TestDictation()
+        let room = Data(repeating: 1, count: 3200)
+        await test.listen("room")
+        for _ in 0..<8 { test.mic.chunk?(room, 0.0125) }
+        test.mic.feed(2)
+        for _ in 0..<6 { test.mic.chunk?(room, 0.0125) }
+        precondition(test.events("room") == ["ready"] && test.phrases.isEmpty, "Background amplified one tap")
+        for _ in 0..<2 { test.mic.chunk?(room, 0.025) }
+        precondition(test.events("room") == ["ready", "activity"] && test.phrases.count == 1)
+        let phrase = test.phrases[0]
+        for _ in 0..<4 { test.mic.chunk?(room, 0.0125) }
+        let resumed = Data(repeating: 3, count: 3200)
+        test.mic.chunk?(resumed, 0.02)
+        precondition(phrase.pcm.suffix(3200) == resumed && test.messages.last?["quietMs"] as? Int == 0)
+        let before = phrase.pcm.count
+        for _ in 0..<12 { test.mic.chunk?(room, 0.0125) }
+        precondition(phrase.finishes == 1, "Background prevented end of speech")
+        precondition(
+            phrase.pcm.dropFirst(before) == room + room + Data(count: 10 * room.count),
+            "Keep the tail and silence background after the short pause without shifting the clock"
+        )
+        phrase.report(.transcript("取消", final: true))
+        for _ in 0..<6 { test.mic.chunk?(room, 0.0125) }
+        test.control("drain", "room")
+        precondition(test.phrases.count == 1 && test.events("room").last == "drained")
     }
 
     @MainActor static func checkShortPause() async {

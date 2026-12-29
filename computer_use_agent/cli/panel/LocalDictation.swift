@@ -146,9 +146,12 @@ struct SpeechPause {
     private var background: Float = 0
     private var lastPartial = ""
     private var voiced = 0
+    private var onsetPeak: Float = 0
     private(set) var quiet = 0
     private(set) var samples = 0
     private(set) var heardSpeech = false
+    var audible: Bool { voiced > 0 }
+    var belowFloor: Bool { previous < floor }
     var sustainedVoice: Bool { voiced >= 3200 }
     var atLimit: Bool { samples >= 60 * 16000 }
 
@@ -163,19 +166,28 @@ struct SpeechPause {
         return max(floor, min(0.03, sustained * ratio))
     }
 
-    mutating func accept(samples count: Int, rms: Float, nativeActivity: Bool = false) -> Bool {
+    mutating func accept(
+        samples count: Int, rms: Float, nativeActivity: Bool = false, minimumOnset: Float = 0
+    ) -> Bool {
         samples += count
+        // Two low chunks give a room-level estimate. A single soft syllable can still
+        // precede speech, but steady noise cannot extend a tap or mask a pause.
+        if previous < minimumOnset && rms < minimumOnset {
+            floor = max(floor, min(previous, rms) * 1.25)
+        }
         if rms >= threshold(nativeActivity: nativeActivity) {
             voiced += count
+            onsetPeak = max(onsetPeak, rms)
             quiet = 0
             background = 0
-            if sustainedVoice {
+            if sustainedVoice && (heardSpeech || onsetPeak >= minimumOnset) {
                 heardSpeech = true
                 sustained = max(sustained, min(previous, rms))
             }
         } else {
             quiet += count
             voiced = 0
+            onsetPeak = 0
             background += (rms - background) * Float(count) / Float(quiet)
             if !heardSpeech && quiet >= 3200 { floor = min(floor, max(Self.minimum, background * 1.25)) }
         }
@@ -206,6 +218,8 @@ struct SpeechPause {
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
     typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
+    // Require one chunk at -37 dBFS in a continuous 200 ms onset. Keep softer syllables on either side.
+    private static let minimumOnset: Float = pow(10, -37.0 / 20)
     private let report: (DictationEvent) -> Void
     private let open: Open
     private var phrase: SpeechPhrase?
@@ -262,9 +276,8 @@ struct SpeechPause {
         // A reopened mic must report speech on its own clock even when recognition is queued.
         // Never replay activity notifications from stored PCM.
         if !activity.heardSpeech {
-            let audible = level >= activity.threshold
-            _ = activity.accept(samples: data.count / 2, rms: level)
-            report(.activity(capturedAt, audible: audible, confirmed: activity.heardSpeech))
+            _ = activity.accept(samples: data.count / 2, rms: level, minimumOnset: Self.minimumOnset)
+            report(.activity(capturedAt, audible: activity.audible, confirmed: activity.heardSpeech))
             guard !closed else { return }
         }
         if blocked || finishing {
@@ -289,7 +302,7 @@ struct SpeechPause {
 
     private func process(_ data: Data, level: Float) {
         let previousQuiet = pause.quiet
-        let shouldFinish = pause.accept(samples: data.count / 2, rms: level)
+        let shouldFinish = pause.accept(samples: data.count / 2, rms: level, minimumOnset: Self.minimumOnset)
         if phrase == nil {
             leadIn.append((data, level))
             if leadIn.count > 5 { leadIn.removeFirst() }
@@ -305,7 +318,11 @@ struct SpeechPause {
         let shortPause = pause.heardSpeech && !shouldFinish && [3200, 6400].contains {
             previousQuiet < $0 && quiet >= $0
         }
-        do { try phrase?.append(data, pause: shortPause) } catch {
+        // Keep 200 ms of tail. Room noise beyond it can look like another speaker
+        // to the decoder. Preserve the sample clock and resume on the first syllable.
+        let muteBackground = pause.heardSpeech && previousQuiet >= 3200 && pause.belowFloor
+        let pcm = muteBackground ? Data(count: data.count) : data
+        do { try phrase?.append(pcm, pause: shortPause) } catch {
             fail("无法处理麦克风音频。")
             return
         }
@@ -337,7 +354,7 @@ struct SpeechPause {
     }
 
     private var hasAudio: Bool {
-        phrase != nil || leadIn.contains { $0.1 >= pause.threshold }
+        phrase != nil || leadIn.contains { $0.1 >= max(pause.threshold, Self.minimumOnset) }
     }
 
     private func finishPhrase() {
@@ -409,7 +426,12 @@ struct SpeechPause {
         while !finishing && !closed && !pending.isEmpty {
             switch pending.removeFirst() {
             case .audio(let data, let level): process(data, level: level)
-            case .boundary: if hasAudio { finishPhrase() }
+            case .boundary:
+                if hasAudio { finishPhrase() }
+                else {
+                    leadIn.removeAll()
+                    pause.reset()
+                }
             }
         }
         guard draining, !finishing, !closed else { return }
