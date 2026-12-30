@@ -63,6 +63,7 @@ def test_signed_bundle_is_cached_by_source_and_target(mac, monkeypatch):
     assert first.parents[2].name == "openJiuwen CUA.app"
     assert first.name == "JiuwenCUA"
     assert plist["CFBundleName"] == "openJiuwen CUA"
+    assert plist["CFBundleDisplayName"] == first.parents[2].stem
     assert plist["CFBundleExecutable"] == first.name
     assert plist["CFBundleIdentifier"] == "com.openjiuwen.cua.panel"
     resources = first.parents[1] / "Resources"
