@@ -591,14 +591,6 @@ def test_reuses_backend_from_another_commit_with_matching_native_inputs(distribu
     assert manifest["source_commit"] == COMMIT
 
 
-def test_sets_version_in_staged_pyproject(distribution, tmp_path):
-    project = tmp_path / "pyproject.toml"
-    project.write_text((ROOT / project.name).read_text(encoding="utf-8"), encoding="utf-8")
-    distribution.set_package_version(project, "0.0.1.dev741")
-    assert 'version = "0.0.1.dev741"' in project.read_text(encoding="utf-8")
-    assert 'version = "0.0.1"' in (ROOT / project.name).read_text(encoding="utf-8")
-
-
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [

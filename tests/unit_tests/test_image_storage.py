@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from time import time
 from types import SimpleNamespace
@@ -51,10 +52,27 @@ class Storage(unittest.IsolatedAsyncioTestCase):
     async def start(self, provider, *responses):
         self.responses.extend(responses)
         self.files = pictures.ScreenFiles(provider, "offline")
-        self.trace = Trace(await self.enterAsyncContext(self.client()), provider)
+        # The panel sets its reasoning defaults after constructing the screenshot store.
+        http = await self.enterAsyncContext(self.client())
+        self.trace = Trace(http, replace(provider, reasoning_modes=(True, False)))
         self.files.begin(self.trace)
         self.addAsyncCleanup(self.files.close)
         self.addAsyncCleanup(self.files.finish)
+
+    async def history_reference(self):
+        obs = {"role": "user", "content": [INLINE, AX]}
+        frame = SimpleNamespace(seq=1, observed_ms=0)
+        self.trace.log["frame_images"] = {"1": {"checksum": digest(RAW)}}
+        first = self.files.request(self.trace, View("think", 1, frame, [obs]))
+        self.assertIs(first.messages[0], obs)
+        await asyncio.gather(*self.files.tasks)
+        followup = Trace(self.trace.http, replace(self.trace.provider, reasoning_modes=(False, True)))
+        self.files.begin(followup)
+        messages = [obs, {"role": "assistant", "content": "done"}, obs]
+        view = self.files.request(followup, View("fast", 2, frame, messages))
+        self.assertEqual(pictures.image_usage(view.messages)["history_files"], 1)
+        self.assertEqual(obs["content"], [INLINE, AX])
+        return view.messages[0]["content"][0]
 
     async def test_dashscope_signed_form_and_reference_preserve_ax_and_no_api_key(self):
         await self.start(PROVIDERS["bailian"], self.policy(), httpx.Response(200))
@@ -154,7 +172,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             httpx.Response(200, json=info),
             httpx.Response(200, json={"id": info["id"], "deleted": True}),
         )
-        self.assertEqual(await self.files.upload(self.trace, RAW), {"type": "file", "file_id": info["id"]})
+        self.assertEqual(await self.history_reference(), {"type": "file", "file_id": info["id"]})
         self.assertEqual(await self.files.upload(self.trace, RAW), {"type": "file", "file_id": info["id"]})
         await self.files.close()
         post, delete = self.requests
@@ -178,7 +196,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             httpx.Response(200, json=info),
             httpx.Response(200, json={"id": info["id"], "type": "file_deleted"}),
         )
-        self.assertEqual(await self.files.upload(self.trace, RAW), {"type": "file", "file_id": info["id"]})
+        self.assertEqual(await self.history_reference(), {"type": "file", "file_id": info["id"]})
         await self.files.close()
         post, delete = self.requests
         self.assertIn(b"expires_in_seconds", post.content)
@@ -200,7 +218,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             httpx.Response(200, json={**info, "status": "active"}),
             httpx.Response(200, json={"id": info["id"], "deleted": True}),
         )
-        self.assertEqual(await self.files.upload(self.trace, RAW), {"type": "file", "file_id": info["id"]})
+        self.assertEqual(await self.history_reference(), {"type": "file", "file_id": info["id"]})
         await self.files.close()
         post, get, delete = self.requests
         self.assertIn(b"expire_at", post.content)
@@ -223,7 +241,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             httpx.Response(200, json={"file": info}),
             httpx.Response(200, json={}),
         )
-        self.assertEqual(await self.files.upload(self.trace, RAW), {"type": "file", "file_id": GEMINI_FILE})
+        self.assertEqual(await self.history_reference(), {"type": "file", "file_id": GEMINI_FILE})
         await self.files.close()
         start, post, delete = self.requests
         self.assertEqual(start.headers["x-goog-upload-command"], "start")

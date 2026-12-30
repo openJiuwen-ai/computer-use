@@ -57,8 +57,6 @@ def _document(path: Path | None = None):
 
 
 def parse_document(path: Path, text: str) -> dict:
-    if not text.strip():
-        return {}
     value = _parse_yaml(text, path) if _is_yaml(path) else json.loads(text)
     if not isinstance(value, dict):
         raise TypeError("Agent configuration must be a mapping.")

@@ -64,7 +64,17 @@ async function probe() {
   assert.ok(await evaluate("!!document.querySelector('#menu .pop')"), "drag is not a click outside the menu");
   assert.equal(await gesture(await point("#menu button"), 9, 5), 0, "menu action");
   await emit({type:"started", id:"a", kind:"text", text:"sample"});
-  await emit({type:"status", id:"a", busy:false, outcome:"answered", text:"abcde abcde abcde"});
+  const label = () => evaluate("document.querySelector('.activity-label').textContent");
+  await emit({type:"status", id:"a", busy:true, step:true, phase:"acting", text:"查看日程"});
+  assert.equal(await label(), "查看日程");
+  await emit({type:"started", id:"b", kind:"text", text:"补充"});
+  await emit({type:"status", id:"b", busy:true, step:true, text:"已收到补充"});
+  await emit({type:"status", id:"b", busy:true, step:true, text:"画面已更新，正在核对…"});
+  await emit({type:"status", id:"b", busy:true, step:true, phase:"checking", text:"正在核对操作结果…"});
+  assert.equal(await label(), "查看日程");
+  await emit({type:"status", id:"b", busy:true, step:true, phase:"acting", text:"正在操作…"});
+  assert.equal(await label(), "正在操作…");
+  await emit({type:"status", id:"b", busy:false, outcome:"answered", text:"abcde abcde abcde"});
   assert.equal(await gesture(await point("#answer", 1, 10), 11, 8), 1, "reply edge");
   assert.equal(await gesture(await point("#answer", 19, 10), 65), 0);
   assert.ok(await evaluate("getSelection().toString().length > 0"), "reply selection");

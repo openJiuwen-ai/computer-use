@@ -21,6 +21,8 @@ class Provider:
     model: str
     key_env: str | None = None
     protocol: str = "chat_completions"
+    # Optional desktop preferences for deep decisions and continuous actions.
+    reasoning_modes: tuple[bool, bool] | None = None
 
 
 PROVIDERS = {
