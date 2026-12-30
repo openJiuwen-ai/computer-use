@@ -343,10 +343,10 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("list_windows" in fast, desktop)
 
     def desktop_clients(self, platform):
-        clients = [MagicMock() for _ in range(2 if platform == "win32" else 3)]
+        count = 2 if platform == "win32" else 3
+        clients = [MagicMock(_frame_display=MagicMock(return_value=None)) for _ in range(count)]
         for client in clients:
             client.__enter__.return_value = client
-            client._frame_display.return_value = None
         writer, reader = clients[:2]
         reader.list_apps.return_value = [SimpleNamespace(display_name="A", is_running=True, visible_window_count=1)]
         reader.list_windows.return_value.windows = [

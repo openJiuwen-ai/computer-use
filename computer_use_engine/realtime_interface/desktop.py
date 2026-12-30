@@ -208,6 +208,11 @@ def _patch_preserves_structure(old, new):
     return [row for row in before if row[0] in common] == [row for row in after if row[0] in common]
 
 
+def _frame_key(frame: Frame):
+    """Frame IDs can repeat across streams with different screen geometry."""
+    return frame.frame_id, frame.width, frame.height, frame.origin, frame.scale
+
+
 class Screen:
     """A native latest-frame ring. A confirmation can advance even on an unchanged display."""
 
@@ -294,13 +299,7 @@ class Screen:
         frame = self.latest(floor)
         # The stream's content key also owns the immutable full-size pixel buffer.
         metadata = replace(frame, pixels=b"", _content_key=None, _renderer=None)
-        if (
-            self.previous is not None
-            and self.previous.frame.frame_id == frame.frame_id
-            and self.previous.source == (frame.width, frame.height)
-            and self.previous.frame.origin == frame.origin
-            and self.previous.frame.scale == frame.scale
-        ):
+        if self.previous is not None and _frame_key(self.previous.frame) == _frame_key(frame):
             return replace(self.previous, frame=metadata)
         source = frame.width, frame.height
         # Splitting channels costs more than it saves on tiny images.
