@@ -46,6 +46,24 @@ struct DesktopGeometry: Equatable {
         height = min(maxDimension, max(1, Int(ceil(bounds.height * scale))))
     }
 
+    /// Window rectangles and CGDisplayBounds share global points. Retina pixels
+    /// must not give a smaller intersection more weight.
+    func display(for window: CGRect?, primary: CGDirectDisplayID) -> Display {
+        var choice = displays.first(where: { $0.id == primary }) ?? displays[0]
+        guard let window else { return choice }
+        var largest: CGFloat = 0
+        for display in displays {
+            let part = window.intersection(display.frame)
+            guard !part.isEmpty else { continue }
+            let area = part.width * part.height
+            if area > largest || (area == largest && display.id == primary) {
+                choice = display
+                largest = area
+            }
+        }
+        return choice
+    }
+
     /// PNG coordinates have top-left origin; Quartz desktop coordinates may be negative.
     func rect(_ desktop: CGRect) -> CGRect {
         CGRect(

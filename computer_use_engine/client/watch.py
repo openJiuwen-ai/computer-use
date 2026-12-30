@@ -163,6 +163,8 @@ class _Subscription:
             for key in ("selector", "title"):
                 if self.spec[key]:
                     params[key] = self.spec[key]
+        if self.spec.get("display"):
+            params["displayId"] = self.spec["display"]
         if self.spec["region"]:
             params["region"] = dict(zip(("x", "y", "width", "height"), self.spec["region"], strict=True))
         if self.shared:
@@ -327,7 +329,7 @@ class _Subscription:
 
 async def watch(
     controller, *, kind, selector=None, title=None, region=None, fps=60, window=None,
-    surface=None, native=None, require_exact=False, timeout_ms=15000,
+    surface=None, native=None, require_exact=False, timeout_ms=15000, display=None,
 ):
     if not is_exact_type(fps, int) or not 1 <= fps <= 60:
         raise local_failure("fps must be an integer from 1 to 60")
@@ -347,7 +349,7 @@ async def watch(
         raise local_failure("driver cannot watch this exact window", "unsupported_operation")
     spec = {
         "kind": kind, "selector": selector, "title": title, "region": region, "window": window,
-        "surface": surface, "native": native,
+        "surface": surface, "native": native, "display": display,
     }
     active = _watches(controller).active
     lease = _Subscription(controller, spec, fps, shared=shared)

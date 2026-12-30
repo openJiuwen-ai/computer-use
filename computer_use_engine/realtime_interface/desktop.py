@@ -90,6 +90,9 @@ class Observation:
         """Optional screen geometry from the retained window, never a live lookup."""
         if self._capture is None:
             return None
+        screen = self.state().get("screen", {})
+        if "window" in screen:
+            return tuple(screen["window"]) if screen["window"] else None
         try:
             return evidence.window_bounds(self._capture, self._native)
         except (LookupError, ValueError, TypeError, ComputerUseError):
@@ -210,15 +213,18 @@ class Screen:
 
     FPS = 30
 
-    def __init__(self, computer: Computer, max_side: int, thumbnail_size=None):
+    def __init__(self, computer: Computer, max_side: int, thumbnail_size=None, *, follow_foreground=False):
         self.computer = computer
         self.max_side = max_side
         self.thumbnail_size = thumbnail_size
         self.stream = None
+        self.display = None
+        self.follow_foreground = follow_foreground
         self.previous = None
         self._resize_pool = None
 
     def close(self):
+        self.display = None
         stream, self.stream = self.stream, None
         pool, self._resize_pool = self._resize_pool, None
         self.previous = None
@@ -229,9 +235,23 @@ class Screen:
             if pool is not None:
                 pool.shutdown()
 
+    def follow(self, bounds=None):
+        """Rebind only when the selected monitor or its pixel transform changed."""
+        display = self.computer._frame_display(bounds)  # pylint: disable=protected-access
+        if display == self.display:
+            return False
+        self.close()
+        self.display = display
+        return True
+
     def start(self):
         if self.stream is None:
-            self.stream = self.computer.watch(fps=self.FPS)
+            if self.follow_foreground and self.display is None:
+                self.follow()
+            if self.display is None:
+                self.stream = self.computer.watch(fps=self.FPS)
+            else:
+                self.stream = self.computer._watch_display(self.display["id"], self.FPS)  # pylint: disable=protected-access
 
     def _latest(self, floor):
         previous = self.previous.frame if self.previous else None
@@ -278,6 +298,8 @@ class Screen:
             self.previous is not None
             and self.previous.frame.frame_id == frame.frame_id
             and self.previous.source == (frame.width, frame.height)
+            and self.previous.frame.origin == frame.origin
+            and self.previous.frame.scale == frame.scale
         ):
             return replace(self.previous, frame=metadata)
         source = frame.width, frame.height
@@ -393,7 +415,9 @@ class Desktop:
                 share = sys.platform == "win32" and on_demand and mode == "hybrid"
                 if share:
                     self._desktop_epoch = object()
-                self.screen = Screen(self.writer if share else connect(), max_side, thumbnail_size)
+                self.screen = Screen(
+                    self.writer if share else connect(), max_side, thumbnail_size, follow_foreground=mode == "hybrid"
+                )
             self._encoder = (
                 stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="frame"))
                 if self.screen
@@ -506,6 +530,8 @@ class Desktop:
             raise ValueError("This runtime did not request images")
         # A quiet producer can hold the same frame beyond a polling interval.
         # Ask it for a new confirmation before treating the screen as stable.
+        if self.screen.display:
+            self.screen.follow()
         return self.screen.latest(max(floor, time.time() - 1 / self.screen.FPS))
 
     def _paired_read(self, floor, issues, *, overlap):
@@ -603,6 +629,19 @@ class Desktop:
         with display_read_results(lambda _: None):
             meta = evidence.directory(capture) if capture and self._mode == "hybrid" else {}
         current = evidence.current_window(meta)
+        native = current.get("native_window") if current.get("current") else None
+        bounds = None
+        if image and self.screen and self.screen.display:
+            if capture:
+                try:
+                    with display_read_results(lambda _: None):
+                        bounds = evidence.window_bounds(capture, native)
+                except (LookupError, ValueError, TypeError, ComputerUseError):
+                    pass
+            # AX and JPEG were acquired concurrently. A display transition
+            # invalidates only the speculative pixels, never the AX bindings.
+            if self.screen.follow(bounds):
+                image = self.screen.read(max(floor, time.time()))
         tree = capture.text if capture else report
         if self._scope:
             tree = evidence.scoped_tree(tree, meta)
@@ -628,6 +667,15 @@ class Desktop:
                     "foreground app, sampled concurrently" if capture else "unavailable"
                 ),
             }
+            if self.screen and self.screen.display:
+                state["screen"].update(
+                    area="foreground display",
+                    display=self.screen.display["id"],
+                    origin=image.frame.origin,
+                    scale=image.frame.scale,
+                    pixels=image.source,
+                    window=bounds,
+                )
             text = f"Image {image.width}x{image.height} px (0,0 top left)\n" + text
         return Observation(
             seq,
@@ -641,7 +689,7 @@ class Desktop:
             capture,
             json.dumps(state, ensure_ascii=False),
             evidence.published_windows(tree, meta.get("windows", [])),
-            current.get("native_window") if current.get("current") else None,
+            native,
             meta.get("input_state") == "member",
             meta.get("platform"),
         )

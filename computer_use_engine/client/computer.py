@@ -298,6 +298,28 @@ class Computer:
         return self._global_input("showWindow", {"window": window})
 
     @synchronous
+    async def _frame_display(self, bounds):
+        """Select a display without changing the active stream or reading another AX tree."""
+        from .watch import _needs_frame_negotiation
+
+        transport = self._controller.transport
+        if _needs_frame_negotiation(transport):
+            await transport.connect()
+        if "nativeFrameDisplayV1" not in transport.capabilities:
+            return None
+        params = {"action": "display"}
+        if bounds:
+            params["bounds"] = list(bounds)
+        reply = await transport.request("frameStream", params, {"timeoutMs": 1000})
+        return reply["display"]
+
+    @synchronous
+    async def _watch_display(self, display, fps):
+        from .watch import watch as start_watch
+
+        return await start_watch(self._controller, kind="desktop", display=display, fps=fps)
+
+    @synchronous
     async def watch(self, *, region=None, fps=60):
         """Start a desktop frame stream and return its latest-frame view."""
         from .watch import watch as start_watch

@@ -65,6 +65,10 @@ class Frame:
 
     def state(self, previous=None):
         state = self.view.state(after=previous.view) if previous else self.view.state()
+        # Keep native display geometry in the observation journal. Only the
+        # decision image has coordinates the model should refer to.
+        if "display" in state.get("screen", {}):
+            state["screen"] = {k: state["screen"][k] for k in ("width", "height", "area", "accessibility")}
         return self.windows.project(self.view, state) if self.windows else state
 
 

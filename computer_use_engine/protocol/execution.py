@@ -950,6 +950,10 @@ _schemas = {
         )
     ),
     "frameStream": union(
+        obj({"display": obj(dict(
+            id=identity, x=number(), y=number(), width=number(min=1), height=number(min=1),
+            pixelWidth=number(min=1), pixelHeight=number(min=1),
+        ))}),
         obj({
             "name": identity,
             "kind": enum("desktop", "app", "window", "region"),

@@ -47,6 +47,7 @@ def connection():
     transport = SimpleNamespace()
     client = MagicMock(_controller=SimpleNamespace(transport=transport))
     client.transport = transport
+    client._frame_display.return_value = None
     client.__enter__.return_value = client
     for method in ("click", "press_key", "paste", "type_text", "drag", "scroll"):
         getattr(client, method).return_value = SENT
