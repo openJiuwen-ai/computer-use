@@ -10,6 +10,7 @@ export function macVoicePort(
   python: string,
   receive: (frame: Frame) => Promise<void>,
   connect: (callback: typeof receive) => ReturnType<typeof nativePort>,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   let worker: ReturnType<typeof start> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -35,6 +36,7 @@ export function macVoicePort(
 
   function start() {
     const child = spawn(python, ["-I", "-B", "-u", "-X", "utf8", "-m", "computer_use_agent.cli.mac_voice"], {
+      env,
       stdio: ["pipe", "pipe", "ignore"],
     });
     function fail(error: string) {

@@ -60,6 +60,7 @@ contextBridge.exposeInMainWorld("panel", {
   },
   windows: process.platform === "win32",
   voice: process.platform === "darwin" || process.platform === "win32",
+  chooseVoiceDirectory: () => ipcRenderer.invoke("choose-voice-directory"),
   material: process.argv.find((value) => value.startsWith("--material="))?.split("=")[1],
   send: (message: Record<string, unknown>) => ipcRenderer.send("command", message),
   resize: (width: number, height: number) => ipcRenderer.send("resize-panel", width, height),

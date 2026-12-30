@@ -9,6 +9,7 @@ from importlib import import_module
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
+from computer_use_agent.voice.model import LocalModelError
 from computer_use_agent.voice.pcm import source_to_samples
 
 from .dictation import MODEL_ERROR, SELECTION_ERROR, Decoder, load_recognizer, send_event
@@ -229,7 +230,10 @@ class Worker:
             try:
                 self.recognizer = load_recognizer()
             except (ImportError, OSError):
+                self.send({"type": "voice_model", "downloading": False, "error": _COMPONENT_ERROR})
                 return _COMPONENT_ERROR
+            except LocalModelError as error:
+                return str(error)
             except (ValueError, RuntimeError):
                 return MODEL_ERROR
         return None
@@ -397,6 +401,7 @@ def main():
     try:
         import_module("numpy")
     except (ImportError, OSError):
+        send_event({"type": "voice_model", "downloading": False, "error": _COMPONENT_ERROR})
         for line in sys.stdin:
             msg = json.loads(line)
             if msg.get("action") == "listen":

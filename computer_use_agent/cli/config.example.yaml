@@ -8,6 +8,11 @@ api_key: ""
 # model_request_config:
 #   temperature: 0
 
+# Optional SenseVoice Small directory with model.int8.onnx or model.onnx and matching tokens.txt.
+# Relative paths start at this file's directory. Omit to use the cache, then the bundled model if available.
+# asr:
+#   model_dir: "~/models/sensevoice"
+
 # Desktop and agent behavior. Uncomment to override the entry point's observation default.
 # continuous_observation: true
 allow_global_input: true

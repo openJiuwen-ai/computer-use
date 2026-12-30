@@ -61,7 +61,7 @@ def test_mac_stream_uses_fresh_context_after_cancel_and_submits_final_once():
     ]
 
 
-def test_ordinary_decoder_downloads_once_and_verifies_cache(monkeypatch, tmp_path):
+def test_ordinary_decoder_downloads_once_and_replaces_a_broken_pair(monkeypatch, tmp_path, sensevoice_probe):
     import hashlib
     import io
 
@@ -102,23 +102,29 @@ def test_ordinary_decoder_downloads_once_and_verifies_cache(monkeypatch, tmp_pat
     assert [e["downloading"] for e in events] == [True, False, False]
     (root / names[0]).write_bytes(b"bad")
     dictation.load_recognizer()
-    assert fetch.call_count == 3
+    assert [call.args[0] for call in fetch.call_args_list] == [url for _, url, _ in files] * 2
+    assert [e["downloading"] for e in events] == [True, False, False, True, False]
+    assert all((root / name).read_bytes() == b"valid" for name in names)
 
 
-def test_import_voice_without_agent_setup_or_network(monkeypatch, tmp_path):
+def test_import_voice_without_agent_setup_or_network(monkeypatch, tmp_path, sensevoice_probe):
     from computer_use_agent.cli import live
     from computer_use_agent.voice import model
 
-    imported = []
-    monkeypatch.setattr(model, "import_sensevoice", lambda source: imported.append(source))
+    (tmp_path / "model.onnx").write_bytes(b"custom model")
+    (tmp_path / "tokens.txt").write_bytes(b"custom tokens")
+    monkeypatch.setattr(model, "voice_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=AssertionError("unexpected network")))
     monkeypatch.setattr(live, "_select_model", Mock(side_effect=AssertionError("Unexpected Agent startup")))
 
     assert live.main(["--import-voice", str(tmp_path)]) == 0
-    assert imported == [tmp_path]
+    cache = model.imported_sensevoice_dir()
+    assert model.ensure_sensevoice() == (cache / "model.onnx", cache / "tokens.txt")
+    assert (cache / "model.onnx").read_bytes() == b"custom model"
+    assert (cache / "tokens.txt").read_bytes() == b"custom tokens"
 
 
-def test_interrupted_download_can_be_retried_offline(monkeypatch, tmp_path):
-    import hashlib
+def test_interrupted_download_can_be_retried_offline(monkeypatch, tmp_path, sensevoice_probe):
     from http.client import IncompleteRead
 
     import pytest
@@ -128,14 +134,16 @@ def test_interrupted_download_can_be_retried_offline(monkeypatch, tmp_path):
 
     events = []
     monkeypatch.setattr(model, "voice_dir", lambda: tmp_path)
-    files = [("tokens.txt", "https://example.invalid/tokens.txt", hashlib.sha256(b"ok").hexdigest())]
-    monkeypatch.setattr(model, "SENSEVOICE_FILES", files)
     monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=IncompleteRead(b"o")))
     monkeypatch.setattr(dictation, "send_event", events.append)
     monkeypatch.setitem(sys.modules, "sherpa_onnx", Mock())
     with pytest.raises(ValueError, match="--import-voice"):
         dictation.load_recognizer()
     assert [event["downloading"] for event in events] == [True, False]
-    assert not (tmp_path / model.SENSEVOICE_NAME / "tokens.txt").exists()
-    (tmp_path / "tokens.txt").write_bytes(b"ok")
-    assert model.import_sensevoice(tmp_path) == tmp_path / model.SENSEVOICE_NAME
+    root = tmp_path / model.SENSEVOICE_NAME
+    assert not root.exists()
+    (tmp_path / "model.int8.onnx").write_bytes(b"custom model")
+    (tmp_path / "tokens.txt").write_bytes(b"custom tokens")
+    assert model.import_sensevoice(tmp_path) == model.imported_sensevoice_dir()
+    dictation.load_recognizer()
+    assert [event["downloading"] for event in events] == [True, False, False]

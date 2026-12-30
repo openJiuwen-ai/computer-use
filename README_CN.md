@@ -143,6 +143,8 @@ macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动�
 
 macOS 和 Windows 的[安装包](PACKAGING.md#桌面助手安装包)默认打开[桌面助手](computer_use_agent/async_agent/README.md)。前台使用 Serial P 和全局键鼠。空闲且关麦时，点击底栏「前台」切换到原版 Agent 后台操作，关闭全局键鼠。两种模式分别保留会话，都可能向模型发送指令、截图、无障碍信息和历史。拖动浮窗边缘的空白处可移动窗口。通过「更多操作 → 设置 → 界面语言」切换中文或英文。
 
+安装包内置 SenseVoice Small，首次听写可离线加载。也可在「更多操作 → 设置 → 语音识别」中[校验本地模型、直接使用或导入默认缓存](docs/realtime.md#本机听写模型)。
+
 源码使用 `--extra desktop --extra agent` 安装两种模式的依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。原生实时模式请使用下方的 `--legacy` 入口。
 
 **配置首个模型。** 首次启动时如果还没有模型，悬浮窗会打开配置页。选择服务商，确认服务地址（Base URL）和模型名，按需填写 API Key。可选的别名用于菜单显示，实际请求使用模型名。面板在本地识别[协议与模型能力](computer_use_agent/async_agent/PROVIDERS.md)。前台支持 Chat Completions、Responses、Anthropic Messages 和 Gemini。后台支持 Chat Completions 和 Responses。
@@ -181,7 +183,7 @@ uv run --no-sync openjiuwen-cua --legacy
 
 正式版从「更多操作」查看「本机权限」，开发版直接点击权限状态。macOS 可打开授权引导并重新检查，普通模式听写只需麦克风权限。Windows 请允许桌面应用访问麦克风。文字输入无需语音授权。
 
-**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 240 MB 的 SenseVoice Small，支持普通话和中英混说。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#本机听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
+**macOS 和 Windows 听写模型。** 默认的 SenseVoice Small（约 240 MB）支持普通话和中英混说。也可使用通过试解码的自备 SenseVoice Small 模型。普通模式默认先检查用户缓存，再加载安装包内置模型。两者都不可用时，面板在后台下载并校验模型，期间可使用文字输入。在「更多操作 → 语音识别」中可[校验并使用本地目录或导入默认缓存](docs/realtime.md#本机听写模型)。也可配置 `asr.model_dir` 或运行 `openjiuwen-cua --import-voice DIR`。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
 
 **多人选声（可选）。** 运行 `uv run --extra live openjiuwen-cua --prepare-speakers` 下载约 48 MB 的[选声模型](docs/realtime.md#普通模式多人选声)，重启普通模式面板后生效。无需预录声纹。轮流讲话时，每句可换人。两人同时说话时，面板尽量保留一句中正在说话的人，同时开口时优先选择较响的一人。只提交选中一路的文字，仍可能听错或选错。
 

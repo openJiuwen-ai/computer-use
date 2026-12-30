@@ -2,6 +2,7 @@
 """Assemble a relocatable signed desktop app from a macOS SDK wheel and standalone CPython."""
 
 import argparse
+import logging
 import os
 import plistlib
 import runpy
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from desktop_runtime import install_packages
 from desktop_ui import build_ui
+from desktop_voice import bundle_sensevoice
 
 PRODUCT = "openJiuwen CUA"
 SWIFT_RELEASE = ("-O", "-whole-module-optimization")
@@ -76,13 +78,14 @@ def frontend(home, cli, archive, work, arch):
     build_glass(home, arch)
     run("ditto", "-x", "-k", "--noqtn", archive, home)
     run("lipo", "-verify_arch", arch, home / "Electron.app/Contents/MacOS/Electron")
-    panel = work / "Panel.app"
+    panel_build = runpy.run_path(str(cli / "panel_build.py"))
+    panel = work / panel_build["PANEL_BUNDLE_NAME"]
     sources = {path.name: path.read_bytes() for path in (cli / "panel").glob("*.swift")}
     flags = [*SWIFT_RELEASE, "-swift-version", "5", "-parse-as-library", "-target", f"{arch}-apple-macosx13.0"]
-    build = runpy.run_path(str(cli / "panel_build.py"))["_build"]
-    build(panel, flags, sources, (cli / "panel/JiuwenCUA.png").read_bytes())
-    panel.rename(home / "Panel.app")
-    shutil.copy2(home / "Panel.app/Contents/Resources/JiuwenCUA.icns", home)
+    panel_build["_build"](panel, flags, sources, (cli / "panel/JiuwenCUA.png").read_bytes())
+    installed = panel.rename(home / panel.name)
+    shutil.copy2(installed / "Contents/Resources/JiuwenCUA.icns", home)
+    return installed
 
 
 def launcher(app, arch, version):
@@ -102,6 +105,7 @@ def launcher(app, arch, version):
     info = {
         "CFBundleIdentifier": "com.openjiuwen.cua.desktop",
         "CFBundleName": PRODUCT,
+        "CFBundleDisplayName": PRODUCT,
         "CFBundleExecutable": executable.name,
         "CFBundleIconFile": "JiuwenCUA.icns",
         "CFBundlePackageType": "APPL",
@@ -114,7 +118,7 @@ def launcher(app, arch, version):
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
 
 
-def sign_app(app, work, identity):
+def sign_app(app, work, identity, panel):
     home = app / "Contents/Resources"
     jit = work / "jit.plist"
     jit.write_bytes(plistlib.dumps({"com.apple.security.cs.allow-jit": True}))
@@ -142,16 +146,22 @@ def sign_app(app, work, identity):
     for helper in frameworks.glob("*.app"):
         sign(helper, jit)
     sign(electron, jit)
-    sign(home / "Panel.app", audio)
+    sign(panel, audio)
     sign(app)
     run("codesign", "--verify", "--deep", "--strict", app)
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("python", "wheel", "electron", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--arch", choices=("arm64", "x86_64"), required=True)
+    parser.add_argument(
+        "--sensevoice-dir",
+        type=Path,
+        help="Local SenseVoice Small folder. Otherwise use the build cache (CUA_SENSEVOICE_CACHE_DIR) or download.",
+    )
     args = parser.parse_args()
     identity = os.environ["CUA_MACOS_SIGN_IDENTITY"]
     if identity in ("", "-"):
@@ -168,9 +178,10 @@ def main():
         home = app / "Contents/Resources"
         home.mkdir(parents=True)
         cli = runtime(home, args.python, args.wheel.resolve(), args.arch)
-        frontend(home, cli, args.electron, work, args.arch)
+        bundle_sensevoice(cli, args.sensevoice_dir, home / "python/bin/python3.12")
+        panel = frontend(home, cli, args.electron, work, args.arch)
         launcher(app, args.arch, version)
-        sign_app(app, work, identity)
+        sign_app(app, work, identity, panel)
         (volume / "Applications").symlink_to("/Applications")
         candidate = work / image.name
         run("hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname", PRODUCT, "-srcfolder", volume, candidate)
