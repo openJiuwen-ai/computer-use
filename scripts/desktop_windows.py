@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import zipfile
@@ -70,7 +71,9 @@ def main():
     args = parser.parse_args()
     version = args.wheel.name.split("-")[1].split("+")[0]
     args.output.mkdir(parents=True, exist_ok=True)
-    setup = args.output.resolve() / f"openJiuwen-CUA-{version}-Windows-x64.exe"
+    label = re.sub(r"b(?=[0-9]+$)", "-beta.", version)
+    display = re.sub(r"b(?=[0-9]+$)", " Beta ", version)
+    setup = args.output.resolve() / f"openJiuwen-CUA-{label}-Windows-x64.exe"
     if setup.exists():
         parser.error(f"Will not overwrite {setup}")
     with tempfile.TemporaryDirectory(dir=setup.parent) as temp:
@@ -86,7 +89,8 @@ def main():
             [
                 args.iscc,
                 "/Qp",
-                f"/DReleaseVersion={version}",
+                f"/DReleaseVersion={display}",
+                f"/DFileVersion={version.replace('b', '.')}",
                 f"/DStage={work}",
                 f"/O{work}",
                 f"/F{setup.stem}",

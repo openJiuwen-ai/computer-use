@@ -1106,3 +1106,21 @@ test("execution switches keep the panel counter and background never takes the p
   assert.deepEqual(passive,[true,false]);
   assert.equal(focusReleases,1);
 });
+
+test("reasoning changes keep the host session and exclude unrelated fields", () => {
+  const host = [], view = [];
+  const bridge = new Bridge({host:m=>host.push(m),view:m=>view.push(m),native(){},releaseFocus(){}},false);
+  bridge.host({type:"status", configured:true, asyncAgent:true});
+  const toggle = {action:"set_reasoning", request:"1", stage:"fast", enabled:true};
+  bridge.command({...toggle,apiKey:"hidden"});
+  assert.equal(host.at(-1).stage,"fast");
+  assert.equal(host.at(-1).apiKey,undefined);
+  bridge.host({type:"reasoning",request:"1",success:true,reasoning:{high:true,fast:true}});
+  assert.equal(view.at(-1).reasoning.fast,true);
+  bridge.command({...toggle,request:"2",stage:"background"});
+  assert.equal(view.at(-1).success,false);
+  bridge.command({action:"submit",text:"work"});
+  bridge.command({...toggle,request:"3"});
+  assert.equal(view.at(-1).success,false);
+  assert.equal(host.at(-1).text,"work");
+});

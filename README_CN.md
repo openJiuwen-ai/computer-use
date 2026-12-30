@@ -141,13 +141,13 @@ macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 和 Windows 的[安装包](PACKAGING.md#桌面助手安装包)默认打开[桌面助手](computer_use_agent/async_agent/README.md)。前台使用 Serial P 和全局键鼠。空闲且关麦时，点击底栏「前台」切换到原版 Agent 后台操作，关闭全局键鼠。两种模式分别保留会话，都可能向模型发送指令、截图、无障碍信息和历史。拖动浮窗边缘的空白处可移动窗口。通过「更多操作 → 设置 → 界面语言」切换中文或英文。
+macOS 和 Windows 的[安装包](PACKAGING.md#桌面助手安装包)默认打开[桌面助手](computer_use_agent/async_agent/README.md)。默认使用原版 Agent 在后台操作，关闭全局键鼠。空闲且关麦时，点击底栏「后台」切换到使用全局键鼠的 Serial P 前台操作。两种模式分别保留会话，都可能向模型发送指令、截图、无障碍信息和历史。拖动浮窗边缘的空白处可移动窗口。通过「更多操作 → 设置 → 界面语言」切换中文或英文。
 
 安装包内置 SenseVoice Small，首次听写可离线加载。也可在「更多操作 → 设置 → 语音识别」中[校验本地模型、直接使用或导入默认缓存](docs/realtime.md#本机听写模型)。
 
 源码使用 `--extra desktop --extra agent` 安装两种模式的依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。原生实时模式请使用下方的 `--legacy` 入口。
 
-**配置首个模型。** 首次启动时如果还没有模型，悬浮窗会打开配置页。选择服务商，确认服务地址（Base URL）和模型名，按需填写 API Key。可选的别名用于菜单显示，实际请求使用模型名。面板在本地识别[协议与模型能力](computer_use_agent/async_agent/PROVIDERS.md)。前台支持 Chat Completions、Responses、Anthropic Messages 和 Gemini。后台支持 Chat Completions 和 Responses。
+**配置首个模型。** 首次启动时如果还没有模型，悬浮窗会打开配置页。选择服务商，确认服务地址（Base URL）和模型名，按需填写 API Key。可选的别名用于菜单显示，实际请求使用模型名。面板在本地识别[协议与模型能力](computer_use_agent/async_agent/PROVIDERS.md)。前台和后台均支持 Chat Completions 和 Responses。其他协议的已有配置保留在本机，本版暂不显示。
 
 可先点「测试连接」。桌面助手发送合成色块和文字，检查视觉和流式回复，并按可用能力测试快慢档请求与文件引用。实时模式建立 WebSocket 连接并等待服务确认会话。测试不采集桌面或麦克风，可能产生服务费用。点击「保存并使用」开启会话。如果模型清单原本为空，首个模型会成为默认模型。
 

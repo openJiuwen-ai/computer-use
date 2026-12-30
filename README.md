@@ -141,13 +141,13 @@ The desktop assistant shows a pointer from the first desktop observation through
 
 ### openJiuwen CUA floating panel
 
-The [macOS and Windows installers](PACKAGING.md#桌面助手安装包) open the [desktop panel](computer_use_agent/async_agent/README.md). Foreground mode uses Serial P and global input. Select **Front → Background** while idle to run the original Agent with window controls and global input disabled. The modes retain separate chats. Both may send screenshots, accessibility data and history to the chosen service. Drag empty panel edges to move it. Choose **More → Settings → Language** to switch between Chinese and English.
+The [macOS and Windows installers](PACKAGING.md#桌面助手安装包) open the [desktop panel](computer_use_agent/async_agent/README.md). The panel starts in background mode with the original Agent and global input disabled. When idle with the microphone off, choose **Back → Foreground** to use Serial P with global input. The modes retain separate chats. Both may send screenshots, accessibility data and history to the chosen service. Drag empty panel edges to move it. Choose **More → Settings → Language** to switch between Chinese and English.
 
 The installers include SenseVoice Small for offline dictation. Under **More → Settings → Speech Recognition**, you can [verify a local model](docs/realtime.md#本机听写模型), use it in place or import it into the default cache.
 
 For both modes, install with `--extra desktop --extra agent`, build the SDK, then run `uv run --no-sync openjiuwen-cua --async-agent`. Follow the `--legacy` instructions below for Realtime.
 
-**Set up your first model.** If you launch the panel without a configured model, it opens **配置首个模型**. Select the provider, confirm the Base URL and model name, and enter an API key if required. An optional alias appears in menus. Requests use the model name. The panel detects [supported protocols and model features](computer_use_agent/async_agent/PROVIDERS.md) locally. Foreground supports streaming Chat Completions, Responses, Anthropic Messages and Gemini. Background supports Chat Completions and Responses.
+**Set up your first model.** If you launch the panel without a configured model, it opens **配置首个模型**. Select the provider, confirm the Base URL and model name, and enter an API key if required. An optional alias appears in menus. Requests use the model name. The panel detects [supported protocols and model features](computer_use_agent/async_agent/PROVIDERS.md) locally. Both desktop modes support Chat Completions and Responses. Other saved protocols are retained but hidden in this release.
 
 Optionally click **测试连接**. The desktop panel sends synthetic color tiles to test vision and streaming. It also checks reasoning options and file references when applicable. Realtime opens a WebSocket and waits for session confirmation. Neither test captures your desktop or microphone. Service charges may apply. Click **保存并使用** to start a session. The first model added to an empty catalog becomes the default.
 

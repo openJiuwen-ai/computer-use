@@ -52,13 +52,10 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
     switch = {"action": "switch_execution", "request": "mode", "executionMode": "background"}
 
     async def commands():
-        assert len(foreground) == 1 and not background
-        assert sent[-1]["asyncAgent"] and sent[-1]["globalInput"]
-        yield switch
-        assert sent[-1]["type"] == "execution" and sent[-1]["success"]
+        assert len(background) == 1 and not foreground
+        assert sent[-1]["asyncAgent"]
         assert sent[-1]["executionMode"] == "background" and not sent[-1]["globalInput"]
         (panel,) = background
-        assert panel.conversation != foreground[0].conversation
         toolkit = panel.agent.toolkit
         assert not toolkit.config.allow_global_input and toolkit.config.input_mode == "default"
         assert toolkit.config.continuous_observation and toolkit.config.mcp is None
@@ -80,6 +77,7 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
         assert sent[-1]["id"] == "1" and sent[-1]["text"] == "后台结果"
         yield dict(switch, executionMode="foreground")
         assert sent[-1]["success"] and sent[-1]["globalInput"]
+        assert panel.conversation != foreground[0].conversation
         assert len(foreground) == 1 and foreground[0].revision == 1
         yield {"action": "new_session", "request": "fresh"}
         generation = sent[-1]["generation"]
@@ -231,13 +229,16 @@ def test_failed_switch_leaves_foreground_and_log_io_does_not_block_commands(mode
     def unavailable(*args, **kwargs):
         raise RuntimeError("secret-model-diagnostic")
 
-    monkeypatch.setattr(live, "_ordinary", unavailable)
-
     async def commands():
+        yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
+        # Changing models closes the standby session, so switching back must create a new one.
+        yield {"action": "switch_model", "modelId": "other", "request": "change"}
+        assert sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
+        monkeypatch.setattr(live, "_ordinary", unavailable)
         yield {"action": "activity_logs", "op": "stats"}
         await asyncio.wait_for(entered.wait(), 2)
         yield {"action": "frontend_event", "kind": "input", "data": {"source": "keyboard"}}
-        assert opened[0].activity.host[-1]["source"] == "keyboard"
+        assert opened[-1].activity.host[-1]["source"] == "keyboard"
         yield {
             "action": "model_capabilities",
             "request": "cap",
@@ -247,17 +248,62 @@ def test_failed_switch_leaves_foreground_and_log_io_does_not_block_commands(mode
         assert sent[-1]["type"] == "model_caps" and sent[-1]["capabilities"]["protocol"] == "responses"
         yield {"action": "switch_execution", "request": "bad", "executionMode": "background"}
         assert not sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
-        assert not opened[0].closed and len(opened) == 1
+        assert not opened[-1].closed and len(opened) == 2
         assert "secret-model-diagnostic" not in str(sent)
         release.set()
 
     async def lines():
+        generation = None
         async for event in commands():
-            yield json.dumps(event).encode() + b"\n"
+            generation = sent[-1].get("generation", generation)
+            yield json.dumps(dict(event, generation=generation)).encode() + b"\n"
 
     async def run():
         async with asyncio.timeout(5):
             await live.serve(lines(), lambda line: sent.append(json.loads(line)), store=store, normal=normal)
 
     asyncio.run(run())
-    assert opened[0].closed
+    assert all(panel.closed for panel in opened)
+
+
+def test_shared_deep_setting_preserves_both_sessions(models, monkeypatch):
+    from computer_use_agent.async_agent.providers import reasoning
+
+    store, _ = models
+    panels, sent = {}, []
+    ordinary = live._ordinary
+
+    @asynccontextmanager
+    async def background(*args, **options):
+        async with ordinary(*args, **options) as session:
+            panels["background"] = session
+            yield session
+
+    @asynccontextmanager
+    async def front(*args, **options):
+        async with store.open(*args, **options) as session:
+            panels["foreground"] = session
+            yield session
+
+    monkeypatch.setattr(live, "_ordinary", background)
+
+    def command(action, **fields):
+        return json.dumps(dict(action=action, request="test", **fields)).encode() + b"\n"
+
+    async def inputs():
+        assert sent[-1]["reasoning"] == {"high": True, "fast": False}
+        model = panels["background"].model
+        assert model.model_config.extra_body == {"reasoning_effort": "high"}
+        yield command("switch_execution", executionMode="foreground")
+        ids = {k: v.conversation for k, v in panels.items()}
+        agent = panels["foreground"].agent
+        yield command("set_reasoning", stage="high", enabled=False)
+        assert sent[-1]["success"]
+        assert reasoning(agent._provider, False) == model.model_config.extra_body == {"reasoning_effort": "none"}
+        yield command("set_reasoning", stage="fast", enabled=True)
+        assert reasoning(agent._provider, True) == {"reasoning_effort": "high"}
+        yield command("switch_execution", executionMode="background")
+        assert model.model_config.extra_body == {"reasoning_effort": "none"}
+        assert {k: v.conversation for k, v in panels.items()} == ids
+
+    asyncio.run(live.serve(inputs(), lambda line: sent.append(json.loads(line)), store=store, normal=front))

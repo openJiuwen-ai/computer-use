@@ -330,7 +330,7 @@ function footer() {
       <path fill="#008eaf" d="M862 845l153-48-164 88Z"/>
     </svg><span>openJiuwen <b>CUA</b></span></div>` + gap +
     button("execution", (settings.execution === "background" ? t("后台") : t("前台")) + symbolPath("down", 11),
-      t("执行方式"), "execution", !!sessionRestriction() || !settings.configured || !!settings.switching) +
+      t("执行方式"), "execution", !!sessionRestriction() || !!settings.switching) +
     button("model", '<span class="ellipsis">' + escapeText(name) + "</span>" + symbolPath("down", 13),
       modelName(model), "choose", !!sessionRestriction()) + divider +
     icon("commands", "more", t("更多操作")) + panelClose();
@@ -454,8 +454,29 @@ function popup() {
     case "execution": {
       title = t("执行方式");
       const disabled = !!sessionRestriction() || !!settings.switching;
-      body = option("run-foreground", t("前台操作"), "", settings.execution === "foreground", disabled) +
-        option("run-background", t("后台操作"), "", settings.execution === "background", disabled);
+      const mode = (key: string, label: string, description: string) => {
+        const selected = settings.execution === key;
+        return button("run-" + key,
+          `<span>${escapeText(label)}<small>${escapeText(description)}</small></span>${selected ? symbolPath("check", 14) : ""}`,
+          label, selected ? "option execution-choice on" : "option execution-choice", disabled);
+      };
+      body = mode("foreground", t("前台操作"), t("实时响应你的指令，适合需要快速操作和即时协作的任务。")) +
+        mode("background", t("后台操作"), t("尽可能在后台独立执行，适合耗时较长的复杂任务。"));
+      break;
+    }
+    case "reasoning": {
+      title = t("推理强度");
+      const control = (stage: "high" | "fast", label: string) => {
+        const high = settings.reasoning[stage];
+        const caps = settings.current.capabilities;
+        const fixed = caps?.effort === "default" && caps.vision !== "unknown";
+        const level = fixed ? t("服务默认") : high ? t("高") : t("最低");
+        const disabled = fixed || sessionRestriction() || settings.switching;
+        return `<button class="option effort" data-act="effort-${stage}" role="switch" aria-checked="${high}" ` +
+          `aria-label="${label} · ${level}" ${disabled ? "disabled" : ""}>${label}${gap}<small>${level}</small>` +
+          `<span class="effort-track" aria-hidden="true"></span></button>`;
+      };
+      body = control("high", t("深度思考")) + control("fast", t("快速操作"));
       break;
     }
     case "language":
@@ -466,6 +487,7 @@ function popup() {
     case "settings":
       title = t("设置");
       body = item("model", "model", t("模型与 API Key"), "›") +
+        (settings.asyncAgent ? item("reasoning", "term", t("推理强度"), "›") : "") +
         voiceItem("›") +
         item("perms", "shield", t("本机权限"), permissionSummary().missing.length ? t("需授权") : "") +
         item("prefs", "mic", t("语音与隐私"), mod + ",") +

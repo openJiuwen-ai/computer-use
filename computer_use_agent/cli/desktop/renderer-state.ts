@@ -30,6 +30,7 @@ interface ModelChoice {
   baseUrl?: string;
   hasKey?: boolean;
   editable?: boolean;
+  capabilities?: PanelEvent;
 }
 interface ToolCall {
   id: string;
@@ -63,7 +64,8 @@ const settings = {
   incompleteLog: false,
   catalog: false,
   manageModels: false,
-  execution: "foreground",
+  execution: "background",
+  reasoning: { high: true, fast: false },
   logStats: {} as PanelEvent,
   logPending: "",
   chatOnly: false,
@@ -105,9 +107,15 @@ const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
 
+function readReasoning(value: unknown) {
+  const modes = value as PanelEvent | undefined;
+  settings.reasoning = { high: modes?.high !== false, fast: modes?.fast === true };
+}
+
 function configure(event: PanelEvent) {
+  readReasoning(event.reasoning);
   settings.asyncAgent = event.asyncAgent === true;
-  settings.execution = event.executionMode === "background" ? "background" : "foreground";
+  settings.execution = settings.asyncAgent && event.executionMode !== "foreground" ? "background" : "foreground";
   settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
   settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");

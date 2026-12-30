@@ -181,9 +181,23 @@ def capabilities(provider):
 
 
 def reasoning(provider, fast):
-    """Serial uses High for decisions, reviews and compaction. Only Fast requests reduced effort."""
-    vendor, _, mode, _ = _profile(provider)
+    """Translate a Serial role to the same provider fields used by the desktop background agent."""
+    if provider.reasoning_modes is not None:
+        return desktop_reasoning(provider, provider.reasoning_modes[int(fast)])
+    return _reasoning_fields(provider, not fast, compatible=False)
+
+
+def desktop_reasoning(provider, enabled):
+    return _reasoning_fields(provider, enabled, compatible=True)
+
+
+def _reasoning_fields(provider, enabled, *, compatible):
+    vendor, vision, mode, _ = _profile(provider)
     protocol = provider.protocol
+    fast = not enabled
+    if compatible and not mode and vision == "unknown" and protocol in ("chat_completions", "responses"):
+        # Unlisted models use the OpenAI-compatible effort field. Known fixed models omit it.
+        mode = "none"
     if not mode:
         return {}
     if protocol == "anthropic":

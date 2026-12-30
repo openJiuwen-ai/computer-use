@@ -165,6 +165,8 @@ def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
     async def commands():
         assert sent[-1]["asyncAgent"] and not sent[-1]["configured"]
         assert sent[-1]["manageModels"] and not sent[-1]["chatOnly"] and not sent[-1]["models"]
+        assert sent[-1]["executionMode"] == "background" and not sent[-1]["globalInput"]
+        yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
         for invalid in ({"modelId": "another"}, {"apiKey": "invalid secret"}, {"protocol": "realtime"}):
             yield connection(request="a", **invalid)
             assert not sent[-1]["success"]
@@ -365,6 +367,7 @@ def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns
 
     async def commands():
         assert not root.exists()
+        yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
         yield {"action": "new_session", "request": "on", "diagnostics": True, "logDir": "/ignored"}
         assert sent[-1]["success"] and sent[-1]["diagnostics"]
         generation = sent[-1]["generation"]
@@ -487,7 +490,7 @@ def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
     other = full.save(connection(model="other", apiKey="other-key"))
     original_ref = config.read()["models"][shared]["api_key_ref"]
     desktop = AsyncModels()
-    assert desktop.panel(shared)["globalInput"] is True
+    assert desktop.panel(shared)["globalInput"] is False
     assert desktop.catalog.ordinary(shared)["api_key"] == "first-key"
     assert desktop.save(connection(modelId=shared, label="改名", apiKey="")) == shared
     assert config.read()["models"][shared]["api_key_ref"] == original_ref
@@ -584,6 +587,7 @@ def test_failed_model_switch_does_not_save_an_unopened_connection(monkeypatch):
     store = AsyncModels()
 
     async def commands():
+        yield b'{"action":"switch_execution","request":"front","executionMode":"foreground"}\n'
         yield json.dumps(connection(request="1")).encode() + b"\n"
 
     asyncio.run(live.serve(commands(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
