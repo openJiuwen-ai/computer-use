@@ -16,11 +16,15 @@ from PIL import Image
 
 _SOURCES = Path(__file__).with_name("panel")
 _BUNDLE_ID = "com.openjiuwen.cua.panel"
+# macOS may use the app's filename when naming the microphone permission requester.
+_PRODUCT = "openJiuwen CUA"
+PANEL_BUNDLE_NAME = _PRODUCT + ".app"
 _EXECUTABLE = Path("Contents/MacOS/JiuwenCUA")
 _INFO = plistlib.dumps(
     {
         "CFBundleIdentifier": _BUNDLE_ID,
-        "CFBundleName": "openJiuwen CUA",
+        "CFBundleName": _PRODUCT,
+        "CFBundleDisplayName": _PRODUCT,
         "CFBundleExecutable": _EXECUTABLE.name,
         "CFBundleIconFile": "JiuwenCUA.icns",
         "CFBundlePackageType": "APPL",
@@ -81,7 +85,7 @@ def panel_executable() -> Path:
     for name, data in sources.items():
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
     cache = Path.home() / "Library/Caches" / _BUNDLE_ID / digest.hexdigest()
-    bundle = cache / "openJiuwen CUA.app"
+    bundle = cache / PANEL_BUNDLE_NAME
     binary = bundle / _EXECUTABLE
     if binary.is_file() and os.access(binary, os.X_OK):
         return binary

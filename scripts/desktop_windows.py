@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import logging
 import os
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from desktop_runtime import install_packages
 from desktop_ui import build_ui
+from desktop_voice import bundle_sensevoice
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
@@ -55,10 +57,16 @@ def launcher(work, cli):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("python", "wheel", "electron", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--iscc", default="ISCC.exe", help="Path to the Inno Setup 6 compiler")
+    parser.add_argument(
+        "--sensevoice-dir",
+        type=Path,
+        help="Local SenseVoice Small folder. Otherwise use the build cache (CUA_SENSEVOICE_CACHE_DIR) or download.",
+    )
     args = parser.parse_args()
     version = args.wheel.name.split("-")[1].split("+")[0]
     args.output.mkdir(parents=True, exist_ok=True)
@@ -69,6 +77,7 @@ def main():
         work = Path(temp)
         home = work / "app/resources"
         cli = runtime(home, args.python, args.wheel.resolve())
+        bundle_sensevoice(cli, args.sensevoice_dir, home / "python/python.exe")
         build_ui(home, cli, args.electron, work, "win32-x64")
         with zipfile.ZipFile(args.electron) as files:
             files.extractall(home / "electron")

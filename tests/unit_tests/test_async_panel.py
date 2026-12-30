@@ -82,6 +82,24 @@ def test_shared_model_keeps_first_launch_mode_and_respects_explicit_selection(mo
     assert AsyncModels().catalog.protocol(key) == "responses"
 
 
+def test_local_dictation_path_survives_model_edits_without_changing_the_default_panel(monkeypatch):
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    asr = {"model_dir": "speech"}
+    path.write_text(json.dumps({"asr": asr}), encoding="utf-8")
+    launch = AsyncMock(return_value=None)
+    monkeypatch.setattr(live, "launch", launch)
+    assert live.main([]) == 0
+    assert launch.await_args.args[0].async_agent
+    key = AsyncModels().save(connection())
+    full = ModelStore(path, ModelCatalog.parse(config.read()))
+    full.set_default(key)
+    assert json.loads(path.read_text(encoding="utf-8"))["asr"] == asr
+    assert "asr" not in config.load()
+    assert live.main([]) == 0
+    assert launch.await_args.args[0].async_agent
+
+
 def test_desktop_uses_chat_client_fields_and_excludes_implicit_responses():
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)

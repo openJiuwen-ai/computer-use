@@ -83,12 +83,17 @@ export function nativePort(bundle: string, receive: (frame: Frame) => Promise<vo
 }
 
 // Windows uses a private Python process so native inference cannot stall the panel or the Agent.
-export function windowsVoicePort(python: string, receive: (frame: Frame) => Promise<void>) {
+export function windowsVoicePort(
+  python: string,
+  receive: (frame: Frame) => Promise<void>,
+  dictationEnv: NodeJS.ProcessEnv = process.env,
+) {
   let realtime = false;
   function start(streamAudio: boolean) {
     realtime = streamAudio;
     const worker = realtime ? "computer_use_agent.voice.native" : "computer_use_agent.cli.windows_voice";
     const proc = spawn(python, ["-I", "-B", "-u", "-X", "utf8", "-m", worker], {
+      env: realtime ? process.env : dictationEnv,
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
     });

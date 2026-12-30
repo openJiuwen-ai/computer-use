@@ -122,7 +122,7 @@ const panelWidth = dev ? 424 : bridge.windows ? 380 : 300;
 function fitWindow() {
   const width = livePanel() ? (ui.folded ? 300 : 364) : ui.folded && !dev && !macOrWindows ? 246 : panelWidth;
   rootPanel.style.width = width + "px";
-  if (!element("editor").hidden && !modelSetup.page) {
+  if (!element("editor").hidden && !modelSetup.page && !voiceSetup) {
     editor.style.height = livePanel() ? "34px" : "21px";
     if (editor.value) editor.style.height = Math.min(livePanel() ? 112 : 63, Math.max(livePanel() ? 34 : 21, editor.scrollHeight)) + "px";
   }
@@ -179,15 +179,19 @@ function render() {
   const glass = livePanel();
   document.documentElement.dataset.appearance = ["system", "light", "dark"][themeChoice];
   loupe.toggleAttribute("hidden", !glass);
-  const managing = !!modelSetup.page;
+  const managing = !!modelSetup.page || !!voiceSetup;
   if (managing) ui.folded = false;
   rootPanel.className = `panel ${dev ? "developer" : "release"}${ui.folded ? " folded" : ""}${glass ? " glass" : ""}`;
   headerBar.hidden = ui.folded || (glass && !managing);
-  element("modelSettings").hidden = !managing;
+  element("modelSettings").hidden = !modelSetup.page || !!voiceSetup;
+  element("voiceSettings").hidden = !voiceSetup;
   for (const section of ["environment", "issue", "scope", "content", "foot", "debug"]) element(section).hidden = managing;
   if (managing) {
     renderMenu();
-    renderModelSettings();
+    if (voiceSetup) {
+      update(element("voiceBody"), voiceSettingsView());
+      (element("cancelVoice") as HTMLButtonElement).disabled = savingVoice();
+    } else renderModelSettings();
     fitWindow();
     return;
   }
@@ -197,7 +201,9 @@ function render() {
     newSessionButton.title = t("新会话") + " (" + (restriction || (bridge.windows ? "Ctrl+N" : "⌘N")) + ")";
   }
   update(element("environment"), dev && !ui.folded ? environment() : "");
-  update(element("issue"), (dev || (settings.asyncAgent && settings.notice)) && !ui.folded ? issueView() : "");
+  const voiceError = voiceState.modelError && !voiceState.modelNoticeDismissed;
+  const showIssue = dev || (settings.asyncAgent && (settings.notice || voiceError));
+  update(element("issue"), showIssue && !ui.folded ? issueView() : "");
   const task = visibleTask();
   const missingAX = task?.missingAX;
   const slow = task?.running && task.uploadSlow;
@@ -263,6 +269,10 @@ function act(action: string) {
   const previous = ui.menu;
   ui.menu = "";
   if (action === "close") return bridge.close();
+  if (voiceSetup || action === "voiceSettings" || action === "dismissModelNotice") {
+    void voiceAction(action);
+    return render();
+  }
   if (modelSetup.page || action === "addModel" || action === "manageModels") {
     modelAction(action);
     return render();
@@ -325,9 +335,6 @@ function act(action: string) {
       break;
     case "dismiss":
       settings.notice = settings.configError = "";
-      break;
-    case "dismissModelNotice":
-      voiceState.modelNotice = "";
       break;
     case "debug":
       ui.debug = !ui.debug;
@@ -449,7 +456,9 @@ function voiceUpdate(event: PanelEvent) {
   const text = asText(event.text);
   voiceState.transcript = voiceState.active ? text : "";
   if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
-  settings.notice = hostText(event.error);
+  // A failed model load can end a pending capture. Show the error only once.
+  const error = hostText(event.error);
+  if (!voiceState.modelError || error !== voiceState.modelError) settings.notice = error;
 }
 function receive(message: PanelEvent) {
   switch (message.type) {
@@ -475,9 +484,10 @@ function receive(message: PanelEvent) {
     case "fold":
       return act("fold");
     case "voice_model":
-      voiceState.downloading = message.downloading === true;
-      voiceState.modelNotice = hostText(message.notice);
-      if (message.error) settings.notice = hostText(message.error);
+      voiceModelUpdate(message);
+      break;
+    case "voice_settings":
+      voiceResult(message);
       break;
     case "voice":
       voiceUpdate(message);
@@ -556,11 +566,11 @@ document.addEventListener("dblclick", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   const mod = event.metaKey || event.ctrlKey;
-  if (modelSetup.page) {
+  if (modelSetup.page || voiceSetup) {
     if (event.key === "Escape") {
       event.preventDefault();
-      if (!event.repeat) act("cancelModel");
-    } else if (event.key === "Enter" && event.target === element("apiKey")) {
+      if (!event.repeat) act(voiceSetup ? "cancelVoice" : "cancelModel");
+    } else if (!voiceSetup && event.key === "Enter" && event.target === element("apiKey")) {
       event.preventDefault();
       if (!event.repeat) act("saveModel");
     }

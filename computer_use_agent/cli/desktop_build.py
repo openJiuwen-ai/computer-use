@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .panel_build import panel_executable
+from .panel_build import PANEL_BUNDLE_NAME, panel_executable
 
 _SOURCE = Path(__file__).with_name("desktop")
 
@@ -113,7 +113,7 @@ def desktop_command(*, dev=False, realtime=False):
         required = [root / name for name in assets]
         if sys.platform == "darwin":
             binary = home / "Electron.app/Contents/MacOS/Electron"
-            native = home / "Panel.app"
+            native = home / PANEL_BUNDLE_NAME
             required.append(native / "Contents/MacOS/JiuwenCUA")
         if not home.is_absolute() or not all(path.is_file() for path in [binary, *required]):
             raise DesktopBuildError("桌面助手安装不完整，请重新安装。")

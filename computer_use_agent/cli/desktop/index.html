@@ -11,6 +11,7 @@
     <script defer src="dist/renderer-view.js"></script>
     <script defer src="dist/renderer-debug.js"></script>
     <script defer src="dist/renderer-models.js"></script>
+    <script defer src="dist/renderer-voice.js"></script>
     <script defer src="dist/renderer.js"></script>
   </head>
   <body>
@@ -20,6 +21,7 @@
         <section id="modelSettings" hidden aria-labelledby="modelTitle">
           <div class="row modelHeading">
             <h2 id="modelTitle" class="grow"></h2>
+            <button data-act="voiceSettings" id="firstVoiceSettings" hidden>语音识别</button>
             <button data-act="cancelModel" id="cancelModel">返回</button>
           </div>
           <fieldset id="modelForm" hidden>
@@ -89,6 +91,13 @@
             <button data-act="addModel" class="primary">添加模型</button>
           </fieldset>
           <div id="modelStatus" role="status"></div>
+        </section>
+        <section id="voiceSettings" hidden aria-labelledby="voiceTitle">
+          <div class="row modelHeading">
+            <h2 id="voiceTitle" class="grow">语音识别</h2>
+            <button data-act="cancelVoice" id="cancelVoice">返回</button>
+          </div>
+          <div id="voiceBody"></div>
         </section>
         <div id="environment"></div>
         <div id="issue" role="alert"></div>

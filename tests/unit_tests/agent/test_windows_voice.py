@@ -315,9 +315,9 @@ def test_missing_portaudio_becomes_a_recoverable_microphone_error(monkeypatch):
         raise AssertionError("PortAudio load failure must become MicrophoneError")
 
 
-def test_archive_link_outside_the_voice_directory_is_rejected(tmp_path):
+def test_archive_link_outside_the_voice_directory_is_rejected(tmp_path, voice_archive):
     archive = tmp_path / "model.tar.bz2"
-    with tarfile.open(archive, "w:bz2") as bundle:
+    with voice_archive(archive) as bundle:
         payload = b"model"
         member = tarfile.TarInfo("model.int8.onnx")
         member.size = len(payload)

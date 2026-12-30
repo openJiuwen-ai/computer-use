@@ -114,12 +114,29 @@ uv run --no-sync openjiuwen-cua --legacy
 
 ### 本机听写模型
 
-macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onnx 和 SenseVoice Small 在本机 CPU 上听写。安装 `live` 依赖后，两端使用相同的 INT8 权重（约 240 MB），支持普通话和中英混说。
+macOS 13+、Windows 10 1903+ 和 Windows 11 x64 的普通模式通过 sherpa-onnx 和 SenseVoice Small 在本机 CPU 上听写。默认 INT8 权重约 240 MB，支持普通话和中英混说。也可使用兼容 sherpa-onnx 的自备 SenseVoice Small 模型。
 
-- 首次启动普通模式时，面板在后台下载并校验 sherpa-onnx 发布的模型包，必要时从 Hugging Face 镜像下载模型文件。下载期间仍可输入文字。下载失败后可重新开麦重试，或离线导入。仅启动实时模式不会下载听写模型。
-- 离线安装时，解压[指定版本的 SenseVoice Small 模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2)，将含有 `model.int8.onnx` 和 `tokens.txt` 的目录传给 `uv run --no-sync openjiuwen-cua --import-voice /path/to/sensevoice`。
+**在悬浮窗中设置。** 任务结束并关麦后，在桌面助手打开「更多操作 → 设置 → 语音识别」。传统面板从「更多操作 → 语音识别」进入，开发版和首次配置模型的页面可直接点「语音识别」。
 
-两种方式都按固定版本校验 SHA-256。面板和语音控制台共用 `~/.computer-use/voice/` 中校验通过的 SenseVoice Small 文件。
+1. 准备自备模型，或解压[默认的 SenseVoice Small 模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2)，点「选择本地目录…」，选择直接包含 `model.int8.onnx` 或 `model.onnx` 以及配套 `tokens.txt` 的文件夹。如有两种权重，优先使用 `model.int8.onnx`。
+2. 面板在独立进程中试加载模型并解码一秒静音，无需开启麦克风，也不要求与官方文件的摘要一致。缺少文件或试解码失败时，原配置保持不变。补齐文件后可点「重新校验」。
+3. 点「保存并直接使用」从所选目录加载，文件需保留在原处。点「导入默认缓存」会把两个文件复制到 `~/.computer-use/voice/sensevoice-local/` 并切换到默认模型，之后可以移走原目录。使用本地目录时也可点「恢复默认模型」。
+
+面板保存时会再次校验本地文件。普通模式会重新加载听写模型，当前会话和草稿保留，麦克风保持关闭。「校验通过」表示试解码成功，实际识别效果取决于模型与词表。「当前听写模型已加载」表示本地识别进程已完成准备。实时模式下的更改在切回普通模式后生效。
+
+**手动配置本地目录。** 在 `~/.computer-use/agent/config.yaml` 顶层添加以下配置，修改后重启。使用 `--config` 时，编辑该参数指定的 YAML 或 JSON 文件。
+
+```yaml
+asr:
+  model_dir: "~/语音模型/SenseVoice Small"
+```
+
+也可填写绝对路径（如 Windows 上的 `D:/语音模型/SenseVoice Small`）或相对于配置文件所在目录的路径（如 `./models/sensevoice`）。桌面助手、普通模式悬浮窗和普通模式的 `--voice` 控制台直接读取该目录，不修改、复制或下载听写模型。目录不可用或试解码失败时，客户端提示听写错误，不会改用默认缓存。文字输入和实时模式不受影响。控制台单独准备 Silero 人声检测模型。
+
+**使用默认模型。** 未设置 `asr.model_dir` 时，优先使用手动导入的模型，再使用下载缓存中的模型。两者分别保存，自动下载不会覆盖导入的文件。缓存缺失或损坏时，macOS 和 Windows 桌面安装包直接读取内置模型，面板显示「当前 · 内置模型」。首次听写无需下载，也不会将内置文件复制到用户缓存。
+
+- SDK wheel 和源码不含权重。仅在缓存和内置模型都不可用时，普通模式面板才会在后台下载并校验 sherpa-onnx 发布的模型包，必要时从 Hugging Face 镜像下载模型文件。下载期间仍可输入文字。下载失败后可重新开麦重试，或离线导入。仅启动实时模式不会下载听写模型。
+- 如需离线导入，运行 `uv run --no-sync openjiuwen-cua --import-voice /path/to/sensevoice`，将上述目录中的文件校验后复制到默认缓存。
 
 ### 普通模式多人选声
 

@@ -2,6 +2,7 @@
 """Panel rebuilds reuse a matching Electron runtime instead of downloading it again."""
 
 import json
+import plistlib
 from pathlib import Path
 
 from computer_use_agent.cli import desktop_build
@@ -69,7 +70,7 @@ def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_pat
         monkeypatch.setattr(desktop_build.sys, "platform", platform)
         with pytest.raises(desktop_build.DesktopBuildError):
             desktop_build.desktop_command()
-        for name in ("Panel.app/Contents/MacOS/JiuwenCUA", executable):
+        for name in ("openJiuwen CUA.app/Contents/MacOS/JiuwenCUA", executable):
             path = tmp_path / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -77,11 +78,40 @@ def test_installer_resources_do_not_require_developer_tools(monkeypatch, tmp_pat
         assert command[:2] == [str(tmp_path / executable), str(tmp_path / "ui")]
         assert "--native" in command
         if platform == "darwin":
-            assert str(tmp_path / "Panel.app") in command
+            assert command[command.index("--native") + 1] == str(tmp_path / "openJiuwen CUA.app")
         dropdown.unlink()
         with pytest.raises(desktop_build.DesktopBuildError):
             desktop_build.desktop_command()
         dropdown.touch()
+
+
+def test_installer_signs_the_product_named_microphone_app(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import desktop_macos
+
+    app = tmp_path / "volume/openJiuwen CUA.app"
+    home = app / "Contents/Resources"
+    home.mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(desktop_macos, "run", lambda *args: calls.append(args))
+    monkeypatch.setattr(desktop_macos, "build_ui", lambda *args: None)
+    monkeypatch.setattr(desktop_macos.shutil, "which", lambda name: str(tmp_path / "bin" / name))
+    monkeypatch.setattr(desktop_macos.subprocess, "run", lambda args, **kwargs: calls.append(tuple(args)))
+    cli = Path(desktop_build.__file__).parent
+    panel = desktop_macos.frontend(home, cli, None, tmp_path, "arm64")
+    assert panel == home / "openJiuwen CUA.app"
+    assert any(args[:2] == ("xcrun", "clang") and args[-1] == home / "ui/dist/glass.node" for args in calls)
+    swift = next(args for args in calls if args[:2] == ("/usr/bin/xcrun", "swiftc"))
+    assert "-O" in swift and "-whole-module-optimization" in swift
+    desktop_macos.launcher(app, "arm64", "1.0")
+    for bundle, suffix in ((panel, "panel"), (app, "desktop")):
+        info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+        assert info["CFBundleIdentifier"] == f"com.openjiuwen.cua.{suffix}"
+        assert info["CFBundleDisplayName"] == info["CFBundleName"] == bundle.stem
+    desktop_macos.sign_app(app, tmp_path, "test", panel)
+    signed = [args for args in calls if args[:2] == ("codesign", "--force")]
+    assert signed[-2][-3:] == ("--entitlements", tmp_path / "audio.plist", panel)
+    assert signed[-1][-1] == app
 
 
 def test_swiftpm_build_and_product_path_share_the_packaging_architecture(tmp_path, monkeypatch):

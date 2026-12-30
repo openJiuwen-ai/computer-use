@@ -1,11 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Download pinned local voice models into the user cache."""
+"""Locate and verify local voice models, or prepare the default user cache."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
 import shutil
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -18,11 +19,13 @@ _LOG = logging.getLogger(__name__)
 VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 SENSEVOICE_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+# Only the desktop installers add this directory beside the installed module.
+BUNDLED_SENSEVOICE = Path(__file__).with_name("sensevoice")
 SENSEVOICE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 )
-# Used when the official archive host cannot be reached. Hashes are the published file digests.
+# Integrity checks apply only to new downloads from the published release and its mirror.
 SENSEVOICE_FILES = (
     (
         "model.int8.onnx",
@@ -60,7 +63,11 @@ SPEAKER_FILES = (
 
 
 def voice_dir() -> Path:
-    path = Path.home() / ".computer-use" / "voice"
+    return Path.home() / ".computer-use" / "voice"
+
+
+def _prepare_cache() -> Path:
+    path = voice_dir()
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -111,9 +118,77 @@ def ensure_file(path: Path, url: str, sha256: str, progress=None) -> Path:
     return path
 
 
+class LocalModelError(ValueError):
+    """A configuration diagnostic safe to show in the panel and console."""
+
+
+def sensevoice_paths(root: Path) -> tuple[Path, Path]:
+    weights = root / "model.int8.onnx"
+    if not weights.is_file() and (root / "model.onnx").is_file():
+        weights = root / "model.onnx"
+    return weights, root / "tokens.txt"
+
+
+def _probe_sensevoice(weights: Path, tokens: Path, python: str | Path) -> bool:
+    # sherpa-onnx can terminate its process on an incompatible graph or malformed token ID.
+    try:
+        result = subprocess.run(
+            [python, "-IB", "-X", "utf8", Path(__file__).with_name("asr.py"), weights, tokens],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise LocalModelError("听写模型试加载超时，请检查模型并重试。") from exc
+    if result.returncode == 2:
+        raise LocalModelError("无法启动听写校验，请检查 sherpa-onnx 和 NumPy 是否已安装。")
+    return result.returncode == 0
+
+
+def sensevoice_status(root: Path, *, python: str | Path = sys.executable) -> tuple[str, str]:
+    """Test the candidate in place without modifying it or comparing it with a published model."""
+    try:
+        weights, tokens = sensevoice_paths(root)
+        missing = []
+        if not weights.is_file():
+            missing.append("model.int8.onnx 或 model.onnx")
+        if not tokens.is_file():
+            missing.append("tokens.txt")
+        if missing:
+            return "missing", f"缺少文件 {'、'.join(missing)}。"
+        for path in (weights, tokens):
+            with path.open("rb") as stream:
+                if not stream.read(1):
+                    return "invalid", f"{path.name} 是空文件。"
+        if not _probe_sensevoice(weights, tokens, python):
+            return "invalid", f"试解码校验失败，请检查 {weights.name} 与 tokens.txt 是否配套并兼容 SenseVoice Small。"
+    except OSError:
+        return "invalid", "无法读取听写模型，请检查目录和文件权限。"
+    return "ready", "SenseVoice Small 已通过试加载和解码校验。"
+
+
 def _installed(root: Path) -> bool:
-    expected = {name: digest for name, _, digest in SENSEVOICE_FILES}
-    return all((root / name).is_file() and _digest(root / name) == digest for name, digest in expected.items())
+    return sensevoice_status(root)[0] == "ready"
+
+
+def imported_sensevoice_dir() -> Path:
+    # An automatic download must never replace a user's only copy of their model.
+    return voice_dir() / "sensevoice-local"
+
+
+def default_sensevoice() -> tuple[Path, str, str]:
+    """Resolve imports before the read-only bundle. Repairs always target the user cache."""
+    imported = imported_sensevoice_dir()
+    if _installed(imported):
+        return imported, "ready", "已导入的 SenseVoice Small 已通过试加载和解码校验。"
+    cache = voice_dir() / SENSEVOICE_NAME
+    state, message = sensevoice_status(cache)
+    if state != "ready" and _installed(BUNDLED_SENSEVOICE):
+        return BUNDLED_SENSEVOICE, "ready", "内置 SenseVoice Small 已通过试加载和解码校验。"
+    return cache, state, message
 
 
 def _inside(destination: Path, target: Path) -> bool:
@@ -147,21 +222,47 @@ def _stage_weight(source: Path, stage: Path, name: str, digest: str) -> None:
         raise ValueError(f"{name} 校验失败，请核对模型版本。")
 
 
+def _publish_sensevoice(root: Path, stage: Path) -> None:
+    """Install the tested pair together, restoring previous files on a failed move."""
+    root.mkdir(exist_ok=True)
+    previous = stage / "previous"
+    previous.mkdir()
+    moved = []
+    try:
+        for name in ("model.int8.onnx", "model.onnx", "tokens.txt"):
+            path = root / name
+            if path.is_file():
+                path.replace(previous / name)
+        for path in sensevoice_paths(stage):
+            target = root / path.name
+            path.replace(target)
+            moved.append(target)
+    except OSError:
+        for target in moved:
+            target.unlink(missing_ok=True)
+        for backup in previous.iterdir():
+            backup.replace(root / backup.name)
+        raise
+
+
 def import_sensevoice(source: Path) -> Path:
-    """Verify the complete offline set before replacing any cached file."""
-    if not any((source / name).exists() for name, _, _ in SENSEVOICE_FILES):
+    """Check the actual combination being installed, including a CLI repair of one file."""
+    weights, tokens = sensevoice_paths(source)
+    if not weights.exists() and not tokens.exists():
         raise ValueError("目录中未找到可导入的听写或选声模型。")
-    root = voice_dir() / SENSEVOICE_NAME
-    with TemporaryDirectory(dir=root.parent) as folder:
+    root = imported_sensevoice_dir()
+    fallback = root if root.is_dir() else voice_dir() / SENSEVOICE_NAME
+    with TemporaryDirectory(dir=_prepare_cache()) as folder:
         stage = Path(folder)
-        for name, _, digest in SENSEVOICE_FILES:
-            cached = root / name
-            if not (source / name).exists() and cached.is_file() and _digest(cached) == digest:
-                continue
-            _stage_weight(source, stage, name, digest)
-        root.mkdir(exist_ok=True)
-        for file in stage.iterdir():
-            file.replace(root / file.name)
+        for supplied, cached in zip((weights, tokens), sensevoice_paths(fallback), strict=True):
+            path = supplied if supplied.exists() else cached
+            if not path.is_file():
+                raise LocalModelError(f"缺少文件 {supplied.name}。")
+            shutil.copyfile(path, stage / path.name)
+        state, message = sensevoice_status(stage)
+        if state != "ready":
+            raise LocalModelError(message)
+        _publish_sensevoice(root, stage)
     return root
 
 
@@ -170,13 +271,13 @@ def import_voice(source: Path) -> tuple[Path | None, list[Path]]:
     speakers = [(name, digest) for name, _, digest in SPEAKER_FILES if (source / name).exists()]
     if not speakers:
         return import_sensevoice(source), []
-    root = voice_dir()
+    root = _prepare_cache()
     with TemporaryDirectory(dir=root) as folder:
         stage = Path(folder)
         for name, digest in speakers:
             _stage_weight(source, stage, name, digest)
         dictation = None
-        if any((source / name).exists() for name, _, _ in SENSEVOICE_FILES):
+        if any(path.exists() for path in sensevoice_paths(source)):
             dictation = import_sensevoice(source)
         for name, _ in speakers:
             (stage / name).replace(root / name)
@@ -185,7 +286,7 @@ def import_voice(source: Path) -> tuple[Path | None, list[Path]]:
 
 def prepare_speakers() -> list[Path]:
     """Explicit preparation only. Keep it outside the microphone startup path."""
-    root = voice_dir()
+    root = _prepare_cache()
     missing = [spec for spec, cached in zip(SPEAKER_FILES, speaker_models(), strict=True) if cached is None]
     paths = [root / name for name, _, _ in SPEAKER_FILES]
     if not missing:
@@ -199,26 +300,47 @@ def prepare_speakers() -> list[Path]:
     return paths
 
 
-def ensure_sensevoice(progress=None, *, on_missing=None) -> tuple[Path, Path]:
-    root = voice_dir() / SENSEVOICE_NAME
-    model, tokens = root / "model.int8.onnx", root / "tokens.txt"
-    if _installed(root):
-        return model, tokens
-    if on_missing is not None:
-        on_missing()
-    archive = voice_dir() / f"{SENSEVOICE_NAME}.tar.bz2"
-    if SENSEVOICE_SHA256:
-        try:
-            ensure_file(archive, SENSEVOICE_URL, SENSEVOICE_SHA256, progress)
-            _extract_archive(archive, voice_dir().resolve())
-        except (OSError, tarfile.TarError, RuntimeError, HTTPException, EOFError):
-            archive.unlink(missing_ok=True)
-    if not _installed(root):
+def _local_sensevoice(directory: str | Path) -> tuple[Path, Path]:
+    if not directory:
+        raise LocalModelError("请将 asr.model_dir 设为本机 SenseVoice Small 模型目录。")
+    root = Path(directory)
+    state, message = sensevoice_status(root)
+    if state == "ready":
+        return sensevoice_paths(root)
+    raise LocalModelError(f"请检查 asr.model_dir。{message}")
+
+
+def download_sensevoice(stage: Path, progress=None) -> None:
+    """Download a complete release into an empty staging area, never into an active model."""
+    with TemporaryDirectory(dir=stage) as folder:
+        destination = Path(folder).resolve()
+        if SENSEVOICE_SHA256:
+            try:
+                archive = ensure_file(destination / "model.tar.bz2", SENSEVOICE_URL, SENSEVOICE_SHA256, progress)
+                _extract_archive(archive, destination)
+            except (OSError, tarfile.TarError, RuntimeError, HTTPException, EOFError):
+                # The individual downloads below also repair an incomplete extraction.
+                pass
         for name, url, digest in SENSEVOICE_FILES:
-            ensure_file(root / name, url, digest, progress)
-    if not _installed(root):
-        raise RuntimeError("本机识别模型不完整，请删除后重新下载。")
-    return model, tokens
+            staged = ensure_file(destination / SENSEVOICE_NAME / name, url, digest, progress)
+            staged.replace(stage / name)
+
+
+def ensure_sensevoice(progress=None, *, on_missing=None, model_dir: str | Path | None = None) -> tuple[Path, Path]:
+    if model_dir is not None:
+        return _local_sensevoice(model_dir)
+    root, state, _ = default_sensevoice()
+    if state != "ready":
+        if on_missing is not None:
+            on_missing()
+        with TemporaryDirectory(dir=_prepare_cache()) as folder:
+            stage = Path(folder)
+            download_sensevoice(stage, progress)
+            # A slower download must not overwrite a compatible model imported in the meantime.
+            root, state, _ = default_sensevoice()
+            if state != "ready":
+                _publish_sensevoice(root, stage)
+    return sensevoice_paths(root)
 
 
 def prepare_voice_models(progress=None, *, dictation: bool = True) -> None:
