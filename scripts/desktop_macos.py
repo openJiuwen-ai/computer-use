@@ -147,7 +147,8 @@ def sign_app(app, work, identity, panel):
         sign(helper, jit)
     sign(electron, jit)
     sign(panel, audio)
-    sign(app)
+    # macOS attributes the nested panel's microphone request to the enclosing desktop app.
+    sign(app, audio)
     run("codesign", "--verify", "--deep", "--strict", app)
 
 
