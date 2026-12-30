@@ -343,7 +343,11 @@ function voiceCaption() {
 }
 
 function activityLabel(task: PanelTask) {
-  return task.stopping ? t("正在停止") : ui.editing ? t("等待输入结束") : t(task.progress || "观察中");
+  if (task.stopping) return t("正在停止");
+  if (ui.editing) return t("等待输入结束");
+  if (task.stepTitle && task.progress === phases.get("acting")) return task.stepTitle;
+  if (task.stepTitle && task.progress === phases.get("checking")) return t("核对中") + " · " + task.stepTitle;
+  return t(task.progress || "观察中");
 }
 
 function activity(task?: PanelTask) {

@@ -972,6 +972,34 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.releaseTask(), /data-act="copy"/);
 });
 
+test("background shows the current operation through verification without leaking other messages", () => {
+  for (const windows of [false, true]) {
+    const p = panel(false, true, windows);
+    p.configure({ type: "status", asyncAgent: true, configured: true, executionMode: "background" });
+    const task = new p.PanelTask("1", { kind: "text", text: "开始" });
+    p.setTask(task);
+    const step = (phase, text) => {
+      task.receive({ type: "status", busy: true, step: true, phase, text });
+      return p.activityLabel(task);
+    };
+    assert.equal(step("waiting", "private"), "等待响应");
+    assert.equal(step("acting", "打开备忘录"), "打开备忘录");
+    assert.equal(step("checking", "正在核对操作结果…"), "核对中 · 打开备忘录");
+    p.ui.folded = true;
+    assert.equal(step("acting", "查看 <计划>"), "查看 <计划>");
+    assert.doesNotMatch(p.releaseTask(), /<计划>/);
+    assert.equal(step("acting", "  "), "操作中");
+    assert.equal(step("acting", "正在操作…"), "操作中");
+    assert.equal(step("checking"), "核对中");
+    assert.equal(step("acting", "检查日期"), "检查日期");
+    assert.equal(step("updated"), "已收到补充");
+    assert.equal(step("checking"), "核对中");
+    assert.equal(step("thinking", "private"), "思考中");
+    task.receive({ type: "stopping" });
+    assert.equal(p.activityLabel(task), "正在停止");
+  }
+});
+
 test("the release panel keeps the composer and supports collapse while running", () => {
   for (const win of [true,false]) {
     const p=panel(false,true,win);

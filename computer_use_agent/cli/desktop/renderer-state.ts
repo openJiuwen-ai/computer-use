@@ -94,7 +94,7 @@ const livePanel = () => !dev && settings.asyncAgent;
 const phases = new Map([
   ["observing", "观察中"], ["waiting", "等待响应"], ["thinking", "思考中"],
   ["slowLink", "连接较慢"], ["slowModel", "模型响应较慢"], ["slowStream", "输出较慢"],
-  ["acting", "操作中"], ["updated", "已收到补充"], ["answering", "生成回复中"],
+  ["acting", "操作中"], ["checking", "核对中"], ["updated", "已收到补充"], ["answering", "生成回复中"],
 ]);
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
@@ -213,6 +213,7 @@ class PanelTask {
   reply = "";
   partial = "";
   progress = "";
+  stepTitle = "";
   outcome = "";
   lastVoice = "";
   private readonly instructions = new Map<string, string>();
@@ -372,11 +373,11 @@ class PanelTask {
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
       // A queued turn can start without a terminal status for the stopped turn.
       if (this.stopping && message.outcome === "stopped") return;
-      if (this.stopping) this.progress = "";
+      if (this.stopping) this.progress = this.stepTitle = "";
       this.stopping = false;
       if (livePanel()) this.partial = "";
       if (!this.running || type === "replanning") {
-        this.partial = this.progress = "";
+        this.partial = this.progress = this.stepTitle = "";
         this.calls = undefined;
       }
       this.end = undefined;
@@ -406,7 +407,13 @@ class PanelTask {
     }
     if (dev && type === "text") this.partial += asText(message.text);
     if (type === "status" && message.busy && (dev || message.step === true)) {
-      const step = livePanel() ? phases.get(asText(message.phase)) : asText(message.text);
+      const phase = asText(message.phase);
+      const step = livePanel() ? phases.get(phase) : asText(message.text);
+      // A quick tool result can arrive before the next paint. Keep its title through verification.
+      if (livePanel() && settings.execution === "background" && phase !== "checking") {
+        const title = phase === "acting" ? asText(message.text).trim() : "";
+        this.stepTitle = title === "正在操作…" ? "" : title;
+      }
       if (step) this.progress = step;
     }
     if (type === "speech" && message.accepted === false) settings.notice = hostText(message.text);

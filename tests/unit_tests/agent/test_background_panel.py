@@ -103,7 +103,8 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
     asyncio.run(live.serve(lines(), lambda line: sent.append(json.loads(line)), store=store, normal=normal))
     assert all(session.closed for session in [*foreground, *background])
     assert "private-key" not in str(sent)
-    assert any(e.get("phase") == "acting" for e in sent)
+    steps = [(e["phase"], e["text"]) for e in sent if e.get("phase") in ("acting", "checking")]
+    assert steps == [("acting", "Test operation"), ("checking", "正在核对操作结果…")]
     assert "AXButton label=synthetic" in str(server.requests[1]["messages"])
     assert "data:image/png;base64,AAAA" in str(server.requests[1]["messages"])
     assert "后台结果" in str(server.requests[-1]["messages"])

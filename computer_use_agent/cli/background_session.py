@@ -87,7 +87,7 @@ class BackgroundSession(Session):
         self.report(event)
 
     def event(self, kind, data):
-        self.phase = "acting" if kind == "tool_call" else "observing"
+        self.phase = {"tool_call": "acting", "tool_result": "checking"}.get(kind, "observing")
         super().event(kind, data)
 
     def frontend_event(self, event):
