@@ -110,8 +110,11 @@ def test_installer_signs_the_product_named_microphone_app(monkeypatch, tmp_path)
         assert info["CFBundleDisplayName"] == info["CFBundleName"] == bundle.stem
     desktop_macos.sign_app(app, tmp_path, "test", panel)
     signed = [args for args in calls if args[:2] == ("codesign", "--force")]
-    assert signed[-2][-3:] == ("--entitlements", tmp_path / "audio.plist", panel)
-    assert signed[-1][-1] == app
+    audio = tmp_path / "audio.plist"
+    assert plistlib.loads(audio.read_bytes())["com.apple.security.device.audio-input"] is True
+    assert signed[-2][-3:] == ("--entitlements", audio, panel)
+    assert signed[-1][-3:] == ("--entitlements", audio, app)
+    assert all(audio not in args for args in signed[:-2])
 
 
 def test_swiftpm_build_and_product_path_share_the_packaging_architecture(tmp_path, monkeypatch):
