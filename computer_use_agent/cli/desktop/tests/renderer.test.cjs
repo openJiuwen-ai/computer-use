@@ -1224,7 +1224,7 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.releaseTask(), /data-act="copy"/);
 });
 
-test("background shows the current operation through verification without leaking other messages", () => {
+test("background holds the tool title until another call, stop or completion", () => {
   for (const windows of [false, true]) {
     const p = panel(false, true, windows);
     p.configure({ type: "status", asyncAgent: true, configured: true, executionMode: "background" });
@@ -1247,12 +1247,29 @@ test("background shows the current operation through verification without leakin
     assert.equal(step("acting", "正在操作…"), "正在操作…");
     assert.equal(step("checking", "正在核对操作结果…"), "正在核对操作结果…");
     assert.equal(step("acting", "检查日期"), "检查日期");
-    assert.equal(step("updated", "已收到补充"), "已收到补充");
-    assert.equal(step("checking", "正在核对操作结果…"), "正在核对操作结果…");
-    assert.equal(step(undefined, "继续检查"), "继续检查");
-    assert.equal(step("thinking", "private"), "思考中");
+    assert.equal(step(undefined, "画面已更新，正在核对…"), "检查日期");
+    assert.equal(step("updated", "已收到补充"), "检查日期");
+    assert.equal(step("checking", "正在核对操作结果…"), "检查日期");
+    assert.equal(step(undefined, "继续检查"), "检查日期");
+    assert.equal(step("thinking", "private"), "检查日期");
+    for (const event of [
+      { type: "replanning" }, { type: "resumed" }, { type: "speech", accepted: true },
+      { type: "answer_delta", text: "回复" },
+    ]) {
+      task.receive(event);
+      assert.equal(p.activityLabel(task), "检查日期");
+    }
+    p.ui.editing = true;
+    assert.equal(p.activityLabel(task), "检查日期");
+    p.ui.editing = false;
     task.receive({ type: "stopping" });
     assert.equal(p.activityLabel(task), "正在停止");
+    assert.equal(task.stepTitle, "");
+    assert.equal(step("waiting", "private"), "等待响应");
+    assert.equal(step("acting", "读取日程"), "读取日程");
+    task.receive({type:"status", busy:false, outcome:"answered", text:"完成"});
+    assert.equal(task.stepTitle, "");
+    assert.equal(step(undefined, "正在处理…"), "正在处理…");
   }
 });
 

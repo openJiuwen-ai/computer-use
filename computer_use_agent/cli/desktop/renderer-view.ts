@@ -347,8 +347,9 @@ function voiceCaption() {
 
 function activityLabel(task: PanelTask) {
   if (task.stopping) return t("正在停止");
+  if (settings.execution === "background" && task.stepTitle) return task.stepTitle;
   if (ui.editing) return t("等待输入结束");
-  if (settings.execution === "background") return task.stepTitle || hostText(t(task.progress || "正在处理…"));
+  if (settings.execution === "background") return hostText(t(task.progress || "正在处理…"));
   return t(task.progress || "观察中");
 }
 

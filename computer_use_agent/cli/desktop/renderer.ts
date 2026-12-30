@@ -531,11 +531,15 @@ function receive(message: PanelEvent) {
       modelResult(message);
       break;
     case "started": {
-      const started = livePanel() && activeTask?.running ? activeTask.start : undefined;
+      // A typed supplement gets a new message id while the current tool is still running.
+      const previous = livePanel() && activeTask?.running ? activeTask : undefined;
       clearTask();
       ui.menu = "";
       activeTask = new PanelTask(asText(message.id), message);
-      if (started !== undefined) activeTask.start = started;
+      if (previous) {
+        activeTask.start = previous.start;
+        activeTask.stepTitle = previous.stepTitle;
+      }
       if (message.kind === "text") {
         if (submitted === editor.value) editor.value = "";
         submitted = "";

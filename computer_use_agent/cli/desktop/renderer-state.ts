@@ -354,6 +354,7 @@ class PanelTask {
     const type = message.type;
     if (livePanel() && type === "stopping") {
       this.stopping = true;
+      this.stepTitle = "";
       this.progress = t("正在停止");
       return;
     }
@@ -385,11 +386,11 @@ class PanelTask {
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
       // A queued turn can start without a terminal status for the stopped turn.
       if (this.stopping && message.outcome === "stopped") return;
-      if (this.stopping) this.progress = this.stepTitle = "";
+      if (this.stopping) this.progress = "";
       this.stopping = false;
       if (livePanel()) this.partial = "";
       if (!this.running || type === "replanning") {
-        this.partial = this.progress = this.stepTitle = "";
+        this.partial = this.progress = "";
         this.calls = undefined;
       }
       this.end = undefined;
@@ -424,9 +425,9 @@ class PanelTask {
       const native = background && (!phase || phase === "acting" || phase === "checking");
       const text = asText(message.text);
       const step = !livePanel() || (native && text) ? text : phases.get(phase);
-      // A receipt may precede the first paint. Keep the public title across that receipt.
-      if (background && phase !== "checking") {
-        this.stepTitle = phase === "acting" && text !== "正在操作…" ? text.trim() : "";
+      // Only a new tool call replaces the title. Untitled calls return to ordinary status text.
+      if (background && phase === "acting") {
+        this.stepTitle = text === "正在操作…" ? "" : text.trim();
       }
       if (step) this.progress = step;
     }
@@ -439,6 +440,7 @@ class PanelTask {
       (type === "status" && message.busy === false)
     ) {
       this.end ??= performance.now();
+      this.stepTitle = "";
       for (const step of this.timings) {
         if (step.end === undefined) step.interrupted = true;
       }
