@@ -1,8 +1,14 @@
 # 浏览器会话（实验功能）
 
-此版面向独立的单用户浏览器任务。参考入口为 [BrowserSession](../computer_use_engine/browser/session.py)，选路发生在 SDK 内。桌面入口保持原行为。先在隔离测试环境使用，暂不用于交易或共享个人浏览器。
+参考入口为 [BrowserSession](../computer_use_engine/browser/session.py)，选路发生在 SDK 内。桌面任务可在同一轮对话中切换到独立浏览器。先在隔离测试环境使用，暂不用于交易或共享个人浏览器。
 
 新增具名图片只读裁图 `inspectImage` 和数量框替换。详见[从委托到驱动的示例](design/browser-unified-execution.md)和[字段说明](design/browser-agent-interface.md)。
+
+## 观察与执行
+
+桌面 Agent 通过 MCP 调用 `browser_action`，异步 Agent 直接调用 SDK 的 [BrowserWorker](../computer_use_engine/browser/worker.py)。两条入口复用动作校验、会话调度和观察回执处理。每个 Worker 管理自己的会话。Playwright 和直连 CDP 共用 [Chromium 动作分发](../browser_adapter/backends/base.py)，各自负责标签页绑定和底层操作。
+
+新网页任务默认优先使用独立浏览器。已有登录态、指定标签页和未保存的表单需要保留原窗口上下文。切回桌面后重新观察，网页引用和桌面编号不能混用。
 
 ## 在当前源码上运行
 

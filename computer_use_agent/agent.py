@@ -52,7 +52,8 @@ class ComputerUseAgent(DeepAgent):
             name="computer_use_agent",
             description=(
                 "Operate a browser session using structured and visual observations."
-                if config.browser else "Operate desktop applications using UI observations."
+                if config.browser else "Operate desktop applications and managed web pages." if config.mixed_browser
+                else "Operate desktop applications using UI observations."
             ),
         )
         super().__init__(card)

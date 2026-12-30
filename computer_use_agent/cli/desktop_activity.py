@@ -87,7 +87,7 @@ class DesktopInput:
         owner = self
 
         class DesktopRuntime(Runtime):
-            def execute(self, line, *, frame, cancel=None):
+            def wait_for_input(self, cancel):
                 # Only the SDK worker can wait, never the event loop or the stop channel.
                 if not owner.ready.is_set():
                     deadline = time.monotonic() + 5
@@ -96,6 +96,9 @@ class DesktopInput:
                             break
                         if not owner.editing and time.monotonic() >= deadline:
                             raise TimeoutError("Window input ownership was not confirmed")
+
+            def execute(self, line, *, frame, cancel=None):
+                self.wait_for_input(cancel)
                 return super().execute(line, frame=frame, cancel=cancel)
 
         return DesktopRuntime(*args, **kwargs)

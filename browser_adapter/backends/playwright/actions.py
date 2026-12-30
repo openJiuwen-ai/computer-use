@@ -18,13 +18,9 @@ if TYPE_CHECKING:
 
 async def interact(tab: BoundPage, action: dict, attempt: Attempt) -> dict | None:
     kind = action["kind"]
-    if kind == "inspectImage":
-        return await tab.refs.interact(tab, action, attempt)
     if kind not in {"locate", "waitFor", "click", "type", "drag"}:
         raise Rejected("unsupported_action")
     target = action["target"]
-    if target.get("by") == "ref":
-        return await tab.refs.interact(tab, action, attempt)
     if kind == "type" and action.get("entry") == "keys":
         return await interact_cdp(tab, action, attempt)
     if target.get("by") == "intent" and is_canvas_ref(target.get("within")):

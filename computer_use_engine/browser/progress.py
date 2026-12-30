@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Limit repeated browser observations delivered to a model on one MCP connection."""
+"""Limit repeated browser observations delivered to a model on one browser session."""
 
 import hashlib
 import json

@@ -191,7 +191,7 @@ class Trace:
         return request, wire
 
     async def call(self, journal, view):
-        if view.actor != "summary":
+        if view.actor != "summary" and getattr(view.frame, "web", None) is None:
             frames = self.log.setdefault("frame_images", {})
             key = str(view.frame.seq)
             if key not in frames:

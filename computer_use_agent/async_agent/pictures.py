@@ -207,7 +207,7 @@ class ScreenFiles:
         now = time()
         for i, message in enumerate(messages):
             url = image_part(message)
-            if not url:
+            if not url or url.startswith("data:image/png;"):
                 continue
             current = i == len(messages) - 1 and view.actor != "summary"
             shot = self.images.get(url)

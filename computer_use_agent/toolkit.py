@@ -11,10 +11,10 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from computer_use.browser.schema import input_schema as browser_input_schema
 from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
 from computer_use_mcp.browser import description as browser_description
-from computer_use_mcp.browser import input_schema as browser_input_schema
 from computer_use_mcp.instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from computer_use_mcp.progress import (
     cooperative_stop_notice,
@@ -37,7 +37,7 @@ from .diagnosis import terminal_diagnostic
 from .dispatch import ToolDispatch, not_dispatched
 from .history import observation_marks, observed_text
 from .outcome import annotate_result, execution_facts, script_not_dispatched, unconfirmed_input, user_stopped
-from .prompt import BROWSER_INSTRUCTIONS, system_prompt
+from .prompt import BROWSER_INSTRUCTIONS, MIXED_INSTRUCTIONS, system_prompt
 from .recovery import WindowRecovery
 from .routing import (
     GUI_FALLBACK_ID,
@@ -355,22 +355,7 @@ class ComputerUseToolkit:
         self.recovery = WindowRecovery(self.config.allow_global_input)
         if self.config.browser:
             self.routing = None
-            chooser = "--browser-chooser-cancel" in mcp.args
-            if chooser and (self.config.browser_headless or self.config.browser_backend != "cdp"):
-                raise ValueError("Chooser cancellation requires headed CDP")
-            schema = browser_input_schema(headless=self.config.browser_headless, chooser_cancel=chooser)
-            self.tools = [
-                DesktopTool(
-                    self,
-                    name=BROWSER_TOOL,
-                    description=browser_description(
-                        headless=self.config.browser_headless, backend=self.config.browser_backend,
-                        chooser_cancel=chooser,
-                    ),
-                    properties=schema["properties"],
-                    required=schema["required"],
-                )
-            ]
+            self.tools = [self._browser_tool("--browser-chooser-cancel" in mcp.args)]
             return
         self.routing = self._build_router()
         self.tools = [
@@ -412,6 +397,25 @@ class ComputerUseToolkit:
                     required=["task"],
                 )
             )
+
+        if self.config.mixed_browser:
+            self.tools.append(self._browser_tool(False))
+
+    def _browser_tool(self, chooser):
+        config = self.config
+        if chooser and (config.browser_headless or config.browser_backend != "cdp"):
+            raise ValueError("Chooser cancellation requires headed CDP")
+        headless = config.browser_headless or (config.mixed_browser and not config.allow_global_input)
+        schema = browser_input_schema(headless=headless, chooser_cancel=chooser)
+        fields = dict(schema["properties"])
+        return DesktopTool(
+            self, name=BROWSER_TOOL,
+            description=browser_description(
+                headless=headless, backend="cdp" if config.mixed_browser else config.browser_backend,
+                chooser_cancel=chooser,
+            ),
+            properties=fields, required=schema["required"],
+        )
 
     def _build_router(self) -> Router | None:
         routing = self.config.routing
@@ -515,6 +519,8 @@ class ComputerUseToolkit:
             "dialog or when navigation, focus or target identity requires new evidence. Recheck after navigation. "
             "After interruption inspect current state before deciding what remains. Never repeat uncertain input."
         )
+        if self.config.mixed_browser:
+            prompt += MIXED_INSTRUCTIONS
         return prompt
 
     def emit(self, kind, data):
@@ -549,6 +555,8 @@ class ComputerUseToolkit:
     async def call(self, name, inputs, *, before_dispatch=None):
         if self.config.browser and name != BROWSER_TOOL:
             raise ValueError("Only browser_action is available in browser mode.")
+        if name == BROWSER_TOOL and not (self.config.browser or self.config.mixed_browser):
+            return not_dispatched("Browser actions are unavailable on this host.")
         return await self._tracked_call(self._call, name, inputs, before_dispatch=before_dispatch)
 
     async def _tracked_call(self, execute, name, inputs, *, before_dispatch=None):
@@ -599,7 +607,7 @@ class ComputerUseToolkit:
 
     async def _call_mcp(self, name, inputs, *, sample_gui, dispatch=None):
         # Never send user-entered values, page contents or window images to observers in browser mode.
-        arguments = {"kind": inputs.get("kind")} if self.config.browser else inputs
+        arguments = {"kind": inputs.get("kind")} if name == BROWSER_TOOL else inputs
         self.emit("tool_call", {"name": name, "arguments": arguments})
         pause = self._pause if name in ("computer_use", BROWSER_TOOL) else None
         if pause is not None and not self.connection.turn_stopped:
@@ -633,7 +641,7 @@ class ComputerUseToolkit:
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         self._record_gui_sample(sample_gui, inputs, started, raw)
-        if self.config.browser:
+        if name == BROWSER_TOOL:
             status = (result.structuredContent or {}).get("status", "unknown")
             self.emit("tool_result", {"name": name, "result": {"isError": result.isError, "status": status}})
         else:
@@ -685,7 +693,7 @@ class ComputerUseToolkit:
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
-        if self.config.browser:
+        if name == BROWSER_TOOL:
             data["receipt"] = result.structuredContent
             return ToolOutput(success=not result.isError, data=data, error=data["content"] if result.isError else None)
         terminal = tool_metadata.get("terminalDiagnostic") if isinstance(tool_metadata, dict) else None

@@ -10,19 +10,18 @@ from .backends.base import ChromiumDriver
 from .backends.playwright.actions import interact
 from .chrome import ManagedChrome, check_endpoint
 from .page import BoundPage, browser_pid, target_for
-from .protocols import Attempt, Rejected, check_document, check_url
+from .protocols import Attempt, Rejected
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, Page, Playwright
 
 
 class BrowserAdapter(ChromiumDriver):
+    _browser: Browser | None
+
     def __init__(self):
+        super().__init__()
         self._driver: Playwright | None = None
-        self._browser: Browser | None = None
-        self._managed: ManagedChrome | None = None
-        self._tab: BoundPage | None = None
-        self._pid: int | None = None
         self._openers: dict[Page, Page] = {}
 
     async def start(
@@ -65,23 +64,14 @@ class BrowserAdapter(ChromiumDriver):
             await self.close()
             raise
 
-    async def close(self) -> None:
-        """Closing a CDP client disconnects it. Only our private process is terminated."""
-        self._tab = None
-        self._openers.clear()
-        browser, self._browser = self._browser, None
+    async def _disconnect(self, browser):
         driver, self._driver = self._driver, None
-        managed, self._managed = self._managed, None
         try:
             if browser is not None:
                 await browser.close()
         finally:
-            try:
-                if driver is not None:
-                    await driver.stop()
-            finally:
-                if managed is not None:
-                    await managed.close()
+            if driver is not None:
+                await driver.stop()
 
     @staticmethod
     def _errors():
@@ -97,53 +87,35 @@ class BrowserAdapter(ChromiumDriver):
             or (self._browser is not None and not self._browser.is_connected())
         )
 
-    async def _execute(self, action: dict, attempt: Attempt):
-        tab = self._bound()
-        kind = action["kind"]
-        if kind == "switch":
-            target_id = action["targetId"]
-            for page in tab.page.context.pages:
-                if (await target_for(page))["targetId"] == target_id:
-                    return await self._select(page, attempt)
-            raise Rejected("target_not_found")
-        if action.get("targetId", tab.target_id) != tab.target_id:
-            raise Rejected("target_changed")
-        if kind == "tabs":
-            return [await target_for(page) for page in tab.page.context.pages]
-        if action.get("documentId") and kind in {"snapshot", "navigate", "newPage", "closePage"}:
-            check_document(action, (await tab.frame())["loaderId"])
-        if kind == "snapshot":
-            snapshot = await tab.snapshot(cursor=action.get("cursor"))
-            check_document(action, snapshot["documentId"])
-            return snapshot
-        if kind == "closePage":
-            opener = self._openers.get(tab.page)
-            if opener is None or opener.is_closed():
-                raise Rejected("no_owned_return_page")
-            attempt.begin_write()
-            await tab.page.close()
-            attempt.dispatch = "dispatched"
-            self._openers.pop(tab.page)
-            return await self._select(opener, attempt)
-        if kind in {"newPage", "navigate"}:
-            url = action.get("url")
-            if url is not None or kind == "navigate":
-                check_url(url)
-            if kind == "newPage":
-                attempt.begin_write()
-                page = await tab.page.context.new_page()
-                self._openers[page] = tab.page
-                attempt.dispatch = "dispatched"
-                await self._select(page, attempt)
-                tab = self._bound()
-            if url is not None:
-                timeout = attempt.begin_write()
-                await tab.page.goto(url, timeout=timeout, wait_until="domcontentloaded")
-                attempt.dispatch = "dispatched"
-            return await self.identity()
-        return await interact(tab, action, attempt)
+    _interact = staticmethod(interact)
 
-    async def _select(self, page: Page, attempt: Attempt) -> dict:
+    async def _pages(self):
+        return [await target_for(page) for page in self._bound().page.context.pages]
+
+    async def _switch(self, tab, target_id, attempt):
+        for page in tab.page.context.pages:
+            if (await target_for(page))["targetId"] == target_id:
+                return await self._select(page, attempt)
+        raise Rejected("target_not_found")
+
+    async def _close_page(self, tab, attempt):
+        opener = self._openers.get(tab.page)
+        if opener is None or opener.is_closed():
+            raise Rejected("no_owned_return_page")
+        attempt.begin_write()
+        await tab.page.close()
+        attempt.dispatch = "dispatched"
+        self._openers.pop(tab.page)
+        return await self._select(opener, attempt)
+
+    async def _new_page(self, tab, attempt):
+        attempt.begin_write()
+        page = await tab.page.context.new_page()
+        self._openers[page] = tab.page
+        attempt.dispatch = "dispatched"
+        await self._select(page, attempt)
+
+    async def _select(self, page: Page, attempt: Attempt) -> None:
         previous = self._tab
         tab = await BoundPage.bind(page)
         try:
@@ -155,4 +127,3 @@ class BrowserAdapter(ChromiumDriver):
         attempt.dispatch = "dispatched"
         self._tab = tab
         await previous.detach()
-        return await self.identity()
