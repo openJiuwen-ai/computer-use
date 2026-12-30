@@ -9,6 +9,19 @@ from computer_use_agent.cli.model_store import inspect_profile
 from computer_use_agent.cli.models import SelectionError
 
 
+def test_first_run_distinguishes_missing_and_empty_config(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(config, "config_path", lambda: path)
+    store = AsyncModels()
+    assert not path.exists()
+    path.touch()
+    with pytest.raises(SelectionError):
+        store.set_reasoning("high", False)
+    assert path.read_bytes() == b""
+    with pytest.raises(SelectionError):
+        AsyncModels()
+
+
 @pytest.mark.parametrize(("url", "model", "protocol", "vendor"), [
     ("https://api.deepseek.com", "deepseek-flash", "chat_completions", "deepseek"),
     ("https://api.openai.com/v1/responses", "gpt-5.4", "responses", "openai"),

@@ -98,11 +98,11 @@ def _flat_model(settings):
     return entry
 
 
-def _read_bytes(path):
+def _read_bytes(path) -> bytes | None:
     try:
         return path.read_bytes()
     except FileNotFoundError:
-        return b""
+        return None
 
 
 def _realtime_entry(event, previous, model, address):
@@ -213,7 +213,7 @@ class ModelStore:
         try:
             self.path = path.resolve()
             self._snapshot = _read_bytes(self.path)
-            data = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+            data = self._snapshot_document()
         except (OSError, TypeError, ValueError):
             raise SelectionError("请检查配置文件的格式和读取权限。") from None
         self.desktop = desktop
@@ -391,7 +391,7 @@ class ModelStore:
             # Reload sends the resolved path. Keep the original relative or home-relative spelling.
             self.check_snapshot()
             return
-        document = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+        document = self._snapshot_document()
         previous = document.pop("asr", None)
         section = dict(previous) if isinstance(previous, dict) else {}
         if directory is None:
@@ -403,6 +403,12 @@ class ModelStore:
         self._replace(document)
         self._asr = asr
         self.asr_model_dir = directory
+
+    def _snapshot_document(self):
+        # Only a missing file starts a new profile. An empty file must still pass format validation.
+        if self._snapshot is None:
+            return {}
+        return config.parse_document(self.path, self._snapshot.decode("utf-8"))
 
     def check_snapshot(self):
         if _read_bytes(self.path) != self._snapshot:

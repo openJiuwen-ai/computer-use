@@ -165,7 +165,7 @@ class AsyncModels(ModelStore):
         if not isinstance(stage, str) or stage not in self.reasoning or not isinstance(enabled, bool):
             raise SelectionError("请选择有效的推理设置。")
         values = {**self.reasoning, stage: enabled}
-        document = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+        document = self._snapshot_document()
         document.setdefault("async_agent", {})["reasoning"] = values
         self._replace(document)
         self._preferences["reasoning"] = self.reasoning = values

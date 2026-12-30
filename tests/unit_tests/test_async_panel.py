@@ -360,15 +360,24 @@ def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns
     from pathlib import Path
 
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
     models = AsyncModels()
     sent = []
     root = tmp_path / ".computer-use" / "diagnostics" / "async-agent"
 
     async def commands():
         assert not root.exists()
+        # Configure the test model only after switching, so startup needs no background agent.
         yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
-        yield {"action": "new_session", "request": "on", "diagnostics": True, "logDir": "/ignored"}
+        assert sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
+        yield connection(request="setup", apiKey="test-only")
+        assert sent[-1]["success"] and sent[-1]["configured"]
+        yield {
+            "action": "new_session",
+            "generation": sent[-1]["generation"],
+            "request": "on",
+            "diagnostics": True,
+            "logDir": "/ignored",
+        }
         assert sent[-1]["success"] and sent[-1]["diagnostics"]
         generation = sent[-1]["generation"]
         yield {"action": "export_diagnostics", "generation": "stale"}
