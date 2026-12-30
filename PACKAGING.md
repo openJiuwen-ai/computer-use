@@ -57,15 +57,24 @@ python3 scripts/macos_signing.py --team-id "${APPLE_TEAM_ID:?}" dist/macos-relea
 
 ## 桌面助手安装包
 
-两端从本次构建的本机 wheel 安装 `[desktop]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包都直接使用 `openjiuwen-cua --async-agent`，带 Python、驱动、语音解码库、`keyring` 和界面运行时。无需终端、Node、编译器或预装的 Python。首次听写另行下载并校验 SenseVoice 模型。
+两端从本次构建的本机 wheel 安装 `[desktop,agent]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包自带 Python、驱动、语音解码库、`keyring`、原版 ComputerUseAgent、MCP 和界面运行时。用户无需安装 Python、Node 或编译器。首次听写另行下载并校验 SenseVoice 模型。
 
-[桌面助手](computer_use_agent/async_agent/README.md#桌面助手)与完整模式共用配置文件顶层 `models` 中的 Chat Completions 模型和系统凭据库中的 API Key。安装包只显示 Chat Completions 模型。缺少可用模型时，可在悬浮窗中配置并测试连接，完整模式的其他模型和默认项会保留。两种模式各自管理桌面操作权限。需要 Responses 或 Realtime 时，按[完整安装说明](README_CN.md#传统-agent-与原生实时模式)配置 `live` 并运行 `openjiuwen-cua --legacy`。
+启动器通过 `openjiuwen-cua --async-agent` 打开[桌面助手](computer_use_agent/async_agent/README.md#桌面助手)，默认使用前台模式。切换到后台操作时才加载原版 Agent 并使用禁止全局输入的本地 MCP。模型沿用配置文件顶层 `models` 和系统凭据库，可在悬浮窗中配置并测试连接。原生 Realtime 仍按[完整安装说明](README_CN.md#传统-agent-与原生实时模式)配置 `live` 并运行 `openjiuwen-cua --legacy`。
+
+构建脚本使用 [Python 发行依赖约束](scripts/desktop_constraints.txt)，只安装二进制 wheel。组装时用内置 Python 的 `-I -B` 模式检查默认入口未加载原版 Agent、后台 Agent 能创建并从 MCP 子进程列出桌面工具，再由执行进程回报解释器的隔离和字节码设置。此检查不调用模型或操作桌面。发布前另行实测两种模式和切换。
+
+更新约束时，分别为 `aarch64-apple-darwin`、`x86_64-apple-darwin`、`x86_64-pc-windows-msvc` 运行以下命令。合并相同的版本，对版本有差异的依赖保留平台条件，随后重跑三端构建检查。
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile pyproject.toml --extra desktop --extra agent \
+  --python-version 3.12 --python-platform "$TARGET" --only-binary :all: --no-header --no-annotate
+```
 
 在干净工作区按上面的步骤准备 wheel，使用 Python 3.12、Pillow、uv、Node.js 22.12+ 和 npm 运行构建。Electron 的平台归档与 [package.json](computer_use_agent/cli/desktop/package.json) 中的版本对应。运行脚本时使用完整 wheel 文件路径。同名输出已存在会退出。
 
 ### macOS 14 及以上
 
-使用 Xcode、Developer ID Application 证书及干净的、可重定位的 python-build-standalone CPython 3.12。各架构单独准备对应的 Python 和 SDK wheel。SwiftPM 按构建解释器架构生成 SDK 驱动，组装时再次核对架构。用已签名且完成发布校验的驱动制品。
+使用 Xcode 26 或更高版本、Developer ID Application 证书及干净的、可重定位的 python-build-standalone CPython 3.12。构建机器的 Node.js 安装目录需包含 `include/node/node_api.h`。脚本使用本地头文件编译并签名 `ui/dist/glass.node`。在 macOS 26 及以上，悬浮窗使用系统玻璃材质。较早版本使用半透明面板，开启高对比度或减少透明度时使用实色面板。各架构单独准备对应的 Python 和 SDK wheel。SwiftPM 按构建解释器架构生成 SDK 驱动，组装时再次核对架构。用已签名且完成发布校验的驱动制品。
 
 ```bash
 export CUA_MACOS_SIGN_IDENTITY="<Developer ID Application fingerprint>"
@@ -79,7 +88,7 @@ python scripts/desktop_macos.py --arch x86_64 --python "$INTEL_PYTHON" \
 
 ### Windows x64
 
-在 Windows 10 1903 或更新的交互桌面上构建，准备 .NET Framework 4 的 x64 C# 编译器和 Inno Setup 6.4+。使用 Python 官方的 3.12.10 嵌入包。可用 `--iscc` 指定 Inno 编译器。
+在 Windows 10 1903 或更新的交互桌面上构建，准备 .NET Framework 4 的 x64 C# 编译器和 Inno Setup 6.4+。使用 Python 官方的 3.12.10 嵌入包。构建时通过 `python312._pth` 启用内置 `Lib/site-packages` 的 `pywin32.pth`，以支持 MCP 子进程管理。可用 `--iscc` 指定 Inno 编译器。
 
 ```powershell
 python scripts/desktop_windows.py --wheel $Wheel --python python-3.12.10-embed-amd64.zip --electron electron-v44.7.0-win32-x64.zip --output dist

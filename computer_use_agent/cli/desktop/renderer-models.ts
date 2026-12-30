@@ -7,14 +7,44 @@ const modelSetup = {
   fromList: false,
   deleting: "",
   pending: "",
+  request: "",
 };
 
 const modelPresets: Record<string, [string, string]> = {
   custom: ["", ""],
+  anthropic: ["https://api.anthropic.com", "claude-sonnet-4-5"],
+  gemini: ["https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"],
+  ark: ["https://ark.cn-beijing.volces.com/api/v3", ""],
+  openrouter: ["https://openrouter.ai/api/v1", ""],
   openai: ["https://api.openai.com/v1", "gpt-4o-mini"],
   deepseek: ["https://api.deepseek.com/beta", "deepseek-flash"],
   dashscope: ["https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-35b-a3b"],
 };
+
+const protocols: Record<string, string> = {
+  chat_completions: "Chat Completions", responses: "Responses", anthropic: "Messages", gemini: "Gemini", realtime: "Realtime",
+};
+
+function capabilityText(caps?: PanelEvent) {
+  if (caps?.vision === "unsupported") return t("不支持截图，请更换视觉模型");
+  if (caps?.vision === "unknown") return t("请测试模型能否识别截图");
+  if (caps?.images === "inline" || caps?.effort === "default") return t("此模型响应可能较慢");
+  return "";
+}
+
+let inspectTimer = 0;
+function inspectModel() {
+  if (!settings.asyncAgent || settings.chatOnly || !bridge.send) return;
+  const { baseUrl, protocol } = modelConnection();
+  const model = modelInput("modelName").value.trim();
+  const request = modelSetup.request = crypto.randomUUID();
+  window.clearTimeout(inspectTimer);
+  element("capabilityHint").textContent = "";
+  if (!baseUrl || !model) return;
+  inspectTimer = window.setTimeout(() => {
+    bridge.send({ action:"model_capabilities", request, baseUrl, model, protocol });
+  }, 160);
+}
 
 const realtimeUrl = "wss://api.openai.com/v1/realtime";
 
@@ -33,26 +63,25 @@ function modelListView(deleting = "") {
     const current = choice.id === settings.current.id;
     const preferred = choice.id === settings.defaultModel;
     const name = escapeText(modelName(choice));
-    const tag = [current && "当前", preferred && "默认"].filter(Boolean).join(" · ");
+    const tag = [current && t("当前"), preferred && t("默认")].filter(Boolean).join(" · ");
     const title = `<div class="row"><strong class="grow ellipsis" title="${name}">${name}</strong>
       <span class="accent-ink">${tag}</span></div>`;
     if (!current && deleting === choice.id) {
       const prompt = choice.protocol === "chat_completions"
-        ? "确认从桌面助手和完整模式中删除此模型及其已存密钥？"
-        : "确认删除此模型及其已存密钥？";
+        ? t("确认从桌面助手和完整模式中删除此模型及其已存密钥？")
+        : t("确认删除此模型及其已存密钥？");
       return `<section>${title}<p class="modelNote">${prompt}</p>
-        <div class="row">${button("cancelDelete", "取消", "取消删除")}
-          ${button("confirmDelete-" + index, "确认删除", "确认删除", "danger")}</div></section>`;
+        <div class="row">${button("cancelDelete", t("取消"), t("取消删除"))}
+          ${button("confirmDelete-" + index, t("确认删除"), t("确认删除"), "danger")}</div></section>`;
     }
-    const protocol = choice.protocol === "realtime" ? "Realtime" :
-      choice.protocol === "responses" ? "Responses" : "Chat Completions";
+    const protocol = protocols[choice.protocol || "chat_completions"];
     const model = choice.label !== choice.model ? choice.model : "";
     const details = [model, protocol, choice.baseUrl].filter(Boolean).join(" · ");
     return `<section>${title}<div class="modelNote" title="${escapeText(details)}">${escapeText(details)}</div>
       <div class="row">
-        ${choice.editable ? button("edit-" + index, "编辑", "编辑模型") : ""}
-        ${preferred ? "" : button("default-" + index, "设为默认", "启动时使用此模型")}
-        ${current ? "" : button("delete-" + index, "删除", "删除模型", "danger")}
+        ${choice.editable ? button("edit-" + index, t("编辑"), t("编辑模型")) : ""}
+        ${preferred ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
+        ${current ? "" : button("delete-" + index, t("删除"), t("删除模型"), "danger")}
       </div></section>`;
   }).join("");
 }
@@ -79,35 +108,35 @@ function modelConnection(): ModelConnection {
 
 function savedKeyChange({ baseUrl, protocol, provider }: ModelConnection, existing?: ModelChoice) {
   if (!existing?.hasKey) return "";
-  if (baseUrl !== (existing.baseUrl ?? "")) return "地址已更改";
+  if (baseUrl !== (existing.baseUrl ?? "")) return t("地址已更改");
   if (protocol === "realtime" && existing.provider && existing.provider.toLowerCase() !== provider)
-    return "服务商已更改";
+    return t("服务商已更改");
   return "";
 }
 
 function syncKeyHint() {
   const key = modelInput("apiKey");
   const choice = modelSetup.editing;
-  if (!choice?.hasKey) key.placeholder = "无需认证时可留空";
-  else if (modelInput("clearKey").checked) key.placeholder = "保存后清除已存密钥";
-  else if (savedKeyChange(modelConnection(), choice)) key.placeholder = "输入新密钥或勾选清除";
-  else key.placeholder = "已保存，留空沿用";
+  if (!choice?.hasKey) key.placeholder = t("无需认证时可留空");
+  else if (modelInput("clearKey").checked) key.placeholder = t("保存后清除已存密钥");
+  else if (savedKeyChange(modelConnection(), choice)) key.placeholder = t("输入新密钥或勾选清除");
+  else key.placeholder = t("已保存，留空沿用");
 }
 
 function modelEntryError(fields: ModelFields, existing?: ModelChoice) {
   const { baseUrl, model, apiKey, clearKey } = fields;
   const realtime = fields.protocol === "realtime";
   const url = URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
-  if (!url && (!realtime || baseUrl)) return "请填写完整的服务地址。";
+  if (!url && (!realtime || baseUrl)) return t("请填写完整的服务地址。");
   if (url && realtime) {
     const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
     if (url.protocol !== "wss:" && !(local && url.protocol === "ws:"))
-      return "实时地址应使用 wss://，本机服务也支持 ws://。";
-  } else if (!realtime && !/^https?:\/\//i.test(baseUrl)) return "请填写完整的 HTTP 或 HTTPS 服务地址。";
-  if (url && (url.username || url.password || url.search || url.hash)) return "请使用不含凭据、查询参数和片段的服务地址。";
-  if (!model) return "请填写模型名。";
+      return t("实时地址应使用 wss://，本机服务也支持 ws://。");
+  } else if (!realtime && !/^https?:\/\//i.test(baseUrl)) return t("请填写完整的 HTTP 或 HTTPS 服务地址。");
+  if (url && (url.username || url.password || url.search || url.hash)) return t("请使用不含凭据、查询参数和片段的服务地址。");
+  if (!model) return t("请填写模型名。");
   const change = savedKeyChange(fields, existing);
-  if (change && !apiKey && !clearKey) return change + "，请输入新的 API Key 或勾选清除已存密钥。";
+  if (change && !apiKey && !clearKey) return change + t("，请输入新的 API Key 或勾选清除已存密钥。");
   return "";
 }
 
@@ -124,21 +153,22 @@ function syncProtocol() {
   const realtime = modelSelect("protocol").value === "realtime";
   modelSetup.realtime = realtime;
   for (const option of provider.options)
-    option.hidden = realtime && !["openai", "dashscope"].includes(option.value);
+    option.hidden = realtime ? !["openai", "dashscope"].includes(option.value)
+      : !settings.asyncAgent && !["custom", "openai", "dashscope", "deepseek"].includes(option.value);
   if (provider.selectedOptions[0]?.hidden) provider.value = "openai";
   const workspace = realtime && provider.value === "dashscope";
   element("workspaceFields").hidden = !workspace;
   modelInput("baseUrl").required = !realtime;
-  modelInput("modelName").placeholder = realtime ? "实时模型 ID" : "支持图片与流式输出的模型 ID";
-  modelInput("baseUrl").placeholder = workspace ? "填写工作空间 ID 或完整地址" :
+  modelInput("modelName").placeholder = realtime ? t("实时模型 ID") : t("支持图片与流式输出的模型 ID");
+  modelInput("baseUrl").placeholder = workspace ? t("填写工作空间 ID 或完整地址") :
     realtime ? realtimeUrl : "https://example.com/v1";
   const hint = element("modelHint");
   if (realtime) {
-    hint.textContent = "测试仅建立实时连接。开麦后，所选服务会收到原始语音与共享画面。";
+    hint.textContent = t("测试仅建立实时连接。开麦后，所选服务会收到原始语音与共享画面。");
   } else if (settings.asyncAgent) {
-    hint.textContent = "测试仅发送示例图片与文字。桌面助手可操作全局键鼠，并向模型发送指令、截图和无障碍信息。";
+    hint.textContent = t("测试发送合成图和文字。前台使用全局键鼠，执行时会发送指令、截图和无障碍信息。");
   } else {
-    hint.textContent = "测试仅发送示例图片与文字。执行任务时，所选服务会收到指令和桌面画面。";
+    hint.textContent = t("测试仅发送示例图片与文字。执行任务时，所选服务会收到指令和桌面画面。");
   }
 }
 
@@ -160,14 +190,18 @@ function openModelForm(choice?: ModelChoice) {
   modelInput("modelLabel").value = choice?.label === choice?.model ? "" : choice?.label ?? "";
   const protocol = modelSelect("protocol");
   protocol.disabled = settings.chatOnly;
-  for (const option of protocol.options) option.hidden = settings.chatOnly && option.value !== "chat_completions";
-  protocol.value = settings.chatOnly ? "chat_completions" : choice?.protocol || "chat_completions";
+  for (const option of protocol.options) {
+    option.hidden = settings.chatOnly ? option.value !== "chat_completions" :
+      settings.asyncAgent ? option.value === "realtime" : ["auto", "anthropic", "gemini"].includes(option.value);
+  }
+  protocol.value = settings.chatOnly ? "chat_completions" : choice?.protocol || (settings.asyncAgent ? "auto" : "chat_completions");
   modelSelect("region").value = choice?.region || "cn-beijing";
   modelInput("workspaceId").value = choice?.workspaceId ?? "";
   syncProtocol();
   modelInput("apiKey").value = "";
   modelInput("clearKey").checked = false;
   syncKeyHint();
+  inspectModel();
   element("clearKeyLabel").hidden = !choice?.hasKey;
   modelFeedback(choice?.id === settings.current.id ? settings.configError : "", true);
 }
@@ -191,7 +225,7 @@ function renderModelSettings() {
   const form = modelSetup.page === "form";
   const pending = !!modelSetup.pending;
   const first = !settings.models.length;
-  element("modelTitle").textContent = !form ? "管理模型" : modelSetup.editing ? "编辑模型" : first ? "配置首个模型" : "添加模型";
+  element("modelTitle").textContent = !form ? t("管理模型") : modelSetup.editing ? t("编辑模型") : first ? t("配置首个模型") : t("添加模型");
   element("cancelModel").hidden = first;
   document.querySelector<HTMLButtonElement>("#cancelModel")!.disabled = pending;
   element("modelForm").hidden = !form;
@@ -205,7 +239,7 @@ function modelCommand(action: string, modelId: string, fields: PanelEvent = {}) 
   const request = crypto.randomUUID();
   settings.switching = request;
   modelSetup.pending = action;
-  modelFeedback(action === "test_model" ? "正在测试连接…" : "正在保存…");
+  modelFeedback(action === "test_model" ? t("正在测试连接…") : t("正在保存…"));
   bridge.send({ action, request, modelId, ...fields });
 }
 
@@ -251,6 +285,7 @@ function modelAction(action: string) {
 
 function modelResult(event: PanelEvent) {
   if (!modelSetup.pending || event.request !== settings.switching) return;
+  const connected = settings.asyncAgent && modelSetup.pending === "test_model" && event.success;
   settings.switching = modelSetup.pending = "";
   if (event.success) {
     modelSetup.deleting = "";
@@ -262,7 +297,7 @@ function modelResult(event: PanelEvent) {
     }
     if (typeof event.defaultModel === "string") settings.defaultModel = event.defaultModel;
   }
-  modelFeedback(asText(event.text), !event.success);
+  modelFeedback(connected ? t("连接成功") : hostText(event.text), !event.success);
 }
 
 function bindModelForm() {
@@ -278,9 +313,10 @@ function bindModelForm() {
   const region = modelSelect("region");
   function preset(event: Event) {
     const wasRealtime = modelSetup.realtime;
+    if (event.target === provider && settings.asyncAgent && !settings.chatOnly) protocol.value = "auto";
     syncProtocol();
     // Chat Completions and Responses share connection fields.
-    if (event.target === protocol && wasRealtime === modelSetup.realtime) return;
+    if (event.target === protocol && wasRealtime === modelSetup.realtime) return inspectModel();
     let [url, model] = modelPresets[provider.value];
     if (modelSetup.realtime) {
       [url, model] = provider.value === "dashscope"
@@ -292,6 +328,7 @@ function bindModelForm() {
     key.value = "";
     clear.checked = false;
     syncKeyHint();
+    inspectModel();
     fitWindow();
   }
   provider.addEventListener("change", preset);
@@ -308,6 +345,7 @@ function bindModelForm() {
       if (!modelSetup.realtime) provider.value = modelProvider({ baseUrl: baseUrl.value });
     }
     syncKeyHint();
+    if (event.target === baseUrl || event.target === modelInput("modelName")) inspectModel();
     modelFeedback();
     fitWindow();
   });

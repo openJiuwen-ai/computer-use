@@ -18,11 +18,33 @@ from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, resol
 from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS, valid_wait_tokens
 
 from . import config
-from .desktop_activity import Activity, DesktopInput, activity_root
+from .desktop_activity import Activity, DesktopInput, activity_root, clean_logs, export_activity, log_stats
 from .model_store import ModelStore
 from .models import SelectionError
 from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED
+
+_SLOW_SECONDS = 3.0
+
+
+async def manage_logs(send, op, folder=None):
+    result = {"type": "log_result", "op": op, "success": True}
+    try:
+        if op in ("stats", "clean"):
+            result["stats"] = await asyncio.to_thread(clean_logs if op == "clean" else log_stats)
+        elif op == "open":
+            root = activity_root()
+            await asyncio.to_thread(root.mkdir, mode=0o700, parents=True, exist_ok=True)
+            send({"type": "diagnostics", "folder": str(root)})
+        elif op in ("export", "details"):
+            path = folder and await asyncio.to_thread(export_activity, folder, detailed=op == "details")
+            if path:
+                send({"type": "diagnostics", "file": str(path)})
+            else:
+                result.update(success=False, text="暂无已保存的诊断日志。")
+    except (OSError, ValueError, zipfile.BadZipFile):
+        result.update(success=False, text="无法处理日志，请检查目录权限和可用空间。")
+    send(result)
 
 
 def _failure_message(exc, stage):
@@ -92,11 +114,11 @@ def _diagnostic_root():
     return Path.home() / ".computer-use" / "diagnostics" / "async-agent"
 
 
-def _export_conversation(folder, *, activity=False):
+def _export_conversation(folder):
     # Each finalized turn is already compressed. Never sweep in other conversations or partial writes.
     turns = []
-    for path in folder.glob("*.json" if activity else "*/session.json.gz"):
-        number = path.stem if activity else path.parent.name
+    for path in folder.glob("*/session.json.gz"):
+        number = path.parent.name
         if not number.isdecimal() or path.is_symlink() or path.parent.is_symlink():
             continue
         if path.is_file():
@@ -108,7 +130,7 @@ def _export_conversation(folder, *, activity=False):
         pending = Path(tmp.name)
     try:
         with zipfile.ZipFile(pending, "w") as bundle:
-            for turn in sorted(turns, key=lambda p: int(p.stem if activity else p.parent.name)):
+            for turn in sorted(turns, key=lambda p: int(p.parent.name)):
                 bundle.write(turn, turn.relative_to(folder))
         pending.replace(target)
     finally:
@@ -117,7 +139,7 @@ def _export_conversation(folder, *, activity=False):
 
 
 class AsyncModels(ModelStore):
-    """Bind the desktop model editor to AsyncAgent's Chat Completions providers."""
+    """Bind the desktop model editor to AsyncAgent's provider adapters."""
 
     def __init__(self):
         super().__init__(config.config_path(), None, desktop=True)
@@ -136,7 +158,12 @@ class AsyncModels(ModelStore):
             raise SelectionError("请检查模型客户端配置。")
         base = value.get("api_base", client.get("api_base"))
         try:
-            spec = resolve_provider("custom", base_url=base, model=value.get("model"))
+            spec = resolve_provider(
+                "custom",
+                base_url=base,
+                model=value.get("model"),
+                protocol=value.get("protocol", client.get("api_mode")),
+            )
         except ValueError as error:
             raise SelectionError(str(error)) from None
         key = "" if client.get("auth_mode") == "none" else value.get("api_key", client.get("api_key", ""))
@@ -180,7 +207,11 @@ class AsyncSession:
         self.closed = self.stopping = False
         self.missing_ax = False
         self.diagnostics = diagnostics
-        self.activity = Activity(self.conversation, provider)
+        self.activity = Activity(self.conversation, provider, secret=key)
+        self.turn = self.event_cursor = 0
+        self.timer = None
+        self.upload_slow = False
+        self.phase = ""
         self.input_owner = None
         if any(os.getenv(f"COMPUTER_USE_{platform}_PASSIVE_WINDOW") for platform in ("MACOS", "WINDOWS")):
             self.input_owner = DesktopInput(publish, self.activity)
@@ -199,8 +230,53 @@ class AsyncSession:
                 model=model,
                 log_dir=_diagnostic_root() if diagnostics else None,
                 on_event=self.event,
+                archive_factory=self.activity.archive,
                 **({"runtime_factory": self.input_owner.runtime} if self.input_owner else {}),
             )
+
+    async def activity_logs(self, op):
+        await self.activity.flush()
+        await manage_logs(self.publish, op, self.activity.folder)
+
+    def frontend_event(self, event):
+        self.activity.frontend(event["kind"], **event["data"])
+
+    def _cancel_timer(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def _check_latency(self):
+        # One timer per in-flight foreground call. No polling in the request/stream path.
+        self.timer = None
+        if self.stopping or self.closed or not self.answer_for:
+            return
+        trace = getattr(getattr(self.agent, "journal", None), "trace", None)
+        calls = trace.log.get("calls", []) if isinstance(getattr(trace, "log", None), dict) else []
+        index = self.answer_for[1]
+        if not isinstance(index, int) or not 0 <= index < len(calls):
+            return
+        call = calls[index]
+        if "end" in call:
+            return
+        if "last_delta" in call:
+            if trace.now() - call["last_delta"] > 1000 * _SLOW_SECONDS and self.phase != "slowStream":
+                self.status("输出较慢", phase="slowStream")
+        else:
+            phase = "slowModel" if "body_sent" in call or "headers" in call else "slowLink"
+            if phase != self.phase:
+                self.status("模型响应较慢" if phase == "slowModel" else "连接较慢", phase=phase)
+        self.timer = asyncio.get_running_loop().call_later(_SLOW_SECONDS, self._check_latency)
+
+    def _check_upload(self):
+        log = self.activity.trace
+        if not isinstance(log, dict):
+            return
+        events = log.get("events", ())
+        for event in events[self.event_cursor:]:
+            if event.get("kind") == "screen_upload":
+                self.upload_slow = bool(event.get("error")) or event.get("ms", 0) > 1000 * _SLOW_SECONDS
+        self.event_cursor = len(events)
 
     async def diagnostic_action(self, action):
         if self.busy:
@@ -212,7 +288,7 @@ class AsyncSession:
                     activity_root().mkdir(mode=0o700, parents=True, exist_ok=True)
                     return self.publish({"type": "diagnostics", "folder": str(activity_root())})
                 if self.activity.folder.exists():
-                    target = await asyncio.to_thread(_export_conversation, self.activity.folder, activity=True)
+                    target = await asyncio.to_thread(export_activity, self.activity.folder)
                     if target:
                         return self.publish({"type": "diagnostics", "file": str(target)})
             if action == "open_diagnostics":
@@ -233,6 +309,9 @@ class AsyncSession:
 
     def status(self, text, outcome="", *, phase=""):
         if not self.closed:
+            self._check_upload()
+            self.phase = phase
+            self.activity.frontend("status", revision=self.revision, phase=phase, outcome=outcome)
             self.publish(
                 {
                     "type": "status",
@@ -243,6 +322,7 @@ class AsyncSession:
                     "phase": phase,
                     "outcome": outcome,
                     "missingAX": self.missing_ax,
+                    "uploadSlow": self.upload_slow,
                 }
             )
 
@@ -252,9 +332,11 @@ class AsyncSession:
                 {"type": "diagnostics", "incomplete": True, "text": "本轮日志未完整保存，请检查磁盘空间和目录权限。"}
             )
             return
+        self.activity.observe(self.agent, kind, data)
         if self.stopping or self.closed or data.get("actor") in {"supervisor", "summary"}:
             return
-        self.activity.observe(self.agent, kind, data)
+        if kind in ("request", "submitted", "receipt", "answer_delta"):
+            self._cancel_timer()
         if kind == "observation_error" and data.get("code") == "missing_ax":
             self.missing_ax = True
             self.status("观察中", phase="observing")
@@ -263,8 +345,12 @@ class AsyncSession:
             if self.input_owner:
                 self.input_owner.offer()
             self.status("等待响应", phase="waiting")
+            if self.busy:
+                self.timer = asyncio.get_running_loop().call_later(_SLOW_SECONDS, self._check_latency)
         elif kind == "model_progress" and data["phase"] == "reasoning":
             self.status("思考中", phase="thinking")
+        elif kind == "model_progress" and self.phase.startswith("slow"):
+            self.status("生成回复中", phase="answering")
         elif kind == "answer_delta" and self.answer_for == (self.revision, data.get("call")):
             self.publish({"type": "answer_delta", "id": str(self.revision), "text": data["text"]})
         elif kind == "submitted":
@@ -280,6 +366,7 @@ class AsyncSession:
     def _stop(self):
         self.pending.clear()
         self.inputs = SpeechInput()
+        self._cancel_timer()
         self.stopping = True
         if self.agent:
             self.agent.stop()
@@ -326,7 +413,10 @@ class AsyncSession:
         while self.pending and not self.closed:
             self.stopping = False
             self.missing_ax = False
-            self.activity.start()
+            self.turn += 1
+            self.event_cursor = 0
+            self.upload_slow = False
+            self.activity.start(self.turn)
             goal = "\n".join(self.pending)
             self.pending.clear()
             self.status("观察中", phase="observing")
@@ -348,11 +438,13 @@ class AsyncSession:
                 if shortcut:
                     shortcut.cancel()
                     await asyncio.gather(shortcut, return_exceptions=True)
-            self.activity.finish(self.revision, outcome, self.event)
+            self._cancel_timer()
+            self.activity.finish(self.turn, outcome, self.event)
             if not self.pending:
                 self.status(answer or _UNCONFIRMED, outcome if answer else "unverified")
 
     async def close(self):
+        self._cancel_timer()
         self.closed = True
         self.pending.clear()
         if self.agent:

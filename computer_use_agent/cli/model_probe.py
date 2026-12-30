@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+from random import sample
 
 import httpx
 from PIL import Image
@@ -135,28 +136,111 @@ async def _realtime(settings):
         raise SelectionError("实时连接失败，请检查服务地址和实时协议。") from None
 
 
+def _tiles():
+    # The answer varies with each request and appears only in the generated pixels.
+    palette = {"红": "red", "绿": "lime", "蓝": "blue", "黄": "yellow", "白": "white", "黑": "black"}
+    (left, left_color), (right, right_color) = sample(list(palette.items()), 2)
+    image = Image.new("RGB", (128, 128), left_color)
+    image.paste(right_color, (64, 0, 128, 128))
+    data = io.BytesIO()
+    image.save(data, "JPEG")
+    return data.getvalue(), left + right
+
+
+async def _check_tiles(trace, actor, part, expected):
+    from ..async_agent.pictures import image_usage
+    from ..async_agent.wire import check_chunk, completion, file_rejection, request_headers, stream_chunk
+
+    question = {"type": "text", "text": "按从左到右的顺序说出两个色块的颜色。仅回复两个汉字，每种颜色一个字。"}
+    messages = [{"role": "user", "content": [part, question]}]
+    spec = trace.provider
+    body = completion(spec, actor, messages)
+    images = image_usage(messages)
+    headers = request_headers(spec, images)
+    meta, pieces, end = {}, [], None
+    async with trace.http.stream("POST", spec.endpoint, headers=headers, json=body) as response:
+        if not response.is_success:
+            if images.get("current_files") and await file_rejection(response):
+                return False
+            raise SelectionError(_http_error(response.status_code))
+        async for event in _events(response):
+            try:
+                chunk = stream_chunk(spec, event, meta)
+                check_chunk(chunk, end)
+            except ValueError:
+                raise SelectionError("流式回复异常，请检查协议和模型支持。") from None
+            for choice in chunk.get("choices", []):
+                pieces.append((choice.get("delta") or {}).get("content") or "")
+                end = choice.get("finish_reason") or end
+    if end != "stop":
+        raise SelectionError("未收到完整的流式回复。")
+    answer = "".join(pieces).strip().translate(str.maketrans("", "", "色，,、 。"))
+    if answer != expected:
+        raise SelectionError("模型已回复，但色块识别结果不符，未确认视觉能力。")
+    return True
+
+
+async def _desktop(settings):
+    from ..async_agent.common import client
+    from ..async_agent.pictures import ScreenFiles
+    from ..async_agent.providers import capabilities
+    from ..async_agent.wire import Trace
+    from .async_session import AsyncModels
+
+    spec, key = AsyncModels.connection(settings)
+    files = ScreenFiles(spec, key)
+    levels = capabilities(spec)["effort"] != "default"
+    image_status = "使用内联图像"
+    phase = "内联图像"
+    try:
+        async with client(spec, key) as http:
+            trace = Trace(http, spec)
+            files.begin(trace)
+            actors = ("fast", "think") if levels or files.enabled else ("fast",)
+            for actor in actors:
+                phase = ("快速档" if actor == "fast" else "深度档") if levels else "服务默认档位"
+                raw, expected = _tiles()
+                url = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+                inline = {"type": "image_url", "image_url": {"url": url}}
+                part = None
+                if actor == "think" and files.enabled:
+                    part = await files.upload(trace, raw)
+                    if part:
+                        phase += "文件引用"
+                        image_status = "文件引用通过"
+                    else:
+                        image_status = "上传未确认，已改用内联图像"
+                async with asyncio.timeout(_TIMEOUT):
+                    if not await _check_tiles(trace, actor, part or inline, expected):
+                        image_status = "文件引用被拒，已改用内联图像"
+                        phase = "内联图像复测"
+                        await _check_tiles(trace, actor, inline, expected)
+    except SelectionError as error:
+        raise SelectionError(f"{phase}测试未通过。{error}") from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise SelectionError(f"{phase}测试超时。") from None
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        raise SelectionError(f"{phase}连接失败，请检查服务地址和网络。") from None
+    finally:
+        await files.finish()
+        await files.close()
+    effort = "快慢档参数请求均通过" if levels else "使用服务默认档位"
+    return f"连接成功，图像识别与流式回复通过。{effort}，{image_status}。"
+
+
 async def test_connection(settings: dict, *, desktop=False) -> str:
     """Use the normalized settings from ModelStore.preview for a single explicit test."""
     protocol = settings.get("protocol", "chat_completions")
     if protocol == "realtime":
         return await _realtime(settings)
+    if desktop:
+        return await _desktop(settings)
     if protocol not in _PATHS:
         raise SelectionError("请选择模型服务支持的协议。")
     payload = _payload(settings["model"], protocol)
     try:
-        if desktop:
-            from computer_use_agent.async_agent.common import client
-
-            from .async_session import AsyncModels
-
-            spec, key = AsyncModels.connection(settings)
-            url = spec.endpoint
-            transport = client(spec, key)
-        else:
-            url = settings["api_base"].rstrip("/") + _PATHS[protocol]
-            transport = httpx.AsyncClient(
-                headers=_headers(settings, protocol), follow_redirects=False, timeout=_TIMEOUT
-            )
+        url = settings["api_base"].rstrip("/") + _PATHS[protocol]
+        transport = httpx.AsyncClient(headers=_headers(settings, protocol), follow_redirects=False, timeout=_TIMEOUT)
         async with asyncio.timeout(_TIMEOUT), transport, transport.stream("POST", url, json=payload) as response:
             if not response.is_success:
                 raise SelectionError(_http_error(response.status_code))

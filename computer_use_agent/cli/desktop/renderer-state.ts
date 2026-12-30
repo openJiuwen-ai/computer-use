@@ -62,6 +62,9 @@ const settings = {
   incompleteLog: false,
   catalog: false,
   manageModels: false,
+  execution: "foreground",
+  logStats: {} as PanelEvent,
+  logPending: "",
   chatOnly: false,
   defaultModel: "",
   models: [] as ModelChoice[],
@@ -90,7 +93,8 @@ const ui = { folded: false, debug: false, tab: 0, round: null as number | null, 
 const livePanel = () => !dev && settings.asyncAgent;
 const phases = new Map([
   ["observing", "观察中"], ["waiting", "等待响应"], ["thinking", "思考中"],
-  ["acting", "操作中"], ["updated", "已收到补充"], ["answering", "生成回复中"],
+  ["slowLink", "连接较慢"], ["slowModel", "模型响应较慢"], ["slowStream", "输出较慢"],
+  ["acting", "操作中"], ["checking", "核对中"], ["updated", "已收到补充"], ["answering", "生成回复中"],
 ]);
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
@@ -99,6 +103,7 @@ const modelName = (model: ModelChoice) => model.label?.trim() || model.model || 
 
 function configure(event: PanelEvent) {
   settings.asyncAgent = event.asyncAgent === true;
+  settings.execution = event.executionMode === "background" ? "background" : "foreground";
   settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
   settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
@@ -109,41 +114,41 @@ function configure(event: PanelEvent) {
   settings.models = settings.catalog
     ? (event.models as ModelChoice[])
     : [
-        { id: "normal", mode: "normal", model: asText(event.model), label: asText(event.model) || "对话模型" },
-        { id: "realtime", mode: "realtime", label: asText(event.profile) || "语音对话模型" },
+        { id: "normal", mode: "normal", model: asText(event.model), label: asText(event.model) || t("对话模型") },
+        { id: "realtime", mode: "realtime", label: asText(event.profile) || t("语音对话模型") },
       ];
   const id = asText(event.modelId ?? mode);
   settings.current = settings.models.find((m) => m.id === id) ?? { id, mode };
   settings.globalInput = event.globalInput;
   settings.configured = event.configured !== false;
-  settings.configError = asText(event.configError);
+  settings.configError = hostText(event.configError);
   settings.conversation = asText(event.conversation) || asText(event.sessionId) || asText(event.generation);
 }
 
 const eventNames = new Map(
   Object.entries({
-    started: "任务开始",
-    resumed: "继续任务",
-    ready: "连接就绪",
-    thinking: "思考中",
-    model_start: "模型请求开始",
-    tool_start: "工具计时开始",
-    executing: "工具开始",
-    tool_finished: "工具返回",
-    checking: "核对中",
-    responding: "回复中",
-    replanning: "重新规划",
-    listening: "正在听",
-    speech: "补充指令",
-    cancelled: "已停止",
-    error: "异常",
-    done: "结束",
-    result: "返回结果",
-    status: "状态更新",
-    call: "工具调用",
-    output: "模型输出",
-    summary: "推理摘要",
-    text: "回复片段",
+    started: t("任务开始"),
+    resumed: t("继续任务"),
+    ready: t("连接就绪"),
+    thinking: t("思考中"),
+    model_start: t("模型请求开始"),
+    tool_start: t("工具计时开始"),
+    executing: t("工具开始"),
+    tool_finished: t("工具返回"),
+    checking: t("核对中"),
+    responding: t("回复中"),
+    replanning: t("重新规划"),
+    listening: t("正在听"),
+    speech: t("补充指令"),
+    cancelled: t("已停止"),
+    error: t("异常"),
+    done: t("结束"),
+    result: t("返回结果"),
+    status: t("状态更新"),
+    call: t("工具调用"),
+    output: t("模型输出"),
+    summary: t("推理摘要"),
+    text: t("回复片段"),
   }),
 );
 type PanelEventRow = { at: number; name: string; detail: string };
@@ -152,21 +157,21 @@ function speechPoint(point: PanelEvent): PanelEventRow | undefined {
   const { kind, atMs, quietMs, version } = point;
   if (typeof atMs !== "number" || !Number.isFinite(atMs)) return;
   const labels: Record<string, string> = {
-    mic_open: "开麦",
-    warm_start: "预热开始",
-    warm_wait: "首句等待预热",
-    warm_end: "预热结束",
-    warm_skip: "跳过预热",
-    warm_failed: "预热失败",
-    cache_use: "正式请求缓存",
-    activity: "检测到人声",
-    partial: "中间稿",
-    pause: quietMs ? "停顿" : "继续说话",
-    update: "提前提交",
-    final: "终稿",
-    hold: "疑似改写",
-    resume: "恢复原稿",
-    failed: "识别失败",
+    mic_open: t("开麦"),
+    warm_start: t("预热开始"),
+    warm_wait: t("首句等待预热"),
+    warm_end: t("预热结束"),
+    warm_skip: t("跳过预热"),
+    warm_failed: t("预热失败"),
+    cache_use: t("正式请求缓存"),
+    activity: t("检测到人声"),
+    partial: t("中间稿"),
+    pause: quietMs ? t("停顿") : t("继续说话"),
+    update: t("提前提交"),
+    final: t("终稿"),
+    hold: t("疑似改写"),
+    resume: t("恢复原稿"),
+    failed: t("识别失败"),
   };
   const name = labels[asText(kind)];
   if (!name) return;
@@ -208,11 +213,14 @@ class PanelTask {
   reply = "";
   partial = "";
   progress = "";
+  stepTitle = "";
   outcome = "";
+  lastVoice = "";
   private readonly instructions = new Map<string, string>();
   source = "";
   vision = "";
   missingAX = false;
+  uploadSlow = false;
   reason = "";
   frames?: number;
   calls?: number;
@@ -233,6 +241,7 @@ class PanelTask {
   private addInstruction(message: PanelEvent) {
     const text = asText(message.text);
     if (!text) return;
+    if (message.kind === "voice" || message.utterance) this.lastVoice = text;
     // Windows numbers phrases from one every time the microphone opens.
     const key = message.utterance ? JSON.stringify([message.capture, message.utterance]) : String(this.instructions.size);
     this.instructions.set(key, text);
@@ -247,8 +256,8 @@ class PanelTask {
     return this.calls ?? (this.invoked || (this.rounds.length ? 0 : undefined));
   }
   get phase() {
-    if (this.running) return this.vision === "unavailable" ? "画面中断" : "操作中";
-    return outcomes.get(this.outcome) ?? (this.reply ? "已回复" : "已结束");
+    if (this.running) return this.vision === "unavailable" ? t("画面中断") : t("操作中");
+    return t(outcomes.get(this.outcome) ?? (this.reply ? "已回复" : "已结束"));
   }
   get warning() {
     if (this.running) return this.vision === "unavailable";
@@ -307,7 +316,7 @@ class PanelTask {
       } else {
         this.timing(message, number, call);
         call.result = text;
-        call.state = message.kind === "error" ? "异常" : message.kind === "cancelled" ? "已取消" : "已返回";
+        call.state = message.kind === "error" ? t("异常") : message.kind === "cancelled" ? t("已取消") : t("已返回");
       }
       round.calls.set(id, call);
     }
@@ -317,12 +326,12 @@ class PanelTask {
     if (!dev) return;
     const name = asText(message.type === "trace" ? message.kind : message.type);
     const detail = [
-      asText(message.outcome) || (message.type === "trace" && name === "result" ? "工具回执" : eventNames.get(name)),
+      asText(message.outcome) || (message.type === "trace" && name === "result" ? t("工具回执") : eventNames.get(name)),
       asText(message.callId),
       asText(message.state),
       asText(message.app),
       asText(message.reason),
-      typeof message.frames === "number" ? message.frames + " 帧" : "",
+      typeof message.frames === "number" ? message.frames + t(" 帧") : "",
     ]
       .filter(Boolean)
       .join(" · ");
@@ -333,13 +342,13 @@ class PanelTask {
     const type = message.type;
     if (livePanel() && type === "stopping") {
       this.stopping = true;
-      this.progress = "正在停止";
+      this.progress = t("正在停止");
       return;
     }
     if (type === "answer_delta") {
       if (livePanel() && this.running && !this.stopping) {
         this.partial += asText(message.text);
-        this.progress = "生成回复中";
+        this.progress = t("生成回复中");
       }
       return;
     }
@@ -364,11 +373,11 @@ class PanelTask {
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
       // A queued turn can start without a terminal status for the stopped turn.
       if (this.stopping && message.outcome === "stopped") return;
-      if (this.stopping) this.progress = "";
+      if (this.stopping) this.progress = this.stepTitle = "";
       this.stopping = false;
       if (livePanel()) this.partial = "";
       if (!this.running || type === "replanning") {
-        this.partial = this.progress = "";
+        this.partial = this.progress = this.stepTitle = "";
         this.calls = undefined;
       }
       this.end = undefined;
@@ -386,21 +395,28 @@ class PanelTask {
     if (typeof message.frames === "number") this.frames = message.frames;
     if (typeof message.corrections === "number") this.corrections = message.corrections;
     if (typeof message.tokens === "number") this.tokens = message.tokens;
+    if (typeof message.uploadSlow === "boolean") this.uploadSlow = message.uploadSlow;
     if (typeof message.missingAX === "boolean") this.missingAX = message.missingAX;
     if (type === "vision" || message.visionState) {
       this.vision = asText(message.visionState || message.state);
       if (dev) {
         this.reason = asText(message.visionError || message.reason);
-        if (message.source === "fallback") this.source = "工具截图";
+        if (message.source === "fallback") this.source = t("工具截图");
         else if (message.app) this.source = asText(message.app);
       }
     }
     if (dev && type === "text") this.partial += asText(message.text);
     if (type === "status" && message.busy && (dev || message.step === true)) {
-      const step = livePanel() ? phases.get(asText(message.phase)) : asText(message.text);
+      const phase = asText(message.phase);
+      const step = livePanel() ? phases.get(phase) : asText(message.text);
+      // A quick tool result can arrive before the next paint. Keep its title through verification.
+      if (livePanel() && settings.execution === "background" && phase !== "checking") {
+        const title = phase === "acting" ? asText(message.text).trim() : "";
+        this.stepTitle = title === "正在操作…" ? "" : title;
+      }
       if (step) this.progress = step;
     }
-    if (type === "speech" && message.accepted === false) settings.notice = asText(message.text);
+    if (type === "speech" && message.accepted === false) settings.notice = hostText(message.text);
     if (
       type === "result" ||
       type === "done" ||
@@ -414,9 +430,11 @@ class PanelTask {
       }
       this.outcome = type === "cancelled" || type === "error" ? type : asText(message.outcome);
       if (!dev && settings.asyncAgent) {
+        const messageText = ["error", "cancelled", "blocked", "unverified", "stopped"].includes(this.outcome)
+          ? hostText(message.text) : asText(message.text);
         this.reply = this.warning && this.partial
-          ? this.partial + "\n\n（回复未完成）" + asText(message.text)
-          : asText(message.text);
+          ? this.partial + t("\n\n（回复未完成）") + messageText
+          : messageText;
         this.partial = "";
         this.stopping = false;
         return;
@@ -430,9 +448,9 @@ class PanelTask {
       const stopped = this.outcome === "cancelled" || this.outcome === "stopped";
       // A provisional streaming response is evidence only for a regular reply.
       const fallback = stopped
-        ? "已发出的操作可能生效，请先核对。"
+        ? t("已发出的操作可能生效，请先核对。")
         : this.warning
-          ? "请先检查桌面，避免重复操作。"
+          ? t("请先检查桌面，避免重复操作。")
           : this.partial;
       const reply = asText(message.text) || fallback;
       this.reply = [reply, asText(message.detail)].filter(Boolean).join("\n");

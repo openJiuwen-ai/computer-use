@@ -206,7 +206,23 @@ def _from_realtime(settings):
 
 
 @asynccontextmanager
-async def _ordinary(settings, send, *, dev=False, command_only=True):
+async def _ordinary(settings, send, *, dev=False, command_only=True, background=False):
+    if background:
+        from .background_session import BackgroundSession, background_settings
+
+        settings = background_settings(settings)
+        # Configure this panel host before the Harness initializes its default file handlers.
+        from openjiuwen.core.common.logging.log_config import configure_log_config
+
+        configure_log_config(
+            {
+                "level": "ERROR",
+                "output": ["console"],
+                "interface_output": ["console"],
+                "performance_output": ["console"],
+                "propagate": False,
+            }
+        )
     from openjiuwen.core.common.exception.errors import BaseError
 
     from computer_use_agent import create_agent
@@ -218,16 +234,23 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
             raise
         raise SelectionError("无法初始化模型，请检查服务地址、模型名、协议和 API Key。") from None
     extra = {}
-    if command_only:
+    if background:
+        extra["output_instructions"] = (
+            _SPEECH + '\nFor this background panel, prefer app.read(window=w, view="both") for window observations '
+            "over the tree-only default above. Use directed App and Element operations. Preserve the user's focus."
+        )
+    elif command_only:
         extra["output_instructions"] = _SPEECH if dev else _COMMANDS
     trace = None
-    if dev and not getattr(config, "browser", False):
+    if (dev or background) and not getattr(config, "browser", False):
         from .panel_trace import ordinary_trace
 
         def forward(event):
             if session.pending or session.closed:
                 return
-            if session.current or event.get("kind") == "cache":
+            if background and session.current:
+                session.activity.event(event)
+            if dev and (session.current or event.get("kind") == "cache"):
                 send(dict(event, id=str(session.revision)))
 
         trace, rail = ordinary_trace(forward)
@@ -247,15 +270,18 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
                 event["outcome"] = "unverified"
             send(event)
 
-        session = Session(
-            agent,
-            publish,
-            report=send,
-            trace=trace,
-            stream_text=dev or not command_only,
-            require_completion=compact,
-        )
-        if command_only and callable(getattr(model, "stream", None)):
+        if background:
+            session = BackgroundSession(agent, send, settings, trace)
+        else:
+            session = Session(
+                agent,
+                publish,
+                report=send,
+                trace=trace,
+                stream_text=dev or not command_only,
+                require_completion=compact,
+            )
+        if not background and command_only and callable(getattr(model, "stream", None)):
             from .voice_cache import Warmup, supported
 
             prompt = getattr(agent, "desktop_prompt", None)
@@ -269,6 +295,13 @@ async def _ordinary(settings, send, *, dev=False, command_only=True):
         finally:
             agent.toolkit.on_event = previous
             await session.close()
+    if background:
+        from .desktop_activity import complete_sdk_logs
+
+        try:
+            await asyncio.to_thread(complete_sdk_logs, session.conversation)
+        except OSError:
+            send({"type": "diagnostics", "incomplete": True, "text": "后台日志未完整保存。"})
 
 
 def _send(write, generation, event):
@@ -383,6 +416,8 @@ async def _model_action(store, event, selected, active, send):
                 await asyncio.to_thread(store.set_default, key)
                 text = "已设为默认模型，下次启动时生效。"
             result.update(store.panel(selected))
+            if store.desktop and getattr(active, "execution_mode", None) == "background":
+                result.update(executionMode="background", globalInput=False)
     except SelectionError as error:
         send(dict(result, success=False, text=str(error)))
     else:
@@ -409,6 +444,8 @@ def _selection(event, selected, modes, catalog):
 
 def _ordinary_startup_fields(source, selected, value):
     fields = source.panel(selected) if source else {}
+    if fields.get("asyncAgent"):
+        fields["executionMode"] = "foreground"
     if value:
         if not value.get("mcp"):
             fields["globalInput"] = value.get("allow_global_input", True)
@@ -443,18 +480,34 @@ async def serve(
         modes = {"normal": "normal", "realtime": "realtime"}
         selected = "normal" if normal else "realtime"
 
-    active = None
+    active = standby = None
+    execution = "foreground"
+    desktop = bool(store and store.desktop)
     ordinary_settings = None
     common = store.common if store else catalog.common if catalog else {}
 
-    async def open_model(stack, key, send, *, draft=None, diagnostics=False):
+    async def open_model(stack, key, send, *, draft=None, diagnostics=False, target=None):
         nonlocal ordinary_settings
         realtime = draft.get("protocol") == "realtime" if draft else modes.get(key) == "realtime"
         if not realtime:
             if store:
                 value = draft or await asyncio.to_thread(catalog.ordinary, key)
-                options = {"diagnostics": diagnostics} if store.desktop else {}
-                return await stack.enter_async_context(normal(send, value=value, **options))
+                if not desktop:
+                    return await stack.enter_async_context(normal(send, value=value))
+
+                def publish(event):
+                    # A restored conversation follows the current panel generation. Ignore late
+                    # callbacks from a previous model or the other execution mode.
+                    if active is panel:
+                        _send(write, generation, event)
+
+                panel = None
+                if (target or execution) == "background":
+                    context = _ordinary(value, publish, dev=dev, background=True)
+                else:
+                    context = normal(publish, value=value, diagnostics=diagnostics)
+                panel = await stack.enter_async_context(context)
+                return panel
             if normal is None:
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
                 if key != selected or ordinary_settings is None:
@@ -483,7 +536,9 @@ async def serve(
     def panel_fields():
         source = store or catalog
         fields = source.panel(selected) if source else {}
-        if dev and getattr(active, "conversation", None):
+        if desktop:
+            fields.update(executionMode=execution, globalInput=execution == "foreground")
+        if (dev or desktop) and getattr(active, "conversation", None):
             fields["conversation"] = active.conversation
         if mode == "normal":
             config = getattr(getattr(getattr(active, "agent", None), "toolkit", None), "config", None)
@@ -497,7 +552,7 @@ async def serve(
 
     mode = modes[selected]
     generation = None
-    permission_task = None
+    permission_task = logs_task = None
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
@@ -540,6 +595,69 @@ async def serve(
             if event.get("generation") != generation:
                 continue
             action = event.get("action")
+            if desktop and action == "model_capabilities":
+                from .model_store import inspect_profile
+
+                try:
+                    caps = inspect_profile(event)
+                except (ValueError, TypeError, KeyError):
+                    caps = {}
+                send({"type": "model_caps", "request": event.get("request"), "capabilities": caps})
+                continue
+            if desktop and action == "frontend_event":
+                data = event.get("data")
+                if not active or not isinstance(event.get("kind"), str):
+                    continue
+                if isinstance(data, dict) and not {"kind", "self"} & data.keys():
+                    active.frontend_event(event)
+                continue
+            if desktop and action == "switch_execution":
+                target = event.get("executionMode")
+                reason = ""
+                if not isinstance(event.get("request"), str) or target not in ("background", "foreground"):
+                    reason = "请选择前台或后台操作。"
+                elif not configured:
+                    reason = startup_error or "请先配置模型。"
+                elif active.busy:
+                    reason = "请等待当前任务和语音处理结束。"
+                elif target != execution:
+                    if standby is None:
+                        ready, reason = await _switch(selected, active, partial(open_model, target=target), write)
+                        if ready:
+                            standby = ready[1], ready[3]
+                    if standby is not None:
+                        # Both modes share the panel counter, never a model history or tool producer.
+                        standby[0].revision = active.revision
+                        (active, stack), standby = standby, (active, stack)
+                        execution = target
+                        fields = panel_fields()
+                send(
+                    {
+                        "type": "execution",
+                        "request": event.get("request"),
+                        "success": not reason,
+                        "asyncAgent": True,
+                        "executionMode": execution,
+                        "globalInput": execution == "foreground",
+                        "conversation": fields.get("conversation"),
+                        "diagnostics": getattr(active, "diagnostics", False),
+                        "text": reason,
+                    }
+                )
+                continue
+            if desktop and action == "activity_logs":
+                op = event.get("op")
+                if op not in ("stats", "clean", "details", "export", "open"):
+                    continue
+                if logs_task and not logs_task.done():
+                    send({"type": "log_result", "op": op, "success": False, "text": "日志处理中，请稍后重试。"})
+                elif active:
+                    logs_task = asyncio.create_task(active.activity_logs(op))
+                else:
+                    from .async_session import manage_logs
+
+                    logs_task = asyncio.create_task(manage_logs(send, op))
+                continue
             if action in ("export_diagnostics", "open_diagnostics") and active and fields.get("asyncAgent"):
                 await active.diagnostic_action(action)
                 continue
@@ -571,6 +689,9 @@ async def serve(
                     if edit:
                         catalog = store.catalog
                         modes = {name: catalog.mode(name) for name in catalog.entries}
+                    if not fresh and standby is not None:
+                        await standby[1].aclose()
+                        standby = None
                     await previous.aclose()
                     selected, mode, configured = key, modes[key], True
                     send = partial(_send, write, generation)
@@ -608,7 +729,13 @@ async def serve(
         if permission_task is not None:
             permission_task.cancel()
             await asyncio.gather(permission_task, return_exceptions=True)
-        await stack.aclose()
+        try:
+            await stack.aclose()
+        finally:
+            if standby is not None:
+                await standby[1].aclose()
+            if logs_task:
+                await asyncio.gather(logs_task, return_exceptions=True)
 
 
 def _preload_ordinary_agent():
@@ -802,8 +929,14 @@ def main(argv=None):
         args.catalog = None if args.async_agent else _select_model(args)
         if args.catalog and not (traditional or args.legacy or args.catalog.common):
             # Saving the first desktop model should keep the next plain launch in the same mode.
+            entry = args.catalog.entries[args.model_id]
+            client = entry.get("model_client_config")
+            base = entry.get("api_base") or (client.get("api_base") if isinstance(client, dict) else None)
             args.async_agent = (
-                args.catalog.protocol(args.model_id) == "chat_completions" and cli_config.desktop_by_default()
+                args.catalog.protocol(args.model_id) != "realtime"
+                and isinstance(base, str)
+                and bool(base.strip())
+                and cli_config.desktop_by_default()
             )
         separate = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
         standalone_realtime = args.realtime and separate and not args.catalog

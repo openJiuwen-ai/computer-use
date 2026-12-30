@@ -1041,6 +1041,35 @@ test("the desktop agent keeps the API key out of commands, UI events and native 
   assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
 });
 
+test("live dictation previews drafts but sends only final phrases to the agent", async () => {
+  for (const windows of [false, true]) {
+    const host = [], view = [], native = [];
+    const bridge = new Bridge({
+      host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+    }, false, false, windows);
+    bridge.host({ type: "status", asyncAgent: true, configured: true });
+    bridge.command({ action: "mic" });
+    const capture = native.at(-1).capture;
+    await bridge.native({ type: "ready", capture });
+    const speech = (utterance, text, final = false) =>
+      bridge.native({ type: "transcript", capture, utterance, text, final });
+    await speech("1", "查日记");
+    assert.equal(view.at(-1).text, "查日记");
+    assert.equal(host.filter(m => m.type === "speech").length, 0);
+    await speech("1", "查日历", true);
+    assert.equal(view.at(-1).text, "");
+    await speech("2", "下周");
+    assert.equal(view.at(-1).text, "下周");
+    bridge.command({ action: "mic" });
+    await speech("2", "下周二", true);
+    await speech("2", "下周二", true);
+    assert.deepEqual(view.filter(m => m.type === "started" || m.type === "resumed").map(m => [m.type, m.text]),
+      [["started", "查日历"], ["resumed", "下周二"]]);
+    assert.deepEqual(host.filter(m => m.type === "speech").map(m => [m.event, m.text]),
+      [["final", "查日历"], ["final", "下周二"]]);
+  }
+});
+
 test("desktop HUD becomes passive before submission and restores input after the final response", () => {
   const events = [];
   const bridge = new Bridge({
@@ -1054,4 +1083,26 @@ test("desktop HUD becomes passive before submission and restores input after the
   assert.deepEqual(events, [true, "text"]);
   bridge.host({ type: "status", busy: false, id: "1" });
   assert.deepEqual(events, [true, "text", false]);
+});
+
+test("execution switches keep the panel counter and background never takes the pointer", () => {
+  const host = [], view = [], passive = [];
+  let focusReleases = 0;
+  const b = new Bridge({host: m => host.push(m), view: m => view.push(m), passive: a => passive.push(a),
+    native() {}, releaseFocus() { focusReleases++; }}, false);
+  b.host({type: "status", configured: true, asyncAgent: true});
+  b.command({action: "model_capabilities", protocol:"auto", model:"sample", baseUrl:"http://localhost", apiKey:"hidden"});
+  assert.equal(host.at(-1)?.action, "model_capabilities");
+  assert.equal(host.at(-1).apiKey, undefined);
+  b.command({action: "submit", text:"first"});
+  b.command({action:"switch_execution", request:"busy", executionMode:"background"});
+  assert.equal(view.at(-1).success, false);
+  b.host({type:"status", id:"1", busy:false});
+  b.command({action:"switch_execution", request:"ok", executionMode:"background"});
+  assert.equal(host.at(-1).executionMode, "background");
+  b.host({type:"execution", request:"ok", success:true, executionMode:"background"});
+  b.command({action:"submit", text:"second"});
+  assert.equal(view.at(-1).id,"2");
+  assert.deepEqual(passive,[true,false]);
+  assert.equal(focusReleases,1);
 });

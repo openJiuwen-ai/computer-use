@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
+import { existsSync } from "node:fs";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -22,8 +23,7 @@ function launch() {
   const width = dev ? 424 : overlay ? 364 : windows ? 380 : 300;
   const work = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
   const opaque = nativeTheme.shouldUseHighContrastColors || nativeTheme.prefersReducedTransparency;
-  // Native vibrancy fills the corners outside the panel's CSS outline.
-  // Keep those pixels transparent even when the panel itself must be solid.
+  // Keep the pixels outside the rounded panel transparent even for solid themes.
   const material = opaque ? "solid" : "translucent";
   const transparent = windows || mac || !opaque;
   const win = new BrowserWindow({
@@ -61,6 +61,7 @@ function launch() {
     process.stdout.write(JSON.stringify({ window }) + "\n");
   }
   let tray: Tray | undefined;
+  let english = false;
   let pending: Frame | undefined;
   let passthrough = false;
   let focusRequested = false;
@@ -147,13 +148,17 @@ function launch() {
     const icon = nativeImage.createFromBitmap(Buffer.alloc(12 * 12 * 4, 255), { width: 12, height: 12 });
     if (mac) icon.setTemplateImage(true);
     tray = new Tray(icon);
-    if (mac) tray.setTitle("停止");
-    tray.setToolTip("openJiuwen CUA · 停止任务、补充指令或退出");
+    refreshTray();
+  }
+  function refreshTray() {
+    if (!tray) return;
+    if (mac) tray.setTitle(english ? "Stop" : "停止");
+    tray.setToolTip(english ? "openJiuwen CUA · Stop, add instructions or quit" : "openJiuwen CUA · 停止任务、补充指令或退出");
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: "停止任务", click: () => bridge.command({ action: "interrupt" }) },
-      { label: "补充指令…", click: focusEditor },
+      { label: english ? "Stop task" : "停止任务", click: () => bridge.command({ action: "interrupt" }) },
+      { label: english ? "Add instructions…" : "补充指令…", click: focusEditor },
       { type: "separator" },
-      { label: "停止并退出", click: () => win.close() },
+      { label: english ? "Stop and quit" : "停止并退出", click: () => win.close() },
     ]));
   }
   win.on("blur", () => {
@@ -221,9 +226,23 @@ function launch() {
 
   ipcMain.once("listening", () => {
     listening = true;
+    // The macOS installer ships the optional AppKit backdrop. Keep the
+    // translucent CSS surface until the native view is actually attached.
+    const glass = join(__dirname, "glass.node");
+    if (mac && overlay && !dev && !opaque && existsSync(glass)) {
+      try {
+        if (require(glass)(Number(win.getMediaSourceId().split(":")[1]))) contents.send("native-glass");
+      } catch (error) {
+        console.warn("Native glass unavailable", error);
+      }
+    }
     for (const frame of queued.splice(0)) view(frame);
   });
   ipcMain.on("command", (_event, msg: Frame) => {
+    if (msg.action === "language") {
+      english = msg.language === "en";
+      return refreshTray();
+    }
     if (msg.action === "editor_activity") {
       if (tray && !passthrough && win.isFocused()) edits.update(msg.composing === true);
       return;
@@ -236,8 +255,9 @@ function launch() {
   ipcMain.on("copy-text", (_event, text) => {
     if (typeof text === "string") clipboard.writeText(text);
   });
-  ipcMain.on("move-panel", (_event, x, y) => {
-    if (!wayland && Number.isInteger(x) && Number.isInteger(y)) win.setPosition(x, y);
+  ipcMain.on("move-panel", (event, x, y) => {
+    if (passthrough || wayland || event.sender !== contents) return;
+    if (Number.isInteger(x) && Number.isInteger(y)) win.setPosition(x, y);
   });
   ipcMain.on("resize-panel", (_event, w, h) => {
     if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return;

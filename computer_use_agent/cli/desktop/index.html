@@ -5,6 +5,8 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'" />
     <title>openJiuwen CUA</title>
     <link rel="stylesheet" href="panel.css" />
+    <script defer src="dist/host-strings.js"></script>
+    <script defer src="dist/locale.js"></script>
     <script defer src="dist/renderer-state.js"></script>
     <script defer src="dist/renderer-view.js"></script>
     <script defer src="dist/renderer-debug.js"></script>
@@ -28,10 +30,17 @@
                   <option value="openai">OpenAI</option>
                   <option value="deepseek">DeepSeek</option>
                   <option value="dashscope">百炼</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="ark">火山方舟</option>
+                  <option value="openrouter">OpenRouter</option>
                 </select>
               </label>
               <label>协议
                 <select id="protocol">
+                  <option value="auto">自动识别</option>
+                  <option value="anthropic">Anthropic Messages</option>
+                  <option value="gemini">Gemini</option>
                   <option value="chat_completions">Chat Completions</option>
                   <option value="responses">Responses</option>
                   <option value="realtime">Realtime</option>
@@ -68,6 +77,7 @@
               </div>
               <input id="apiKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096">
             </div>
+            <p class="modelNote" role="status" id="capabilityHint"></p>
             <p class="modelNote" id="modelHint"></p>
             <div class="row modelActions">
               <button data-act="testModel">测试连接</button>
@@ -86,6 +96,7 @@
         <div id="content">
           <div id="miniClose"></div>
           <div id="task"></div>
+          <div id="voiceCaption" class="transcript" role="region" aria-label="语音输入" hidden></div>
           <div id="editor">
             <svg class="search" viewBox="0 0 24 24" hidden aria-hidden="true"><circle cx="10" cy="10" r="7.4"/><path d="M15.5 15.5 22 22"/></svg>
             <textarea rows="1" aria-label="任务输入"></textarea>

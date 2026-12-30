@@ -11,9 +11,11 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from desktop_runtime import install_packages
 from desktop_ui import build_ui
 
 PRODUCT = "openJiuwen CUA"
+SWIFT_RELEASE = ("-O", "-whole-module-optimization")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -36,37 +38,47 @@ def runtime(home, python, wheel, arch):
         ignore=shutil.ignore_patterns("site-packages", "__pycache__", "test", "idlelib", "ensurepip", "*.a"),
     )
     site = target / "lib/python3.12/site-packages"
-    run(
-        "uv",
-        "pip",
-        "install",
-        "--python",
-        binary,
-        "--target",
-        site,
-        "--only-binary",
-        ":all:",
-        "--link-mode",
-        "copy",
-        "--no-installer-metadata",
-        f"{wheel}[desktop]",
-    )
-    if (site / "bin").exists():
-        shutil.rmtree(site / "bin")
+    install_packages(binary, site, wheel, arch=arch)
     driver = site / "computer_use/_resources/os_adapter/macos/.build/Jiuwen CUA.app"
     run("lipo", "-verify_arch", arch, driver / "Contents/MacOS/computer-use-driver")
     run("codesign", "--verify", "--strict", "--deep", driver)
-    run(binary, "-IB", "-c", "import computer_use_agent.cli.live, sherpa_onnx, numpy, httpx, computer_use")
     return site / "computer_use_agent/cli"
+
+
+def build_glass(home, arch):
+    node = Path(shutil.which("node")).resolve()
+    headers = node.parents[1] / "include/node"
+    module = home / "ui/dist/glass.node"
+    run(
+        "xcrun",
+        "clang",
+        "-target",
+        f"{arch}-apple-macosx14.0",
+        "-O2",
+        "-DNDEBUG",
+        "-fobjc-arc",
+        "-I",
+        headers,
+        "-bundle",
+        "-undefined",
+        "dynamic_lookup",
+        "-framework",
+        "AppKit",
+        ROOT / "scripts/desktop_glass.m",
+        "-o",
+        module,
+    )
+    run("lipo", "-verify_arch", arch, module)
 
 
 def frontend(home, cli, archive, work, arch):
     build_ui(home, cli, archive, work, "darwin-x64" if arch == "x86_64" else "darwin-arm64")
+    build_glass(home, arch)
     run("ditto", "-x", "-k", "--noqtn", archive, home)
     run("lipo", "-verify_arch", arch, home / "Electron.app/Contents/MacOS/Electron")
     panel = work / "Panel.app"
     sources = {path.name: path.read_bytes() for path in (cli / "panel").glob("*.swift")}
-    flags = ["-swift-version", "5", "-parse-as-library", "-target", f"{arch}-apple-macosx13.0"]
+    flags = [*SWIFT_RELEASE, "-swift-version", "5", "-parse-as-library", "-target", f"{arch}-apple-macosx13.0"]
     build = runpy.run_path(str(cli / "panel_build.py"))["_build"]
     build(panel, flags, sources, (cli / "panel/JiuwenCUA.png").read_bytes())
     panel.rename(home / "Panel.app")
@@ -80,6 +92,7 @@ def launcher(app, arch, version):
     run(
         "xcrun",
         "swiftc",
+        *SWIFT_RELEASE,
         "-target",
         f"{arch}-apple-macosx13.0",
         ROOT / "scripts/desktop_launcher.swift",
@@ -119,7 +132,7 @@ def sign_app(app, work, identity):
     for path in home.rglob("*"):
         if path.is_symlink() or not path.is_file():
             continue
-        if path.suffix in (".dylib", ".so") or path.name in ("chrome_crashpad_handler", "ShipIt"):
+        if path.suffix in (".dylib", ".so", ".node") or path.name in ("chrome_crashpad_handler", "ShipIt"):
             libraries.append(path)
     libraries.append(home / "python/bin/python3.12")
     with ThreadPoolExecutor(max_workers=4) as pool:

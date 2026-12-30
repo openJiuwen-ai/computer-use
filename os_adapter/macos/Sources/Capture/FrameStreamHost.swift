@@ -43,6 +43,7 @@ import AppKit
                                   captureAccessUnavailable: true)
             }
         }
+        if action == "display" { return try FrameStreamTarget.display(params) }
         if action == "start" { return try await startReader(params) }
         guard let token = params["subscription"] as? String else {
             guard action == "stop" else { throw FrameStreamTarget.stale }

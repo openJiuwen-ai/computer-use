@@ -223,3 +223,15 @@ def test_other_screens_retain_checkpoint_or_legacy_polling(wgc, monkeypatch, pla
         assert frame.confirmed_monotonic_ns == (150 if timed else None)
     finally:
         screen.close()
+
+
+def test_named_display_survives_desktop_start_and_release(desktop):
+    owner, commands, _ = desktop
+    name = r"\\.\DISPLAY2"
+    stream = asyncio.run(watch(owner, kind="desktop", display=name))
+    try:
+        assert commands[0]["displayId"] == name
+        assert commands[0]["kind"] == "desktop"
+        assert "selector" not in commands[0]
+    finally:
+        stream.close()

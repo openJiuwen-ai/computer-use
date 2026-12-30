@@ -17,15 +17,16 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
     editor: { value: "" },
     ...globals,
   });
-  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
+  for (const file of ["host-strings", "locale", "renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
     "({PanelTask, roundText, roundView, debugView, configure, settings, modelName, ui, releaseTask, inputHint, " +
       "inputControls: () => Object.values(inputControls()).join(''), " +
-      "deferText, editor, voiceState, heading, environment, formattedReply, footer, developerStrip, developerTask, timingShares, permissionItems, " +
+      "deferText, editor, voiceState, voiceCaption, heading:panelHeading(), environment, formattedReply, footer, developerStrip, " +
+      "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
-      "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
+      "modelAction, modelResult, capabilityText, bindModelForm, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -50,7 +51,7 @@ test("desktop assistant keeps diagnostics reachable alongside native menus in bo
       assert.deepEqual(actions(popup()), dev ? [] : ["new", "settings", "diagnostics", "fold", "close"]);
       if (!dev) {
         ui.menu = "settings";
-        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "about"]);
+        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "language", "about"]);
       }
       if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
       ui.menu = "diagnostics";
@@ -340,6 +341,24 @@ test("the desktop assistant uses a single setup path for the selected catalog", 
   assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
 });
 
+test("desktop pickers show choices without technical summaries or idle instructions", () => {
+  for (const language of ["zh-CN", "en"]) {
+    const { configure, ui, popup, capabilityText } = panel(false, true, true, { navigator: { platform: "Win32", language } });
+    const capabilities = { vendor: "deepseek", protocol: "chat_completions", images: "file", effort: "switch" };
+    const models = [{ id: "a", model: "Example", mode: "normal", capabilities }];
+    configure({ asyncAgent: true, configured: true, models, modelId: "a", defaultModel: "a" });
+    ui.menu = "model";
+    assert.match(popup(), /Example/);
+    assert.doesNotMatch(popup(), /class="note"|Chat Completions/);
+    ui.menu = "execution";
+    assert.deepEqual(actions(popup()), ["back", "run-foreground", "run-background"]);
+    assert.doesNotMatch(popup(), /class="note"|<small>/);
+    assert.equal(capabilityText(capabilities), "");
+    assert.match(capabilityText({ ...capabilities, vision: "unsupported" }), /截图|screenshot/i);
+    assert.match(capabilityText({ ...capabilities, images: "inline" }), /慢|slow/i);
+  }
+});
+
 function modelControls() {
   const controls = new Map();
   return function element(id) {
@@ -360,8 +379,8 @@ test("only the chat-only desktop host constrains the editor protocol", () => {
     configure({ asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, chatOnly });
     modelAction("addModel");
     assert.equal(protocol.disabled, chatOnly);
-    assert.equal(protocol.value, "chat_completions");
-    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
+    assert.equal(protocol.value, chatOnly ? "chat_completions" : "auto");
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, true]);
     assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
   }
 });
@@ -479,9 +498,9 @@ test("first-run form ignores late probes and retains the password only for the c
     crypto: require("node:crypto"),
     element,
     document: { getElementById: element },
-    window: { panel: { windows: true, send: event => sent.push(event) } },
+    window: { clearTimeout, panel: { windows: true, send: event => sent.push(event) } },
   });
-  const empty = { manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
+  const empty = { asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
   configure(empty);
   modelAction("addModel");
   assert.equal(element("modelStatus").textContent, "");
@@ -494,8 +513,8 @@ test("first-run form ignores late probes and retains the password only for the c
   assert.equal(sent[0].label, "演示");
   modelResult({ request: "old", success: true, text: "stale" });
   assert.match(element("modelStatus").textContent, /正在测试/);
-  modelResult({ request: sent[0].request, success: true, text: "已连接" });
-  assert.equal(element("modelStatus").textContent, "已连接");
+  modelResult({ request: sent[0].request, success: true, text: "连接成功，图像识别与流式回复通过。" });
+  assert.equal(element("modelStatus").textContent, "连接成功");
   assert.equal(element("apiKey").value, "temporary");
   modelAction("saveModel");
   assert.equal(sent[1].action, "save_model");
@@ -953,6 +972,34 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.releaseTask(), /data-act="copy"/);
 });
 
+test("background shows the current operation through verification without leaking other messages", () => {
+  for (const windows of [false, true]) {
+    const p = panel(false, true, windows);
+    p.configure({ type: "status", asyncAgent: true, configured: true, executionMode: "background" });
+    const task = new p.PanelTask("1", { kind: "text", text: "开始" });
+    p.setTask(task);
+    const step = (phase, text) => {
+      task.receive({ type: "status", busy: true, step: true, phase, text });
+      return p.activityLabel(task);
+    };
+    assert.equal(step("waiting", "private"), "等待响应");
+    assert.equal(step("acting", "打开备忘录"), "打开备忘录");
+    assert.equal(step("checking", "正在核对操作结果…"), "核对中 · 打开备忘录");
+    p.ui.folded = true;
+    assert.equal(step("acting", "查看 <计划>"), "查看 <计划>");
+    assert.doesNotMatch(p.releaseTask(), /<计划>/);
+    assert.equal(step("acting", "  "), "操作中");
+    assert.equal(step("acting", "正在操作…"), "操作中");
+    assert.equal(step("checking"), "核对中");
+    assert.equal(step("acting", "检查日期"), "检查日期");
+    assert.equal(step("updated"), "已收到补充");
+    assert.equal(step("checking"), "核对中");
+    assert.equal(step("thinking", "private"), "思考中");
+    task.receive({ type: "stopping" });
+    assert.equal(p.activityLabel(task), "正在停止");
+  }
+});
+
 test("the release panel keeps the composer and supports collapse while running", () => {
   for (const win of [true,false]) {
     const p=panel(false,true,win);
@@ -984,6 +1031,33 @@ test("the live panel displays only phases and provisional final answers", () => 
   t.receive({type:"answer_delta",text:"late"});
   assert.equal(t.partial,"");
   assert.equal(t.reply,"final");
+});
+
+test("the live caption follows just the latest voice instruction, independently of typing and answers", () => {
+  const p = panel(false, true);
+  p.configure({ type: "status", asyncAgent: true, configured: true });
+  p.editor.value = "保留草稿";
+  p.voiceState.transcript = "打开日";
+  assert.equal(p.voiceCaption(), "打开日");
+  const task = new p.PanelTask("1", { kind: "voice", text: "打开日历" });
+  p.setTask(task);
+  p.voiceState.transcript = "";
+  assert.equal(p.voiceCaption(), "打开日历");
+  p.voiceState.transcript = "改为";
+  assert.equal(p.voiceCaption(), "改为");
+  p.voiceState.transcript = "";
+  task.receive({ type: "resumed", capture: "mic", utterance: "2", text: "改为明天" });
+  task.receive({ type: "speech", accepted: true, text: "已收到" });
+  task.receive({ type: "answer_delta", text: "正在查询" });
+  assert.equal(p.voiceCaption(), "改为明天");
+  assert.equal(task.partial, "正在查询");
+  assert.equal(p.editor.value, "保留草稿");
+  p.ui.folded = true;
+  assert.equal(p.voiceCaption(), "");
+  p.ui.folded = false;
+  assert.equal(p.voiceCaption(), "改为明天");
+  p.setTask(new p.PanelTask("2", { kind: "text", text: "新的文字任务" }));
+  assert.equal(p.voiceCaption(), "");
 });
 
 test("phase changes and waiting for input reuse the same live activity markup", () => {
@@ -1027,4 +1101,16 @@ test("a queued task resumes after stopping without a terminal status between tur
     assert.equal(task.partial, "new");
     assert.equal(p.activityLabel(task), "生成回复中");
   }
+});
+
+test("an idle desktop can switch execution scope without losing a language or rewriting a model name", () => {
+  const p = panel(false, true, false, {navigator: {platform:"MacIntel",language:"en-US"}});
+  p.configure({type:"status", asyncAgent:true, configured:true, models:[{id:"test",model:"思考中"}],modelId:"test"});
+  assert.match(p.footer(), /data-act="execution"/);
+  assert.match(p.footer(), /思考中/);
+  p.ui.menu="execution";
+  assert.match(p.popup(), /Background/);
+  p.ui.menu="diagnostics";
+  assert.match(p.popup(), /Export/);
+  assert.doesNotMatch(p.popup(), /导出/);
 });

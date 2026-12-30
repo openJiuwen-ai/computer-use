@@ -17,6 +17,7 @@ from .common import client, error, resolve_provider
 from .history import DEFAULT_COMPACT_WAIT_TOKENS, History
 from .journal import Journal
 from .pictures import ScreenFiles
+from .providers import capabilities
 from .react import Serial
 from .stability import SIZE
 
@@ -51,9 +52,11 @@ class AsyncAgent:
         provider: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        protocol: str | None = None,
         api_key: str | None = None,
         compact_wait_tokens: int = DEFAULT_COMPACT_WAIT_TOKENS,
         log_dir: str | Path | None = None,
+        archive_factory: Callable | None = None,
         on_event: Callable | None = None,
         runtime_factory: Callable | None = None,
     ):
@@ -65,7 +68,8 @@ class AsyncAgent:
             raise ValueError("Use window scope to select an app and title.")
         if observation != "hybrid":
             raise ValueError("Serial requires both the AX tree and a screenshot (hybrid).")
-        self._provider = resolve_provider(provider, base_url=base_url, model=model)
+        self._provider = resolve_provider(provider, base_url=base_url, model=model, protocol=protocol)
+        self._archive_factory = archive_factory
         self._scope = scope
         self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
         if scope == "desktop" and sys.platform in {"darwin", "win32"}:
@@ -161,6 +165,12 @@ class AsyncAgent:
                 trace.archive = Archive(folder, trace.log)
             except OSError as exc:
                 self._notify("diagnostic_error", error=type(exc).__name__)
+        elif self._archive_factory:
+            try:
+                trace.log["capabilities"] = capabilities(self._provider)
+                trace.archive = self._archive_factory(trace.log)
+            except Exception as exc:  # noqa: BLE001 - an unavailable diagnostic sink cannot invalidate a turn.
+                self._notify("diagnostic_error", error=type(exc).__name__)
         try:
             opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
             try:
@@ -174,6 +184,11 @@ class AsyncAgent:
                 self._session = None
                 await asyncio.gather(opening, return_exceptions=True)
                 await asyncio.to_thread(port.close)
+                if hasattr(trace.archive, "runtime") and hasattr(port, "events_since"):
+                    try:
+                        trace.archive.runtime(port.events_since(), trace.zero)
+                    except Exception as exc:  # noqa: BLE001 - preserve the original result on a logging failure
+                        self._notify("diagnostic_error", error=type(exc).__name__)
         except BaseException as exc:
             result = {"status": "error", "reason": error(exc), "issued": session.issued, "elapsed": trace.now()}
             if trace.archive:

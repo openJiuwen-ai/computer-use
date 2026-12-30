@@ -32,9 +32,9 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         # Chat-only fixtures. File projection is tested with a separate transport.
         self.enterContext(patch.dict(os.environ))
         if inline:
-            os.environ["CUA_DEEPSEEK_IMAGES"] = "inline"
+            os.environ["CUA_SCREEN_IMAGES"] = "inline"
         else:
-            os.environ.pop("CUA_DEEPSEEK_IMAGES", None)
+            os.environ.pop("CUA_SCREEN_IMAGES", None)
 
         def connect(provider, key):
             return httpx.AsyncClient(transport=httpx.MockTransport(answer), headers={"Authorization": "Bearer " + key})
@@ -343,7 +343,8 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("list_windows" in fast, desktop)
 
     def desktop_clients(self, platform):
-        clients = [MagicMock() for _ in range(2 if platform == "win32" else 3)]
+        count = 2 if platform == "win32" else 3
+        clients = [MagicMock(_frame_display=MagicMock(return_value=None)) for _ in range(count)]
         for client in clients:
             client.__enter__.return_value = client
         writer, reader = clients[:2]

@@ -32,6 +32,7 @@ class Screens(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("CUA_DEEPSEEK_IMAGES", None)
+        os.environ.pop("CUA_SCREEN_IMAGES", None)
         self.http = await self.enterAsyncContext(self.connect())
         self.enterContext(patch.object(pictures, "client", side_effect=lambda *_: self.connect()))
         self.raw_size = len(RAW)
@@ -227,10 +228,9 @@ class Screens(unittest.IsolatedAsyncioTestCase):
         (upload,) = [e for e in self.trace.log["events"] if e["kind"] == "screen_upload"]
         self.assertEqual(upload["error"], "cancelled")
 
-    async def test_bailian_and_inline_override_keep_pixels(self):
+    async def test_inline_override_keeps_pixels(self):
+        os.environ["CUA_SCREEN_IMAGES"] = "inline"
         for provider in ("bailian", "deepseek"):
-            if provider == "deepseek":
-                os.environ["CUA_DEEPSEEK_IMAGES"] = "inline"
             self.files = pictures.ScreenFiles(PROVIDERS[provider], "offline")
             self.trace = self.start()
             self.assertEqual(self.trace.log["fast_storage"], "inline")
