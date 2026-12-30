@@ -78,6 +78,16 @@ async function probe() {
   const style = (selector, property) => evaluate(`getComputedStyle(document.querySelector('${selector}')).${property}`);
   assert.equal(await style("#editor .round.send", "borderRadius"), "50%");
   assert.equal(await style(".glass", "borderRadius"), "19px");
+  // A focused editor needs a denser backdrop, even when native blur is unavailable.
+  const surface = () => style(".glass", "background");
+  for (const material of ["native", "translucent"]) {
+    await evaluate(`document.documentElement.dataset.material = "${material}"`);
+    const idle = await surface();
+    await evaluate("document.querySelector('textarea').focus()");
+    assert.notEqual(await surface(), idle, `${material} changes the fill on focus`);
+    await evaluate("document.querySelector('textarea').blur()");
+    assert.equal(await surface(), idle, `${material} restores the original fill on blur`);
+  }
   const glass = join(__dirname, "../dist/glass.node");
   if (process.platform === "darwin" && existsSync(glass)) {
     const installed = require(glass)(Number(panel.getMediaSourceId().split(":")[1]));

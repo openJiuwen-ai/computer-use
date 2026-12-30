@@ -1345,11 +1345,20 @@ html[data-appearance=dark] .panel.glass { color-scheme: dark; }
   transform-origin: center 31px;
   animation: summon 270ms cubic-bezier(.23,.74,.25,1);
 }
+.panel.release.glass:focus-within {
+  --surface: light-dark(rgb(254 254 255 / 74%), rgb(24 27 38 / 78%));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .panel.release.glass { transition: background-color .16s ease; }
+}
 /* CSS cannot blur windows behind Electron. Tint the translucent film enough to
    keep the text legible over arbitrary desktop content, with clear corners. */
 html[data-material] .glass.panel { backdrop-filter:none; }
 html[data-material=translucent] .glass.panel {
   --surface: linear-gradient(115deg, light-dark(#e2f3ffe0, #172742ed), light-dark(#dbe3ffdb, #232340eb));
+}
+html[data-material=translucent] .glass.panel:focus-within {
+  --surface: linear-gradient(115deg, light-dark(#e2f3fff3, #172742f7), light-dark(#dbe3fff0, #232340f5));
 }
 .glass::before, .glass::after {
   content: "";
