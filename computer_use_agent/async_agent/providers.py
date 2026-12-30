@@ -195,7 +195,8 @@ def _reasoning_fields(provider, enabled, *, compatible):
     vendor, vision, mode, _ = _profile(provider)
     protocol = provider.protocol
     fast = not enabled
-    if compatible and not mode and vision == "unknown" and protocol in ("chat_completions", "responses"):
+    use_standard_effort = compatible and protocol in ("chat_completions", "responses")
+    if use_standard_effort and not mode and vision == "unknown":
         # Unlisted models use the OpenAI-compatible effort field. Known fixed models omit it.
         mode = "none"
     if not mode:
