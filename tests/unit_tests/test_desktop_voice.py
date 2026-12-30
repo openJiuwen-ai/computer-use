@@ -98,6 +98,17 @@ def test_clean_build_downloads_once_then_reuses_without_network(release):
     assert build("second") == (b"release model", b"release tokens")
 
 
+def test_missing_decoder_does_not_redownload_the_build_cache(wheel, release):
+    cli, _ = wheel
+    build, network = release
+    build("cached")
+    (cli.parent / "voice/asr.py").write_text("raise SystemExit(2)\n", encoding="utf-8")
+    network.reset_mock()
+    with pytest.raises(RuntimeError, match="sherpa-onnx"):
+        build("missing-decoder")
+    network.assert_not_called()
+
+
 def test_explicit_and_personal_models_stay_out_of_release_cache(wheel, release):
     _, source = wheel
     build, network = release

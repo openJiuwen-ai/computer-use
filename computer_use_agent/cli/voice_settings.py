@@ -40,8 +40,10 @@ def _apply(store, event, result):
         root, state, text = model.default_sensevoice()
         if root == model.BUNDLED_SENSEVOICE:
             result["bundled"] = True
-        if state != "ready":
+        if state in ("missing", "invalid"):
             text += "普通模式将自动下载听写模型。"
+    if state == "unavailable":
+        state = "invalid"
     result.update(directory=str(root), state=state, text=text)
     if op == "status" or op == "check":
         result["success"] = op == "status" or state == "ready"

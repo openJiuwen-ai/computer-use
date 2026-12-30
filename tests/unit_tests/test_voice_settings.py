@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import subprocess
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -259,6 +260,34 @@ def test_unreadable_model_keeps_current_directory_visible_and_allows_reset(weigh
     assert status["success"] and status["state"] == "invalid" and status["directory"] == str(weights.source)
     assert "权限" in status["text"] and "private diagnostics" not in str(status)
     assert not check["success"] and reset["success"] and store.asr_model_dir is None
+
+
+@pytest.mark.parametrize("failure", ["timeout", "dependencies"])
+def test_probe_failure_preserves_selected_directory_and_allows_reset(tmp_path, isolated_realtime, monkeypatch, failure):
+    root = tmp_path / "听写"
+    root.mkdir()
+    (root / "model.onnx").write_bytes(b"model")
+    (root / "tokens.txt").write_bytes(b"word 0")
+    store = ModelStore(config.config_path(), None)
+    store.set_asr_model_dir(str(root))
+    monkeypatch.setattr(model, "voice_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(model, "BUNDLED_SENSEVOICE", tmp_path / "bundle")
+    if failure == "timeout":
+        probe = Mock(side_effect=subprocess.TimeoutExpired("private filename", 30))
+        expected = "超时"
+    else:
+        probe = Mock(return_value=subprocess.CompletedProcess([], 2))
+        expected = "sherpa-onnx"
+    monkeypatch.setattr(subprocess, "run", probe)
+
+    status, check, reset = _serve(
+        store, _command("status"), _command("check", "local", root), _command("save", "default")
+    )
+    assert status["success"] and not check["success"]
+    for result in (status, check):
+        assert result["directory"] == str(root) and result["state"] == "invalid"
+        assert expected in result["text"] and "private filename" not in result["text"]
+    assert reset["success"] and store.asr_model_dir is None
 
 
 @pytest.mark.parametrize("prefix", ["./", "~/"])

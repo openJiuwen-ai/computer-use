@@ -122,6 +122,10 @@ class LocalModelError(ValueError):
     """A configuration diagnostic safe to show in the panel and console."""
 
 
+class _DecoderUnavailable(LocalModelError):
+    """Downloading another model cannot repair the decoder environment."""
+
+
 def sensevoice_paths(root: Path) -> tuple[Path, Path]:
     weights = root / "model.int8.onnx"
     if not weights.is_file() and (root / "model.onnx").is_file():
@@ -144,7 +148,7 @@ def _probe_sensevoice(weights: Path, tokens: Path, python: str | Path) -> bool:
     except subprocess.TimeoutExpired as exc:
         raise LocalModelError("听写模型试加载超时，请检查模型并重试。") from exc
     if result.returncode == 2:
-        raise LocalModelError("无法启动听写校验，请检查 sherpa-onnx 和 NumPy 是否已安装。")
+        raise _DecoderUnavailable("无法启动听写校验，请检查 sherpa-onnx 和 NumPy 是否已安装。")
     return result.returncode == 0
 
 
@@ -165,6 +169,10 @@ def sensevoice_status(root: Path, *, python: str | Path = sys.executable) -> tup
                     return "invalid", f"{path.name} 是空文件。"
         if not _probe_sensevoice(weights, tokens, python):
             return "invalid", f"试解码校验失败，请检查 {weights.name} 与 tokens.txt 是否配套并兼容 SenseVoice Small。"
+    except _DecoderUnavailable as error:
+        return "unavailable", str(error)
+    except LocalModelError as error:
+        return "invalid", str(error)
     except OSError:
         return "invalid", "无法读取听写模型，请检查目录和文件权限。"
     return "ready", "SenseVoice Small 已通过试加载和解码校验。"
@@ -181,14 +189,23 @@ def imported_sensevoice_dir() -> Path:
 
 def default_sensevoice() -> tuple[Path, str, str]:
     """Resolve imports before the read-only bundle. Repairs always target the user cache."""
-    imported = imported_sensevoice_dir()
-    if _installed(imported):
-        return imported, "ready", "已导入的 SenseVoice Small 已通过试加载和解码校验。"
     cache = voice_dir() / SENSEVOICE_NAME
-    state, message = sensevoice_status(cache)
-    if state != "ready" and _installed(BUNDLED_SENSEVOICE):
-        return BUNDLED_SENSEVOICE, "ready", "内置 SenseVoice Small 已通过试加载和解码校验。"
-    return cache, state, message
+    for root, prefix in ((imported_sensevoice_dir(), "已导入的 "), (cache, ""), (BUNDLED_SENSEVOICE, "内置 ")):
+        state, message = sensevoice_status(root)
+        if state == "ready":
+            return root, state, prefix + message
+        if state == "unavailable":
+            return root, state, message
+        if root == cache:
+            repair = cache, state, message
+    return repair
+
+
+def _default_for_load() -> tuple[Path, bool]:
+    root, state, message = default_sensevoice()
+    if state == "unavailable":
+        raise LocalModelError(message)
+    return root, state == "ready"
 
 
 def _inside(destination: Path, target: Path) -> bool:
@@ -329,16 +346,16 @@ def download_sensevoice(stage: Path, progress=None) -> None:
 def ensure_sensevoice(progress=None, *, on_missing=None, model_dir: str | Path | None = None) -> tuple[Path, Path]:
     if model_dir is not None:
         return _local_sensevoice(model_dir)
-    root, state, _ = default_sensevoice()
-    if state != "ready":
+    root, ready = _default_for_load()
+    if not ready:
         if on_missing is not None:
             on_missing()
         with TemporaryDirectory(dir=_prepare_cache()) as folder:
             stage = Path(folder)
             download_sensevoice(stage, progress)
             # A slower download must not overwrite a compatible model imported in the meantime.
-            root, state, _ = default_sensevoice()
-            if state != "ready":
+            root, ready = _default_for_load()
+            if not ready:
                 _publish_sensevoice(root, stage)
     return sensevoice_paths(root)
 

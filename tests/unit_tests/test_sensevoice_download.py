@@ -3,6 +3,7 @@
 
 import hashlib
 import io
+import subprocess
 import tarfile
 from http.client import IncompleteRead
 from unittest.mock import Mock
@@ -10,6 +11,57 @@ from unittest.mock import Mock
 import pytest
 
 from computer_use_agent.voice import model
+
+
+@pytest.fixture
+def stalled_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(model, "voice_dir", lambda: tmp_path)
+    monkeypatch.setattr(model, "BUNDLED_SENSEVOICE", tmp_path / "bundle")
+    cache = tmp_path / model.SENSEVOICE_NAME
+    cache.mkdir()
+    (cache / "model.int8.onnx").write_bytes(b"stalled")
+    (cache / "tokens.txt").write_bytes(b"token 0")
+
+    def probe(command, **options):
+        if command[-2].read_bytes() == b"stalled":
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    return cache
+
+
+def test_probe_timeout_uses_bundle_before_downloading(stalled_cache):
+    bundle = model.BUNDLED_SENSEVOICE
+    bundle.mkdir()
+    (bundle / "model.onnx").write_bytes(b"bundled")
+    (bundle / "tokens.txt").write_bytes(b"token 0")
+    weights, _ = model.ensure_sensevoice(on_missing=lambda: pytest.fail("unexpected download"))
+    assert weights.parent == bundle and (stalled_cache / "model.int8.onnx").read_bytes() == b"stalled"
+
+
+def test_probe_timeout_repairs_only_the_default_cache(stalled_cache, monkeypatch):
+    def download(stage, progress):
+        (stage / "model.int8.onnx").write_bytes(b"replacement")
+        (stage / "tokens.txt").write_bytes(b"token 0")
+
+    monkeypatch.setattr(model, "download_sensevoice", download)
+    missing = Mock()
+    with pytest.raises(model.LocalModelError, match="超时"):
+        model.ensure_sensevoice(model_dir=stalled_cache, on_missing=missing)
+    missing.assert_not_called()
+    weights, _ = model.ensure_sensevoice(on_missing=missing)
+    missing.assert_called_once_with()
+    assert weights.parent == stalled_cache and weights.read_bytes() == b"replacement"
+    assert model.ensure_sensevoice(on_missing=missing)[0] == weights
+    missing.assert_called_once_with()
+
+
+def test_missing_decoder_does_not_replace_cached_files(stalled_cache, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 2)))
+    with pytest.raises(model.LocalModelError, match="sherpa-onnx"):
+        model.ensure_sensevoice(on_missing=lambda: pytest.fail("unexpected download"))
+    assert (stalled_cache / "model.int8.onnx").read_bytes() == b"stalled"
 
 
 @pytest.fixture

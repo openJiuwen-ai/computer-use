@@ -43,6 +43,8 @@ def _stage(voice, files, python):
         if (stage / "model.int8.onnx").is_file():
             (stage / "model.int8.onnx").rename(stage / "model.onnx")
         state, message = voice["sensevoice_status"](stage, python=python)
+        if state == "unavailable":
+            raise RuntimeError(message)
         if state != "ready":
             raise _InvalidModel(message)
         shutil.copyfile(_NOTICE, stage / _NOTICE.name)
