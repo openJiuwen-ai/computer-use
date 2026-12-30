@@ -15,6 +15,7 @@ struct FrameStreamTarget {
         let crop: CGRect?
         // Different display filters cannot share the same producer.
         var passiveWindow: String? = nil
+        var displayFrame: CGRect? = nil
     }
 
     let key: Key
@@ -70,6 +71,27 @@ struct FrameStreamTarget {
         return (owner, id)
     }
 
+    /// Prefer the window retained with the AX sample. Pixel-only stability
+    /// checks use the front application's visible window without reading AX.
+    @MainActor static func display(_ params: [String: Any]) throws -> [String: Any] {
+        let geometry = try DesktopCapture.geometry()
+        var window: CGRect?
+        if let rect = params["bounds"] as? [Int], rect.count == 4 {
+            window = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+        } else if geometry.displays.count > 1,
+                  let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] {
+            let normal = rows.filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+            window = DesktopCapture.surfaces(normal).first { $0.pid == pid }?.frame
+        }
+        let selected = geometry.display(for: window, primary: CGMainDisplayID())
+        let frame = selected.frame
+        return ["display": ["id": String(selected.id), "x": frame.minX, "y": frame.minY,
+                            "width": frame.width, "height": frame.height,
+                            "pixelWidth": selected.pixelsWide, "pixelHeight": selected.pixelsHigh] as [String: Any]]
+    }
+
     @MainActor static func resolve(_ params: [String: Any]) async throws -> Self {
         let passive = params["passiveWindow"] as? String
         let selector = params["selector"] as? String ?? ""
@@ -85,7 +107,10 @@ struct FrameStreamTarget {
         let id: UInt32
         let owner: NativeProcessIdentity?
         if kind == "desktop" || (kind == "region" && identity == nil && selector.isEmpty && title.isEmpty) {
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
+            let requested = params["displayId"] as? String
+            let target = requested ?? String(CGMainDisplayID())
+            let match = content.displays.first { String($0.displayID) == target }
+            guard let display = match ?? (requested == nil ? content.displays.first : nil)
             else { throw DriverError("desktop display unavailable", code: .desktopUnavailable) }
             filter = DesktopCapture.displayFilter(
                 display, in: content, host: passive.flatMap(NativeDesktopDecoration.PassiveWindow.init))
@@ -127,7 +152,7 @@ struct FrameStreamTarget {
         let height = Int((frame.height * scale).rounded(.up))
         let crop = try region(params["region"], width: width, height: height)
         return Self(key: Key(process: owner, id: id, kind: kind, width: width, height: height, crop: crop,
-                             passiveWindow: owner == nil ? passive : nil),
+                             passiveWindow: owner == nil ? passive : nil, displayFrame: owner == nil ? frame : nil),
                     filter: filter, frame: frame)
     }
 

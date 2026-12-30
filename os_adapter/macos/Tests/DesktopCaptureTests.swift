@@ -12,6 +12,22 @@ final class DesktopCaptureTests: XCTestCase {
             pixelsWide: 10, pixelsHigh: 10, rotation: 0)
     }
 
+    func testDisplayForWindowUsesGlobalPointsAcrossScaledDisplays() throws {
+        let primary = DesktopGeometry.Display(id: 2, frame: CGRect(x: 0, y: 0, width: 1600, height: 900),
+                                              pixelsWide: 3200, pixelsHigh: 1800, rotation: 0)
+        let other = DesktopGeometry.Display(id: 1, frame: CGRect(x: -1920, y: -100, width: 1920, height: 1080),
+                                            pixelsWide: 1920, pixelsHigh: 1080, rotation: 0)
+        let geometry = try DesktopGeometry([primary, other])
+        func selected(_ x: Int) -> CGDirectDisplayID {
+            geometry.display(for: CGRect(x: x, y: 10, width: 1000, height: 700), primary: 2).id
+        }
+        XCTAssertEqual(selected(-600), 1)
+        XCTAssertEqual(selected(-500), 2)
+        XCTAssertEqual(selected(-300), 2)
+        XCTAssertEqual(selected(2000), 2)
+        XCTAssertEqual(geometry.display(for: nil, primary: 2).id, 2)
+    }
+
     @MainActor func testNativeRefusalAfterOneDisplayDiscardsTheBatchAndStopsFurtherCapture() async throws {
         for code in [SCStreamError.Code.userDeclined, .userStopped] {
             let refusal = NSError(

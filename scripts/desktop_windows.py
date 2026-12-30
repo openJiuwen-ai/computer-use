@@ -4,12 +4,12 @@
 import argparse
 import hashlib
 import os
-import shutil
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
+from desktop_runtime import install_packages
 from desktop_ui import build_ui
 from PIL import Image
 
@@ -25,48 +25,10 @@ def runtime(home, archive, wheel):
     target = home / "python"
     with zipfile.ZipFile(archive) as files:
         files.extractall(target)
-    # No inherited site packages, PYTHONPATH, pip or registry configuration.
-    (target / "python312._pth").write_text("python312.zip\n.\npackages\n", encoding="ascii")
-    site = target / "packages"
-    binary = target / "python.exe"
-    uv = shutil.which("uv")
-    if not uv:
-        raise FileNotFoundError("Building the Windows installer requires uv.")
-    subprocess.run(
-        [
-            uv,
-            "pip",
-            "install",
-            "--python",
-            binary,
-            "--target",
-            site,
-            "--only-binary",
-            ":all:",
-            "--link-mode",
-            "copy",
-            "--no-installer-metadata",
-            f"{wheel}[desktop]",
-        ],
-        check=True,
-    )
-    for directory in ("Scripts", "bin"):
-        if (site / directory).is_dir():
-            shutil.rmtree(site / directory)
-    subprocess.run(
-        [
-            binary,
-            "-IB",
-            "-c",
-            (
-                "import computer_use_agent.cli.live, computer_use_agent.cli.async_session, numpy, "
-                "sherpa_onnx, sounddevice, webrtcvad; "
-                "from computer_use.paths import installed_backend_unavailable_reason as unavailable; "
-                "assert unavailable() is None, unavailable()"
-            ),
-        ],
-        check=True,
-    )
+    # The isolated interpreter needs the bundled pywin32.pth to locate MCP's Win32 extensions and DLLs.
+    (target / "python312._pth").write_text("python312.zip\n.\nLib/site-packages\nimport site\n", encoding="ascii")
+    site = target / "Lib/site-packages"
+    install_packages(target / "python.exe", site, wheel)
     return site / "computer_use_agent/cli"
 
 
@@ -80,6 +42,8 @@ def launcher(work, cli):
             compiler,
             "/nologo",
             "/target:winexe",
+            "/optimize+",
+            "/debug-",
             "/platform:x64",
             f"/win32icon:{icon}",
             "/out:app/openJiuwen CUA.exe",

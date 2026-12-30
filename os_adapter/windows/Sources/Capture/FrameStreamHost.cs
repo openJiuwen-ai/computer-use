@@ -9,6 +9,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Screen = System.Windows.Forms.Screen;
 
 namespace ComputerUse.Windows
 {
@@ -25,9 +26,31 @@ namespace ComputerUse.Windows
         string cachedPng;
         NativeCaptureGeometry cachedGeometry;
 
+        // Both UIA screen bounds and the per-monitor-aware capture worker
+        // use physical pixels. Do not apply the monitor DPI a second time.
+        static object Display(Dictionary<string, object> parameters)
+        {
+            Screen screen;
+            if (parameters.ContainsKey("bounds"))
+            {
+                var bounds = Wire.Array(parameters["bounds"]);
+                if (bounds.Length != 4)
+                    throw new Failure("invalid_request", "expected screen-space window bounds");
+                screen = Screen.FromRectangle(new Rectangle(Convert.ToInt32(bounds[0]), Convert.ToInt32(bounds[1]),
+                    Convert.ToInt32(bounds[2]), Convert.ToInt32(bounds[3])));
+            }
+            else
+                screen = Screen.FromHandle(Native.GetForegroundWindow());
+            var r = screen.Bounds;
+            return Wire.Obj("display", Wire.Obj("id", screen.DeviceName, "x", r.Left, "y", r.Top,
+                "width", r.Width, "height", r.Height, "pixelWidth", r.Width, "pixelHeight", r.Height));
+        }
+
         internal object Run(Dictionary<string, object> parameters)
         {
             string action = Wire.Str(parameters, "action");
+            if (action == "display")
+                return Display(parameters);
             if (action == "confirm")
             {
                 long checkpoint;
@@ -58,6 +81,16 @@ namespace ComputerUse.Windows
             string name = Wire.Str(parameters, "name");
             int fps = (int)Wire.Num(parameters, "fps", 1, 60, true);
             var request = Wire.Obj("name", name, "kind", kind, "fps", fps, "slots", 3);
+            if (kind == "desktop" && parameters.ContainsKey("displayId"))
+            {
+                string id = Wire.Str(parameters, "displayId");
+                var screen = Array.Find(Screen.AllScreens, item => item.DeviceName == id);
+                if (screen == null)
+                    throw Failure.DesktopUnavailable("selected display is no longer available");
+                var bounds = screen.Bounds;
+                request["monitorX"] = bounds.Left + bounds.Width / 2;
+                request["monitorY"] = bounds.Top + bounds.Height / 2;
+            }
             if (kind == "window" || kind == "app" || (kind == "region" && parameters.ContainsKey("selector")))
             {
                 var window = Resolve(parameters);

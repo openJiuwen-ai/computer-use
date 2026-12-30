@@ -61,33 +61,35 @@ function bars() {
   return `<span aria-hidden="true" class="wave">${"<b></b>".repeat(dev ? 8 : 5)}</span>`;
 }
 
-const closeButton = button(
+const closeButton = () => button(
   "close",
   bridge.windows ? symbolPath("close", 17) : `<span>${symbolPath("close", 10)}</span>`,
-  "关闭悬浮窗并停止任务",
+  t("关闭悬浮窗并停止任务"),
   bridge.windows ? "winClose" : "windowClose",
 );
-const expandButton = icon("fold", "down", "展开悬浮窗");
+const expandButton = () => icon("fold", "down", t("展开悬浮窗"));
 const macOS = navigator.platform.startsWith("Mac");
 const macOrWindows = macOS || bridge.windows;
-const headerAction = macOrWindows && dev ? icon("fold", "fold", "收为状态条") : icon("commands", "more", "更多操作");
-const headerActions = macOrWindows
-  ? `<div class="headActions">${icon("new", "new", "新会话")}${headerAction}${bridge.windows ? closeButton : ""}</div>`
+function panelHeading() {
+  const headerAction = macOrWindows && dev ? icon("fold", "fold", t("收为状态条")) : icon("commands", "more", t("更多操作"));
+  const headerActions = macOrWindows
+  ? `<div class="headActions">${icon("new", "new", t("新会话"))}${headerAction}${bridge.windows ? closeButton() : ""}</div>`
   : headerAction;
-const heading = `${bridge.windows ? "" : closeButton}
+  return `${bridge.windows ? "" : closeButton()}
   <div class="title">openJiuwen CUA${dev ? '<span class="dev">DEV</span>' : ""}</div>${headerActions}`;
+}
 
 function micButton() {
   if (!voiceEnabled()) return "";
-  if (voiceState.preparing) return button("mic", spinner, "正在准备本机语音，点击取消准备", dev ? "mic" : "round");
-  if (voiceState.downloading) return button("mic", spinner, "正在下载 SenseVoice Small 听写模型", dev ? "mic" : "round", true);
+  if (voiceState.preparing) return button("mic", spinner, t("正在准备本机语音，点击取消准备"), dev ? "mic" : "round");
+  if (voiceState.downloading) return button("mic", spinner, t("正在下载 SenseVoice Small 听写模型"), dev ? "mic" : "round", true);
   const on = voiceState.active;
-  const offLabel = voiceState.recordingFirst ? "关麦并取消未说完的首句" : running() ? "关麦，任务继续" : "关闭麦克风";
+  const offLabel = voiceState.recordingFirst ? t("关麦并取消未说完的首句") : running() ? t("关麦，任务继续") : t("关闭麦克风");
   if (on && !dev && !voiceState.preparing) {
     return button("mic", symbolPath("mic", 16) + bars(), offLabel, "round listening");
   }
   const style = dev ? (on ? "mic live" : "mic") : running() || editor.value.trim() ? "round mute" : "round";
-  const label = on ? offLabel : isRealtime() ? "开启麦克风" : "开启本机听写";
+  const label = on ? offLabel : isRealtime() ? t("开启麦克风") : t("开启本机听写");
   const glyph = dev && !on ? "micOff" : "mic";
   return button(
     "mic",
@@ -98,10 +100,10 @@ function micButton() {
   );
 }
 function stopButton() {
-  const title = !bridge.voice ? "停止任务" : isRealtime() ? "停止任务并关麦" : "停止任务并保持麦克风状态";
-  if (dev) return button("stop", symbolPath("stop", 13) + "停止", title, "stop");
+  const title = !bridge.voice ? t("停止任务") : isRealtime() ? t("停止任务并关麦") : t("停止任务并保持麦克风状态");
+  if (dev) return button("stop", symbolPath("stop", 13) + t("停止"), title, "stop");
   if (ui.folded) return button("stop", symbolPath("stop", 18), title, "round stop");
-  return button("stop", symbolPath("stop", 14) + "停止", title, "round stop labeled");
+  return button("stop", symbolPath("stop", 14) + t("停止"), title, "round stop labeled");
 }
 function submitButton(phrase = false) {
   const disabled = !phrase && (deferText() || !editor.value.trim() || !!settings.switching || !settings.configured);
@@ -109,7 +111,7 @@ function submitButton(phrase = false) {
   return button(
     phrase ? "finish_voice" : "submit",
     symbolPath("send", 18),
-    phrase ? "立即发送本句并继续听" : "发送任务",
+    phrase ? t("立即发送本句并继续听") : t("发送任务"),
     dev ? "send" : "round send",
     disabled,
   );
@@ -138,14 +140,14 @@ function foldedMiniStatusView(task: PanelTask) {
 
 function inputHint() {
   if (livePanel()) {
-    if (voiceState.speaking) return "正在听写…";
-    if (voiceState.active) return "正在听，请说话…";
-    if (voiceState.preparing || voiceState.downloading) return "正在准备听写…";
-    if (running()) return "补充要求，或继续提问…";
-    return visibleTask() ? "继续提问…" : "想让我做些什么？";
+    if (voiceState.speaking) return t("正在听写…");
+    if (voiceState.active) return t("正在听，请说话…");
+    if (voiceState.preparing || voiceState.downloading) return t("正在准备听写…");
+    if (running()) return t("补充要求，或继续提问…");
+    return visibleTask() ? t("继续提问…") : t("想让我做些什么？");
   }
   if (!dev) {
-    if (settings.asyncAgent && running()) return "补充指令…";
+    if (settings.asyncAgent && running()) return t("补充指令…");
     if (running() || voiceState.active || voiceState.preparing || voiceState.downloading) return "";
     const task = visibleTask();
     if (
@@ -156,20 +158,20 @@ function inputHint() {
       task.outcome !== "needs_input" &&
       !foldedMiniStatus(task)
     ) {
-      return `${task.phase}，输入任务…`;
+      return `${task.phase}${t("，输入任务…")}`;
     }
-    return "输入任务…";
+    return t("输入任务…");
   }
-  if (voiceState.downloading) return "正在下载听写模型，可输入文字…";
-  if (voiceState.preparing) return voiceState.preparationText || "正在准备本机语音…";
-  if (running()) return "输入下一条任务…";
-  if (visibleTask()) return "继续提问…";
-  if (ui.folded || !bridge.voice) return "输入任务…";
+  if (voiceState.downloading) return t("正在下载听写模型，可输入文字…");
+  if (voiceState.preparing) return voiceState.preparationText || t("正在准备本机语音…");
+  if (running()) return t("输入下一条任务…");
+  if (visibleTask()) return t("继续提问…");
+  if (ui.folded || !bridge.voice) return t("输入任务…");
   if (voiceState.active) {
-    if (voiceState.speaking) return isRealtime() ? "正在发送语音…" : "正在听写…";
-    return isRealtime() ? "正在听，请说话…" : "正在听，请说普通话…";
+    if (voiceState.speaking) return isRealtime() ? t("正在发送语音…") : t("正在听写…");
+    return isRealtime() ? t("正在听，请说话…") : t("正在听，请说普通话…");
   }
-  return "输入任务，或点麦克风说话…";
+  return t("输入任务，或点麦克风说话…");
 }
 
 function permissionItems(): { name: string; granted: unknown; limitation?: string }[] {
@@ -178,33 +180,33 @@ function permissionItems(): { name: string; granted: unknown; limitation?: strin
     // macOS checks event posting separately but manages it under Accessibility.
     return [
       {
-        name: "辅助功能",
+        name: t("辅助功能"),
         granted: accessibility === true ? input : accessibility,
-        limitation: accessibility === true && input === false ? "无法模拟点击和按键" : undefined,
+        limitation: accessibility === true && input === false ? t("无法模拟点击和按键") : undefined,
       },
-      { name: "屏幕录制", granted: screenCapture },
+      { name: t("屏幕录制"), granted: screenCapture },
     ];
   }
   return [
-    { name: "辅助功能", granted: accessibility },
-    { name: "屏幕采集", granted: screenCapture },
-    { name: "键鼠输入", granted: input },
+    { name: t("辅助功能"), granted: accessibility },
+    { name: t("屏幕采集"), granted: screenCapture },
+    { name: t("键鼠输入"), granted: input },
   ].filter(({ granted }) => granted !== undefined);
 }
 function permissionSummary() {
   const items = permissionItems();
   if (!items.length && typeof settings.permissions.ready === "boolean") {
-    return { label: settings.permissions.ready ? "桌面就绪" : "桌面未就绪", missing: [], unknown: false };
+    return { label: settings.permissions.ready ? t("桌面就绪") : t("桌面未就绪"), missing: [], unknown: false };
   }
   const granted = items.filter((item) => item.granted === true).length;
   const missing = items.filter((item) => item.granted === false);
   const unknown = !items.length || granted + missing.length < items.length;
   const label = missing.length
-    ? (missing[0].limitation ? `${missing[0].name}受限` : `缺少${missing[0].name}`) +
-      (missing.length > 1 ? `等 ${missing.length} 项` : "")
+    ? (missing[0].limitation ? `${missing[0].name}${t("受限")}` : `${t("缺少")}${missing[0].name}`) +
+      (missing.length > 1 ? `${t("等")} ${missing.length} ${t("项")}` : "")
     : unknown
-      ? "权限未知"
-      : `权限 ${granted}/${items.length}`;
+      ? t("权限未知")
+      : `${t("权限")} ${granted}/${items.length}`;
   return { label, missing, unknown };
 }
 function environment() {
@@ -214,7 +216,7 @@ function environment() {
   const trigger = button(
     "model",
     symbolPath("model", 15, "muted") + `<span class="name">${escapeText(model)}</span>` + down,
-    model + " · 切换模型",
+    model + t(" · 切换模型"),
     "model",
   );
   const permissions = button(
@@ -222,11 +224,11 @@ function environment() {
     symbolPath(missing.length ? "alert" : "shield", 15, missing.length ? "warn" : unknown ? "muted" : "accent-ink") +
       label +
       down,
-    "查看本机权限",
+    t("查看本机权限"),
     missing.length ? "warn" : "",
   );
   const diagnostics = settings.asyncAgent && macOrWindows
-    ? button("diagnostics", "运行日志" + down, "运行日志")
+    ? button("diagnostics", t("运行日志") + down, t("运行日志"))
     : "";
   return `<div class="row env">${trigger}${gap}${diagnostics}${permissions}</div>`;
 }
@@ -238,30 +240,30 @@ function issueView() {
   const error = settings.notice || settings.configError;
   const task = dev ? undefined : visibleTask();
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
-  let text = error || (settings.switching ? "正在开启会话…" : warning);
+  let text = error || (settings.switching ? t("正在开启会话…") : warning);
   let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
   if (!text && !isRealtime() && voiceEnabled()) {
     text = voiceState.modelNotice;
     action = "dismissModelNotice";
   }
   if (!text) return "";
-  return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${action ? icon(action, "close", "收起提示") : ""}</div>`;
+  return `<div class="issue">${symbolPath("alert", 15)}<span>${escapeText(text)}</span>${gap}${action ? icon(action, "close", t("收起提示")) : ""}</div>`;
 }
 function audioStatus() {
-  if (voiceState.downloading) return "下载听写模型中";
-  if (voiceState.preparing) return voiceState.preparationText || "正在准备语音";
-  if (!voiceState.active) return "麦克风已关";
-  if (voiceState.remaining) return `可追问 · ${voiceState.remaining} 秒`;
-  if (!isRealtime()) return "本机听写 · SenseVoice Small";
-  return voiceState.speaking ? "原声上传中" : "本机检测中";
+  if (voiceState.downloading) return t("下载听写模型中");
+  if (voiceState.preparing) return voiceState.preparationText || t("正在准备语音");
+  if (!voiceState.active) return t("麦克风已关");
+  if (voiceState.remaining) return `${t("可追问 ·")} ${voiceState.remaining} ${t("秒")}`;
+  if (!isRealtime()) return t("本机听写 · SenseVoice Small");
+  return voiceState.speaking ? t("原声上传中") : t("本机检测中");
 }
 function pictureStatus() {
   const task = visibleTask();
-  if (!isRealtime() && !task?.vision) return "画面按需发送";
-  if (!task) return "尚未发送画面";
+  if (!isRealtime() && !task?.vision) return t("画面按需发送");
+  if (!task) return t("尚未发送画面");
   const name =
-    task.vision === "unavailable" ? "采集失败" : task.vision === "capturing" ? "正在采集 " + task.source : task.source;
-  return [name, task.frames !== undefined ? `已发 ${task.frames} 帧` : "等待首帧"].filter(Boolean).join(" · ");
+    task.vision === "unavailable" ? t("采集失败") : task.vision === "capturing" ? t("正在采集 ") + task.source : task.source;
+  return [name, task.frames !== undefined ? `${t("已发")} ${task.frames} ${t("帧")}` : t("等待首帧")].filter(Boolean).join(" · ");
 }
 function developerFooter() {
   const picture = escapeText(pictureStatus());
@@ -272,7 +274,7 @@ function developerFooter() {
     : "";
   return `<footer class="row foot">
     <span class="row source ${visibleTask()?.vision === "unavailable" ? "warn" : ""}">${symbolPath("screen", 14)}<span class="ellipsis" title="${picture}">${picture}</span></span>
-    ${audio}${gap}${button("debug", symbolPath("term", 15) + "调试" + symbolPath(ui.debug ? "up" : "down", 12), "展开或收起调试详情", ui.debug ? "accent-ink" : "")}</footer>`;
+    ${audio}${gap}${button("debug", symbolPath("term", 15) + t("调试") + symbolPath(ui.debug ? "up" : "down", 12), t("展开或收起调试详情"), ui.debug ? "accent-ink" : "")}</footer>`;
 }
 function developerTask() {
   const task = visibleTask();
@@ -280,30 +282,30 @@ function developerTask() {
   if (!task) return transcript;
   const title = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
   const progress =
-    task.running && !task.count ? task.progress : task.count !== undefined ? `${task.count} 次工具调用` : "";
+    task.running && !task.count ? task.progress : task.count !== undefined ? `${task.count} ${t("次工具调用")}` : "";
   const reply = !task.running && task.reply ? `<div class="reply">${escapeText(task.reply)}</div>` : "";
   const glyph = task.warning ? symbolPath("alert", 14) : task.running ? spinner : symbolPath("check", 14);
   return `<hr><div class="task">${title}<div class="row progress">
     <span class="status ${task.warning ? "warn" : "accent-ink"}">${glyph}${task.phase}</span>${divider}
     <span class="grow ellipsis" title="${escapeText(progress)}">${escapeText(progress)}</span><span class="mono muted" data-clock></span>
-    ${task.running ? "" : icon("result", "more", "管理本次结果")}</div>${reply}</div>${transcript}`;
+    ${task.running ? "" : icon("result", "more", t("管理本次结果"))}</div>${reply}</div>${transcript}`;
 }
 function developerStrip() {
   const task = visibleTask();
-  const phase = task?.phase || (voiceState.preparing ? "准备中" : voiceState.active ? "正在听" : "就绪");
+  const phase = task?.phase || (voiceState.preparing ? t("准备中") : voiceState.active ? t("正在听") : t("就绪"));
   const description = task?.running
     ? task.count
-      ? `${task.count} 次工具调用`
-      : task.progress || (voiceEnabled() ? audioStatus() : "正在处理")
-    : task?.question || "点击展开，输入指令";
+      ? `${task.count} ${t("次工具调用")}`
+      : task.progress || (voiceEnabled() ? audioStatus() : t("正在处理"))
+    : task?.question || t("点击展开，输入指令");
   const content = `<div class="grow"><div class="row">
       <span class="status ${task?.warning ? "warn" : "accent-ink"}">${task?.running ? spinner : ""}${phase}</span>
       <span class="ellipsis">${escapeText(modelName(settings.current))}</span>${task ? '<span class="mono muted" data-clock></span>' : ""}</div>
       <div class="desc ellipsis">${escapeText(description)}</div></div>
-      ${micButton()}${task?.running ? stopButton() : ""}${expandButton}`;
-  return macOrWindows ? content : closeButton + content;
+      ${micButton()}${task?.running ? stopButton() : ""}${expandButton()}`;
+  return macOrWindows ? content : closeButton() + content;
 }
-const panelClose = icon("close", "close", "关闭悬浮窗并停止任务");
+const panelClose = () => icon("close", "close", t("关闭悬浮窗并停止任务"));
 
 function footer() {
   const model = settings.current;
@@ -324,32 +326,45 @@ function footer() {
       <path fill="#37dce1" d="M648 662l367 135-153 48Z"/>
       <path fill="#008eaf" d="M862 845l153-48-164 88Z"/>
     </svg><span>openJiuwen <b>CUA</b></span></div>` + gap +
+    button("execution", (settings.execution === "background" ? t("后台") : t("前台")) + symbolPath("down", 11),
+      t("执行方式"), "execution", !!sessionRestriction() || !settings.configured || !!settings.switching) +
     button("model", '<span class="ellipsis">' + escapeText(name) + "</span>" + symbolPath("down", 13),
       modelName(model), "choose", !!sessionRestriction()) + divider +
-    icon("commands", "more", "更多操作") + panelClose;
+    icon("commands", "more", t("更多操作")) + panelClose();
 }
 
 function clockLabel(t: number) {
   return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(Math.floor(t % 60)).padStart(2, "0");
 }
 
+function voiceCaption() {
+  if (!livePanel() || ui.folded) return "";
+  return voiceState.transcript || visibleTask()?.lastVoice || "";
+}
+
 function activityLabel(task: PanelTask) {
-  return task.stopping ? "正在停止" : ui.editing ? "等待输入结束" : task.progress || "观察中";
+  if (task.stopping) return t("正在停止");
+  if (ui.editing) return t("等待输入结束");
+  if (task.stepTitle && task.progress === phases.get("acting")) return task.stepTitle;
+  if (task.stepTitle && task.progress === phases.get("checking")) return t("核对中") + " · " + task.stepTitle;
+  return t(task.progress || "观察中");
 }
 
 function activity(task?: PanelTask) {
   if (!task && !ui.folded) return "";
   const busy = task?.running;
   const label = !task ? "openJiuwen CUA" : busy ? ""
-    : task.outcome === "stopped" ? "已停止" : task.warning ? "未完成" : "已完成";
-  const signal = busy ? bars() : task ? symbolPath(task.warning ? "alert" : "check", 15) : "";
+    : task.outcome === "stopped" ? t("已停止") : task.warning ? t("未完成") : t("已完成");
+  const signal = busy ? bars()
+    : !task || task.outcome === "stopped" ? '<span class="idle-dot" aria-hidden="true"></span>'
+    : task.warning ? symbolPath("alert", 15, "warn") : symbolPath("check", 15, "success");
   const actions = busy
-    ? button("resume_desktop", "继续", "保留草稿，继续执行") +
-      button("interrupt", symbolPath("stop", 15), "停止任务", "halt")
-    : task?.reply && !ui.folded ? icon("copy", "copy", "复制回复") +
-      icon("collapseReply", task.collapsed ? "down" : "up", task.collapsed ? "展开回复" : "收起回复") : "";
+    ? button("resume_desktop", t("继续"), t("保留草稿，继续执行")) +
+      button("interrupt", symbolPath("stop", 15), t("停止任务"), "halt")
+    : task?.reply && !ui.folded ? icon("copy", "copy", t("复制回复")) +
+      icon("collapseReply", task.collapsed ? "down" : "up", task.collapsed ? t("展开回复") : t("收起回复")) : "";
   return '<div class="row activity">' + signal + '<span class="activity-label grow" role="status">' + label +
-    '</span><span data-clock></span>' + actions + (ui.folded ? expandButton + panelClose : "") + '</div>';
+    '</span><span data-clock></span>' + actions + (ui.folded ? expandButton() + panelClose() : "") + '</div>';
 }
 
 // Never interpret model-produced HTML, links or scripts. Stream text, format only the confirmed reply.
@@ -370,18 +385,18 @@ function releaseTask() {
   }
   if (task?.outcome === "needs_input") {
     if (ui.folded) return foldedMiniStatusView(task);
-    return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", "收起追问")}</div>`;
+    return `<div class="issue clarification" role="status"><span>${escapeText(task.reply || task.phase)}</span>${gap}${icon("clear", "close", t("收起追问"))}</div>`;
   }
   if (!task?.warning) return "";
   if (ui.folded) return foldedMiniStatusView(task);
   const said = task.question ? `<div class="question">${escapeText(task.question)}</div>` : "";
-  return `<div class="task">${said}<div class="issue" role="status"><span>${escapeText(task.phase)}</span>${gap}${icon("clear", "close", "收起提示")}</div></div>`;
+  return `<div class="task">${said}<div class="issue" role="status"><span>${escapeText(task.phase)}</span>${gap}${icon("clear", "close", t("收起提示"))}</div></div>`;
 }
 
 function sessionRestriction() {
   const mic = voiceState.active || voiceState.preparing;
-  if (running()) return mic ? "请先停止并关麦" : "请先结束任务";
-  return mic ? "请先关麦" : "";
+  if (running()) return mic ? t("请先停止并关麦") : t("请先结束任务");
+  return mic ? t("请先关麦") : "";
 }
 
 function popup() {
@@ -402,57 +417,80 @@ function popup() {
     case "commands": {
       if (livePanel()) {
         const restriction = sessionRestriction();
-        return '<div class="pop commands" role="group" aria-label="更多操作">' +
-          item("new", "new", "新建会话", mod + "N", !!restriction) +
-          item("settings", "model", "设置", "›") +
-          item("diagnostics", "term", "运行日志", "›") +
-          item("fold", "fold", "收起浮窗") + "<hr>" +
-          item("close", "close", running() ? "停止并退出" : "退出") + "</div>";
+        return `<div class="pop commands" role="group" aria-label="${t("更多操作")}">` +
+          item("new", "new", t("新建会话"), mod + "N", !!restriction) +
+          item("settings", "model", t("设置"), "›") +
+          item("diagnostics", "term", t("运行日志"), "›") +
+          item("fold", "fold", t("收起浮窗")) + "<hr>" +
+          item("close", "close", running() ? t("停止并退出") : t("退出")) + "</div>";
       }
       if (macOrWindows && dev) return "";
       const restriction = dev || macOrWindows ? "" : sessionRestriction();
-      const newSession = macOrWindows ? "" : item("new", "new", "新会话", restriction || "Ctrl+N", !!restriction);
-      const prefs = macOrWindows ? "" : item("prefs", "shield", "隐私说明…", "Ctrl+,");
+      const newSession = macOrWindows ? "" : item("new", "new", t("新会话"), restriction || "Ctrl+N", !!restriction);
+      const prefs = macOrWindows ? "" : item("prefs", "shield", t("隐私说明…"), "Ctrl+,");
       const extra = dev
         ? ""
-        : item("model", "model", "模型", modelName(settings.current)) +
-          item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "");
+        : item("model", "model", t("模型"), modelName(settings.current)) +
+          item("perms", "shield", t("本机权限"), permissionSummary().missing.length ? t("需授权") : "");
       const diagnostics = settings.asyncAgent
-        ? item("diagnostics", "term", "运行日志")
+        ? item("diagnostics", "term", t("运行日志"))
         : "";
-      return `<div class="pop commands" role="group" aria-label="更多操作">
+      return `<div class="pop commands" role="group" aria-label="${t("更多操作")}">
         ${dev ? "" : issueView()}
-        ${newSession}${dev ? "<hr>" : ""}${item("fold", "fold", "收为状态条")}${dev ? "" : "<hr>"}
+        ${newSession}${dev ? "<hr>" : ""}${item("fold", "fold", t("收为状态条"))}${dev ? "" : "<hr>"}
         ${extra}${diagnostics}${prefs}</div>`;
     }
+    case "execution": {
+      title = t("执行方式");
+      const disabled = !!sessionRestriction() || !!settings.switching;
+      body = option("run-foreground", t("前台操作"), "", settings.execution === "foreground", disabled) +
+        option("run-background", t("后台操作"), "", settings.execution === "background", disabled);
+      break;
+    }
+    case "language":
+      title = t("界面语言");
+      body = [t("跟随系统"), t("简体中文"), "English"].map((name, i) => option("lang-" + i, name, "",
+        languageIndex === i)).join("");
+      break;
     case "settings":
-      title = "设置";
-      body = item("model", "model", "模型与 API Key", "›") +
-        item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "") +
-        item("prefs", "mic", "语音与隐私", mod + ",") +
-        item("appearance", "screen", "外观", "›") +
-        item("about", "alert", "关于 openJiuwen CUA");
+      title = t("设置");
+      body = item("model", "model", t("模型与 API Key"), "›") +
+        item("perms", "shield", t("本机权限"), permissionSummary().missing.length ? t("需授权") : "") +
+        item("prefs", "mic", t("语音与隐私"), mod + ",") +
+        item("appearance", "screen", t("外观"), "›") +
+        item("language", "term", t("界面语言"), "›") +
+        item("about", "alert", t("关于 openJiuwen CUA"));
       break;
     case "appearance":
-      title = "外观";
-      body = ["跟随系统", "浅色", "深色"].map((name, i) => option("theme-" + i, name, "", themeChoice === i)).join("");
+      title = t("外观");
+      body = [t("跟随系统"), t("浅色"), t("深色")].map((name, i) => option("theme-" + i, name, "", themeChoice === i)).join("");
       break;
     case "about":
       title = "openJiuwen CUA";
-      body = note("使用截图和无障碍树观察桌面，通过全局键鼠执行任务。") +
-        note(bridge.windows ? "任务期间可通过托盘停止。" : "任务期间可通过菜单栏或连按两次 Esc 停止。");
+      body = note(t("使用截图和无障碍树观察桌面，通过全局键鼠执行任务。")) +
+        note(bridge.windows ? t("任务期间可通过托盘停止。") : t("任务期间可通过菜单栏或连按两次 Esc 停止。"));
+      break;
+    case "details":
+      title = t("导出详细日志");
+      body = note(t("压缩包可能含指令、模型原始输出、无障碍文本和截图。请在分享前检查内容。")) +
+        item("logs-details", "down", t("确认导出本会话"), "", !!sessionRestriction());
       break;
     case "diagnostics": {
-      title = "运行日志";
-      const restriction = sessionRestriction();
-      body = note("本机自动记录模型原始输出、耗时、用量和操作结果。输出可能包含敏感内容，分享前请检查。");
-      if (restriction) body += note(restriction);
-      body += "<hr>" + item("export_diagnostics", "down", "导出本会话 ZIP", "", !!restriction);
-      body += item("open_diagnostics", "right", "打开日志目录", "", !!restriction);
+      title = t("运行日志");
+      const stats = settings.logStats;
+      const size = (key: string) => ((Number(stats[key]) || 0) / 1048576).toFixed(1) + " MB";
+      const disabled = !!sessionRestriction() || !!settings.logPending;
+      body = note(t("仅存本机。截图保留 3 天，模型原始输出等详情 7 天，摘要 30 天。超过 2 GB 自动清理。")) +
+        pair(t("已用空间"), settings.logPending ? t("处理中…") : size("bytes")) +
+        item("logs-clean", "close", t("清理到期日志"), size("expired_bytes"), disabled || !stats.expired_bytes) + "<hr>" +
+        item("logs-export", "down", t("导出本会话 ZIP"), t("摘要"), disabled) +
+        item("details", "term", t("导出详细日志"), "›", disabled) +
+        item("logs-open", "right", t("打开日志目录"), "", !!settings.logPending);
       break;
     }
     case "model": {
-      title = "选择模型";
+      title = t("选择模型");
+      const restriction = sessionRestriction();
       const names = settings.models.map(modelName);
       const counts = new Map<string, number>();
       for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
@@ -460,52 +498,52 @@ function popup() {
         .map((m, j) => {
           const name = names[j];
           const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
-          const hint = settings.defaultModel === m.id ? "默认" : "";
+          const hint = settings.defaultModel === m.id ? t("默认") : "";
           return option("model-" + j, label, hint, settings.current.id === m.id);
         })
         .join("");
       if (settings.manageModels) {
-        const disabled = !!sessionRestriction() || !!settings.switching;
-        body += "<hr>" + option("addModel", "添加模型", symbolPath("plus", 15), false, disabled) +
-          option("manageModels", "管理模型", symbolPath("model", 15), false, disabled);
+        const disabled = !!restriction || !!settings.switching;
+        body += "<hr>" + option("addModel", t("添加模型"), symbolPath("plus", 15), false, disabled) +
+          option("manageModels", t("管理模型"), symbolPath("model", 15), false, disabled);
       }
-      body += note(sessionRestriction() || "切换后开启新会话，保留各模型的草稿。");
+      if (restriction) body += note(restriction);
       break;
     }
     case "perms":
-      title = "本机权限";
+      title = t("本机权限");
       for (const { name, granted, limitation } of permissionItems()) {
         body += pair(
           name,
-          limitation ?? (granted === true ? "已授权" : granted === false ? "未授权" : "未知"),
+          limitation ?? (granted === true ? t("已授权") : granted === false ? t("未授权") : t("未知")),
           granted === true ? "accent-ink" : granted === false ? "warn" : "",
         );
       }
       if (typeof settings.permissions.ready === "boolean")
-        body += pair("桌面", settings.permissions.ready ? "就绪" : "未就绪");
-      if (settings.permissions.desktopState) body += pair("桌面状态", asText(settings.permissions.desktopState));
-      if (!body) body = note("暂无权限检查结果");
-      if (settings.permissions.error) body += note(asText(settings.permissions.error));
+        body += pair(t("桌面"), settings.permissions.ready ? t("就绪") : t("未就绪"));
+      if (settings.permissions.desktopState) body += pair(t("桌面状态"), asText(settings.permissions.desktopState));
+      if (!body) body = note(t("暂无权限检查结果"));
+      if (settings.permissions.error) body += note(hostText(settings.permissions.error));
       body += "<hr>";
-      if (voiceEnabled() && bridge.windows) body += note("只输入文字时，无需语音权限。");
-      body += option("refresh", settings.checking ? "检查中…" : "重新检查权限", symbolPath("reset", 14));
-      if (voiceEnabled() && bridge.windows) body += note("开麦时检查设备。请在 Windows 麦克风隐私设置中允许桌面应用访问。");
-      else if (macOS) body += option("guide", "打开授权引导", symbolPath("right", 14));
+      if (voiceEnabled() && bridge.windows) body += note(t("只输入文字时，无需语音权限。"));
+      body += option("refresh", settings.checking ? t("检查中…") : t("重新检查权限"), symbolPath("reset", 14));
+      if (voiceEnabled() && bridge.windows) body += note(t("开麦时检查设备。请在 Windows 麦克风隐私设置中允许桌面应用访问。"));
+      else if (macOS) body += option("guide", t("打开授权引导"), symbolPath("right", 14));
       break;
     case "prefs":
       if (macOrWindows && !livePanel()) return "";
-      title = "隐私说明";
-      body = pair("当前模型", settings.current.model || modelName(settings.current), "mono") + "<hr>";
-      body += note("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。");
+      title = t("隐私说明");
+      body = pair(t("当前模型"), settings.current.model || modelName(settings.current), "mono") + "<hr>";
+      body += note(t("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。"));
       break;
     case "result":
-      title = "本次结果";
+      title = t("本次结果");
       body =
-        (activeTask?.reply ? option("copy", "复制回复", symbolPath("copy")) : "") +
-        option("clear", "清除本次显示", "保留上下文");
+        (activeTask?.reply ? option("copy", t("复制回复"), symbolPath("copy")) : "") +
+        option("clear", t("清除本次显示"), t("保留上下文"));
       break;
     default:
       return "";
   }
-  return `<div class="pop ${ui.menu === "model" ? "left" : ""}" role="dialog"><div class="row title">${title}${gap}${icon("back", "close", "收起菜单")}</div>${body}</div>`;
+  return `<div class="pop ${ui.menu === "model" ? "left" : ""}" role="dialog"><div class="row title">${title}${gap}${icon("back", "close", t("收起菜单"))}</div>${body}</div>`;
 }

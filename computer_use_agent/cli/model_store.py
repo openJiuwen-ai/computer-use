@@ -173,6 +173,27 @@ def _import_desktop_models(entries, preferences, *, seed):
         entries[key] = entry
 
 
+def _desktop_spec(address, model, protocol):
+    from computer_use_agent.async_agent.common import resolve_provider
+
+    try:
+        return resolve_provider("custom", base_url=address, model=model, protocol=protocol)
+    except ValueError as error:
+        raise SelectionError(str(error)) from None
+
+
+def inspect_profile(event):
+    """Pure local discovery, including for unsaved profiles. Never resolve or accept credentials."""
+    from computer_use_agent.async_agent.providers import capabilities
+
+    return capabilities(_desktop_spec(event.get("baseUrl"), event.get("model"), event.get("protocol")))
+
+
+def _available(catalog, key):
+    protocol = catalog.protocol(key)
+    return protocol == "chat_completions" or (protocol != "realtime" and bool(_endpoint(catalog.entries[key])))
+
+
 class ModelStore:
     """Keep a host-only catalog snapshot and commit a validated replacement atomically."""
 
@@ -224,7 +245,7 @@ class ModelStore:
     def _visible_catalog(self):
         if not self.desktop or not self._full:
             return self._full
-        entries = {k: v for k, v in self._full.entries.items() if self._full.protocol(k) == "chat_completions"}
+        entries = {k: v for k, v in self._full.entries.items() if _available(self._full, k)}
         if not entries:
             return None
         default = self._full.default if self._full.default in entries else self._preferences.get("default_model")
@@ -235,7 +256,7 @@ class ModelStore:
     def panel(self, selected):
         fields = {"manageModels": True}
         if self.desktop:
-            fields.update(asyncAgent=True, chatOnly=True, globalInput=True)
+            fields.update(asyncAgent=True, chatOnly=False, globalInput=True)
         if not self.catalog:
             return dict(fields, defaultModel="", modelId="", models=[])
         result = self.catalog.panel(selected)
@@ -249,6 +270,9 @@ class ModelStore:
                 hasKey=bool(_key_source(entry)),
                 editable=True,
             )
+            if self.desktop:
+                with suppress(SelectionError):
+                    item["capabilities"] = inspect_profile(item)
         return dict(result, **fields, defaultModel=self.catalog.default)
 
     def _existing(self, key):
@@ -260,9 +284,10 @@ class ModelStore:
         key = event.get("modelId", "")
         previous = self._existing(key) if key != "" else {}
         protocol = event.get("protocol")
-        if self.desktop and protocol != "chat_completions":
-            raise SelectionError("独立桌面助手支持 Chat Completions，请在完整模式下使用其他协议。")
-        if protocol not in ("chat_completions", "responses", "realtime"):
+        allowed = ("auto", "chat_completions", "responses", "anthropic", "gemini") if self.desktop else (
+            "chat_completions", "responses", "realtime",
+        )
+        if protocol not in allowed:
             raise SelectionError("请选择有效的模型协议。")
         model = _text(event.get("model"), "模型名称", 512, required=True)
         label = _text(event.get("label", ""), "模型别名", 128)
@@ -274,6 +299,10 @@ class ModelStore:
         if protocol == "realtime":
             entry = _realtime_entry(event, previous, model, address)
         else:
+            if self.desktop:
+                protocol = _desktop_spec(address, model, protocol).protocol
+                if address.endswith(":streamGenerateContent?alt=sse"):
+                    address = address.removesuffix("?alt=sse")
             entry = {"protocol": protocol, "model": model, "api_base": _base_url(address)}
         if label:
             entry["label"] = label
@@ -357,13 +386,13 @@ class ModelStore:
                 default = self._full.default
         document = dict(self._shared_common, models=entries, default_model=default)
         catalog = ModelCatalog.parse(document)
-        if catalog.protocol(default) == "chat_completions":
+        if _available(catalog, default):
             preferences.pop("default_model", None)
         else:
             fallback = preferences.get("default_model")
-            if self._full and self._full.protocol(self._full.default) == "chat_completions":
+            if self._full and _available(self._full, self._full.default):
                 fallback = self._full.default
-            if isinstance(fallback, str) and fallback in entries and catalog.protocol(fallback) == "chat_completions":
+            if isinstance(fallback, str) and fallback in entries and _available(catalog, fallback):
                 preferences["default_model"] = fallback
             else:
                 preferences.pop("default_model", None)

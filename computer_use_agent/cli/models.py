@@ -13,7 +13,13 @@ class SelectionError(ValueError):
 
 
 MODE_MIGRATION = "请删除配置中的 interaction_mode。新版实时模型按服务能力处理语音，开启桌面操作后可提前执行明确的指令。"
-_MODES = {"chat_completions": "normal", "responses": "normal", "realtime": "realtime"}
+_MODES = {
+    "chat_completions": "normal",
+    "responses": "normal",
+    "anthropic": "normal",
+    "gemini": "normal",
+    "realtime": "realtime",
+}
 _CONNECTION_KEYS = {
     "protocol",
     "max_calls",
@@ -97,7 +103,7 @@ class ModelCatalog:
                 raise SelectionError("模型显示名称 label 必须是非空字符串。")
             protocol = entry.get("protocol", "chat_completions")
             if not isinstance(protocol, str) or protocol not in _MODES:
-                raise SelectionError("protocol 仅支持 chat_completions、responses、realtime。")
+                raise SelectionError("请选择有效的模型协议。")
             if "api_key_ref" in entry and ("api_key" in entry or "api_key_env" in entry):
                 raise SelectionError("同一模型只能指定一种 API Key 来源。")
             if "max_calls" in entry and protocol != "realtime":

@@ -46,7 +46,7 @@ namespace ComputerUse.Windows
                         ? new[] { "nativeReadEvents", "nativeReadChangePollV1" } : new string[0])
                     .Concat(reader is INativeReadPreparation ? new[] { "nativeObservationPreparation" } : new string[0])
                     .Concat(capture == null ? new string[0] : new[] { "nativeCapture", "nativeCaptureKinds", "nativeVisualText" })
-                    .Concat(new[] { "nativeFrameStreamV1", "nativeDesktopFrameQpcV1" })
+                    .Concat(new[] { "nativeFrameStreamV1", "nativeDesktopFrameQpcV1", "nativeFrameDisplayV1" })
                     .Concat(launch == null ? new string[0] : new[] { "nativeLaunch", "nativeWindowsApplicationLookup",
                                                                       "nativeBackgroundApplicationReopen" })
                     .ToArray();

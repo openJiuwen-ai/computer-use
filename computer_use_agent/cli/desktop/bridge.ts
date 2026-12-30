@@ -27,7 +27,7 @@ export class Bridge {
   private set busy(active: boolean) {
     if (active === this.running) return;
     this.running = active;
-    if (this.asyncAgent) this.ports.passive?.(active);
+    if (this.asyncAgent && !this.background) this.ports.passive?.(active);
   }
   private capture = "";
   private preparing = false;
@@ -42,6 +42,7 @@ export class Bridge {
   private opening?: Promise<void>;
   private realtime: boolean;
   private asyncAgent = false;
+  private background = false;
   constructor(
     private ports: Ports,
     private dev: boolean,
@@ -158,7 +159,7 @@ export class Bridge {
     this.busy = true;
     this.stopping = false;
     this.linked = !!this.capture || !!speech;
-    this.ports.releaseFocus();
+    if (!this.background) this.ports.releaseFocus();
     const id = (this.token = this.realtime ? randomUUID() : String(++this.revision));
     this.taskStart = performance.now();
     const kind = voice ? "voice" : "text";
@@ -201,6 +202,12 @@ export class Bridge {
   command(msg: Frame) {
     const { action, request } = msg;
     switch (action) {
+      case "model_capabilities":
+        if (this.asyncAgent) this.write({action, request, model:msg.model, baseUrl:msg.baseUrl, protocol:msg.protocol});
+        break;
+      case "activity_logs":
+        if (this.asyncAgent) this.write({action, op:msg.op});
+        break;
       case "open_diagnostics":
       case "export_diagnostics":
         if (this.asyncAgent && !this.switching && !this.busy) this.write({ action });
@@ -208,6 +215,15 @@ export class Bridge {
       case "check_permissions":
       case "open_permission_guide":
         this.ports.host({ action, request });
+        break;
+      case "switch_execution":
+        if (!this.asyncAgent || this.busy || this.capture || this.recordings.size || this.switching ||
+            typeof request !== "string" || !["foreground", "background"].includes(String(msg.executionMode))) {
+          this.ports.view({ type: "execution", request, success: false, text: "请等待任务结束并关麦。" });
+          return;
+        }
+        this.switching = request;
+        this.write({ action, request, executionMode: msg.executionMode });
         break;
       case "switch_mode":
       case "switch_model":
@@ -261,7 +277,7 @@ export class Bridge {
         break;
       case "mic":
         if (this.capture) {
-          this.ports.releaseFocus();
+          if (!this.background) this.ports.releaseFocus();
           if (this.realtime) return this.mute();
           if (this.preparing) return this.cancelPreparation();
           this.ports.native({ action: "drain", capture: this.capture });
@@ -270,7 +286,7 @@ export class Bridge {
           return this.listen();
         }
         if (this.switching || this.downloading) return;
-        this.ports.releaseFocus();
+        if (!this.background) this.ports.releaseFocus();
         this.capture = randomUUID();
         this.preparing = this.windows;
         if (!this.realtime) {
@@ -289,7 +305,7 @@ export class Bridge {
         this.ports.native({ action: "listen", realtime: this.realtime, activeTask: this.busy, capture: this.capture });
         break;
       case "finish_voice":
-        this.ports.releaseFocus();
+        if (!this.background) this.ports.releaseFocus();
         if (this.capture) this.ports.native({ action: "finish", capture: this.capture });
         break;
     }
@@ -364,7 +380,7 @@ export class Bridge {
       if (!this.busy && !this.recordings.size) this.linked = false;
     }
     if (active) {
-      this.text = this.dev ? recording.draft : "";
+      this.text = this.dev || this.asyncAgent ? recording.draft : "";
       this.speaking = recording.speaking;
       this.clearDeadline();
     }
@@ -461,6 +477,16 @@ export class Bridge {
     }
     this.parts = [];
     if (msg.type === "permissions") return this.ports.view(msg);
+    if (msg.type === "execution") {
+      if (!this.switching || msg.request !== this.switching || msg.generation !== this.generation) return;
+      this.switching = undefined;
+      if (msg.success) {
+        this.background = msg.executionMode === "background";
+        this.token = "";
+        this.linked = this.stopping = false;
+      }
+      return this.ports.view(msg);
+    }
     if (msg.type === "model_result") {
       if (!this.switching || msg.request !== this.switching || msg.generation !== this.generation) return;
       this.switching = undefined;
@@ -487,6 +513,8 @@ export class Bridge {
     if (msg.generation !== this.generation) return;
     if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id))
       this.asyncAgent = msg.asyncAgent === true;
+    if (this.asyncAgent && (msg.type === "mode" && msg.success || msg.type === "status" && !msg.id))
+      this.background = msg.executionMode === "background";
     if (msg.type === "status" && !msg.id && msg.configured === false) {
       // The user may have submitted while the host was still constructing its first client.
       if (this.capture || this.recordings.size) this.mute();

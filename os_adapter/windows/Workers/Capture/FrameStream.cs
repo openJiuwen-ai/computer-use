@@ -35,6 +35,8 @@ namespace ComputerUse.Windows
         [DllImport("user32.dll")]
         static extern IntPtr GetDesktopWindow();
         [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(Point point, uint flags);
+        [DllImport("user32.dll")]
         static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
 
         static GraphicsCaptureItem MonitorItem(IntPtr monitor)
@@ -116,7 +118,9 @@ namespace ComputerUse.Windows
                 }
                 else
                 {
-                    monitor = MonitorFromWindow(GetDesktopWindow(), 1);
+                    monitor = p.ContainsKey("monitorX")
+                        ? MonitorFromPoint(new Point(Convert.ToInt32(p["monitorX"]), Convert.ToInt32(p["monitorY"])), 0)
+                        : MonitorFromWindow(GetDesktopWindow(), 1);
                     var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
                     if (!GetMonitorInfo(monitor, ref info)) return 1;
                     area = info.Monitor.Value;
@@ -282,8 +286,7 @@ namespace ComputerUse.Windows
         static bool SameDesktop(IntPtr monitor, Rectangle area)
         {
             var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
-            return MonitorFromWindow(GetDesktopWindow(), 1) == monitor &&
-                GetMonitorInfo(monitor, ref info) && info.Monitor.Value == area;
+            return GetMonitorInfo(monitor, ref info) && info.Monitor.Value == area;
         }
 
         // Use the SDK desktop screenshot transport on the same physical

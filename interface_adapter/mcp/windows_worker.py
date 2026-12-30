@@ -18,6 +18,8 @@ import subprocess
 import sys
 from typing import NamedTuple
 
+from computer_use.native import driver_exec
+
 
 class WorkerInterpreterOutsideJob(RuntimeError):
     """Controlled launcher refusal; its public diagnosis contains no input."""
@@ -272,6 +274,7 @@ async def start_windows_worker(
         env.pop("COMPUTER_USE_PREVIEW_FD", None)
         child = await asyncio.create_subprocess_exec(
             sys.executable,
+            *driver_exec.interpreter_flags(),
             "-m",
             module,
             *module_args,

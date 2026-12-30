@@ -550,10 +550,12 @@ class ExecutionSession:
         try:
             child = await asyncio.create_subprocess_exec(
                 sys.executable,
+                *driver_exec.interpreter_flags(),
                 driver_exec.__file__,
                 str(child_socket.fileno()),
                 str(life_write),
                 sys.executable,
+                *driver_exec.interpreter_flags(),
                 "-m",
                 "computer_use_mcp.runtime",
                 *worker_args,

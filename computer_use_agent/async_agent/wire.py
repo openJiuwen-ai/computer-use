@@ -8,8 +8,9 @@ from dataclasses import dataclass
 import httpx
 
 from .common import ModelTimeout, digest, pack
-from .history import SUMMARY_LIMIT
 from .pictures import image_usage
+from .protocols import completion, stream_chunk
+from .providers import capabilities
 from .replies import AnswerPreview
 
 # A streaming provider can keep the socket alive indefinitely without producing a token.
@@ -99,28 +100,32 @@ def check_chunk(chunk, finished):
         text, end = delta.get("content"), choice.get("finish_reason")
         if any(value is not None and not isinstance(value, str) for value in (text, end)):
             raise ValueError("Invalid completion delta")
-        has_output = text or delta.get("reasoning_content")
+        has_output = text or _reasoning(delta)
         if finished and (has_output or end not in (None, "", finished)):
             raise ValueError("Unexpected output after completion")
 
 
-def completion(provider, actor, messages):
-    body = {"model": provider.model, "messages": messages, "stream": True}
-    preset = provider.name in {"deepseek", "bailian"}
-    if preset:
-        body["stream_options"] = {"include_usage": True}
-    fast = actor == "fast"
-    if provider.name == "deepseek":
-        body["thinking"] = {"type": "disabled" if fast else "enabled"}
-        if not fast:
-            body["reasoning_effort"] = "high"
-    elif provider.name == "bailian":
-        body["reasoning_effort"] = "none" if fast else "high"
-    if preset:
-        body["stop"] = ["\nEND"]
-    if actor == "summary":
-        body["max_tokens"] = SUMMARY_LIMIT
-    return body
+def _reasoning(delta):
+    return delta.get("reasoning_content") or delta.get("reasoning") or delta.get("reasoning_details")
+
+
+def request_headers(provider, images):
+    headers = {"content-type": "application/json"}
+    if (images.get("current_files") or images.get("history_files")) and capabilities(provider)["images"] == "dashscope":
+        headers["X-DashScope-OssResourceResolve"] = "enable"
+    return headers
+
+
+async def file_rejection(response):
+    # Retry only a definitive rejection of a file reference, never a started response stream.
+    if response.status_code not in (400, 404, 422):
+        return None
+    try:
+        code = json.loads(await response.aread())["error"]["code"]
+        if code in ("invalid_file_id", "file_not_found", "file_expired", "invalid_image_file_id"):
+            return code
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 class Trace:
@@ -174,6 +179,17 @@ class Trace:
             if fast:
                 self.fast_sent.set()
 
+    def _request(self, view, meta):
+        wire = pack(completion(self.provider, view.actor, view.messages)).encode()
+        images = image_usage(view.messages)
+        headers = request_headers(self.provider, images)
+        request = self.http.build_request("POST", self.provider.endpoint, content=wire, headers=headers)
+        meta.update(request=digest(wire), request_bytes=len(wire), image_usage=images)
+        meta.setdefault("start", self.now())
+        if hasattr(self.archive, "request"):
+            self.archive.request(meta, wire)
+        return request, wire
+
     async def call(self, journal, view):
         if view.actor != "summary":
             frames = self.log.setdefault("frame_images", {})
@@ -183,13 +199,9 @@ class Trace:
                 frames[key] = {"checksum": digest(raw), "bytes": len(raw)}
                 if self.archive:
                     self.archive.screen(frames[key]["checksum"], view.frame.image)
-        if self.screen_files:
-            view = self.screen_files.request(self, view)
-        body = completion(self.provider, view.actor, view.messages)
-        wire = pack(body).encode()
-        request = self.http.build_request(
-            "POST", self.provider.endpoint, content=wire, headers={"content-type": "application/json"}
-        )
+        inline, files = view, self.screen_files
+        if files:
+            view = files.request(self, view)
         calls = self.log["calls"]
         cid = len(calls)
         link = {"call": cid, "through": view.cut, "frame": view.frame.seq, "observed_ms": view.frame.observed_ms}
@@ -197,14 +209,11 @@ class Trace:
         meta = dict(
             id=cid,
             actor=view.actor,
-            request=digest(wire),
-            request_bytes=len(wire),
-            image_usage=image_usage(view.messages),
-            start=self.now(),
             reasoning_chunks=0,
             text_chunks=0,
             **link,
         )
+        request, wire = self._request(view, meta)
         calls.append(meta)
         pieces = []
         preview = AnswerPreview() if view.actor in {"think", "fast"} else None
@@ -213,6 +222,20 @@ class Trace:
             async with asyncio.timeout(OUTPUT_IDLE_SECONDS) as deadline:
                 response = await self._headers(request, meta)
                 try:
+                    images = meta["image_usage"]
+                    referenced = images.get("current_files") or images.get("history_files")
+                    code = await file_rejection(response) if files and referenced else None
+                    if code:
+                        await response.aclose()
+                        meta["file_rejected"] = {
+                            "status": response.status_code,
+                            "code": code,
+                            "request": meta["request"],
+                            "at": self.now(),
+                        }
+                        files.reject(self)
+                        request, wire = self._request(inline, meta)
+                        response = await self._headers(request, meta)
                     meta.update(status=response.status_code, headers=self.now())
                     if response.status_code != 200:
                         try:
@@ -233,7 +256,7 @@ class Trace:
                             continue
                         t = self.now()
                         meta.setdefault("first_sse", t)
-                        chunk = json.loads(raw)
+                        chunk = stream_chunk(self.provider, json.loads(raw), meta)
                         check_chunk(chunk, meta.get("finish"))
                         if chunk.get("usage"):
                             meta.update(usage=chunk["usage"], usage_at=t)
@@ -241,9 +264,10 @@ class Trace:
                             meta["model"] = chunk["model"]
                         for choice in chunk.get("choices", []):
                             delta = choice.get("delta") or {}
-                            if delta.get("reasoning_content") or delta.get("content"):
+                            reason = _reasoning(delta)
+                            if reason or delta.get("content"):
                                 deadline.reschedule(loop.time() + OUTPUT_IDLE_SECONDS)
-                            if delta.get("reasoning_content"):
+                            if reason:
                                 if "last_delta" not in meta:
                                     journal.model_progress(view.actor, "reasoning")
                                 meta.setdefault("first_reason", t)

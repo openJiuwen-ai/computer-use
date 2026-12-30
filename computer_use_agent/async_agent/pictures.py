@@ -3,17 +3,17 @@
 import asyncio
 import base64
 import os
-import re
 import warnings
 from dataclasses import dataclass, replace
 from time import time
 
 import httpx
 
-from .common import PROVIDERS, client, digest
+from . import image_storage
+from .common import client, digest
+from .providers import capabilities
 
-FILES = "https://api.deepseek.com/files"
-TTL = 3600
+FILES = image_storage.FILES["deepseek"]
 
 
 @dataclass
@@ -21,6 +21,13 @@ class Screenshot:
     checksum: str
     file_id: str | None = None
     expires: int = 0
+
+    def part(self):
+        if self.file_id is None:
+            return None
+        if self.file_id.startswith("oss://"):
+            return {"type": "image_url", "image_url": {"url": self.file_id}}
+        return {"type": "file", "file_id": self.file_id}
 
 
 def image_part(message):
@@ -40,7 +47,9 @@ def image_usage(messages):
             continue
         current = index == len(messages) - 1
         for part in parts:
-            if part["type"] == "file":
+            if part["type"] == "file" or (
+                part["type"] == "image_url" and part["image_url"]["url"].startswith("oss://")
+            ):
                 if current:
                     usage["current_files"] = 1
                 else:
@@ -59,54 +68,75 @@ def image_usage(messages):
 class ScreenFiles:
     def __init__(self, provider, api_key=None):
         self.provider, self.api_key = provider, api_key
-        self.enabled = provider == PROVIDERS["deepseek"] and os.getenv("CUA_DEEPSEEK_IMAGES", "file") == "file"
+        self.backend = capabilities(provider)["images"]
+        mode = os.getenv("CUA_SCREEN_IMAGES")
+        if mode is None and self.backend == "deepseek":
+            mode = os.getenv("CUA_DEEPSEEK_IMAGES")
+        self.enabled = self.backend != "inline" and mode in (None, "file")
         # URL keys reuse strings already held by history. Only the small
         # checksum -> receipt index needs to survive compaction.
         self.images = {}
         self.by_checksum = {}
         self.owned = set()
         self.tasks = set()
-        self.started = set()
+        self.started = {}
         self.cleanups = set()
         self.limit = None
+        self.rejected = False
 
     def begin(self, trace):
-        active = self.enabled and trace.provider == self.provider
+        active = self.enabled and not self.rejected and trace.provider == self.provider
         trace.screen_files = self if active else None
         trace.log["fast_storage"] = "file" if active else "inline"
+        trace.log["image_backend"] = self.backend if active else "inline"
         self.limit = asyncio.Semaphore(2)
 
+    def reject(self, trace):
+        """An explicit model-side reference rejection leaves all original pixels available."""
+        if trace.screen_files is not self:
+            return
+        self.rejected = True
+        trace.screen_files = None
+        trace.event("screen_rejected", backend=self.backend)
+
+    async def upload(self, trace, raw):
+        """Await the same upload as a background request, for a synthetic-image probe only."""
+        if trace.screen_files is not self:
+            return None
+        key = digest(raw)
+        shot = self.by_checksum.setdefault(key, Screenshot(key))
+        task = self._schedule(trace, raw, shot, time())
+        if task:
+            await task
+        return shot.part()
+
+    def _schedule(self, trace, source, shot, now):
+        if shot.file_id and shot.expires <= now + 60:
+            trace.event("screen_expired", previous=shot.file_id, checksum=shot.checksum)
+            shot.file_id = None
+            self.started.pop(shot.checksum, None)
+        if shot.file_id:
+            return None
+        if shot.checksum not in self.started:
+            task = asyncio.create_task(self._upload(trace, source, shot))
+            self.started[shot.checksum] = task
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+        return self.started[shot.checksum]
+
     async def _post(self, trace, raw, shot, attempt):
-        response = await trace.http.post(
-            FILES,
-            data={"purpose": "user_data", "expires_after[anchor]": "created_at", "expires_after[seconds]": str(TTL)},
-            files={"file": ("screen.jpeg", raw, "image/jpeg")},
-            timeout=10,
-        )
-        attempt["status"] = response.status_code
-        length = response.request.headers.get("Content-Length")
-        if length:
-            attempt["request_bytes"] = int(length)
-        response.raise_for_status()
-        info = response.json()
-        fid = info["id"]
-        if not re.fullmatch(r"file-api-[A-Za-z0-9_-]+", fid) or fid in self.owned:
-            raise ValueError("Unexpected file identifier")
-        # Even if metadata is incomplete, clean up our own acknowledged upload.
-        self.owned.add(fid)
-        for key in ("bytes", "purpose", "created_at", "expires_at"):
-            attempt[key] = info.get(key)
-        if info.get("purpose") != "user_data" or info.get("bytes") != len(raw):
-            raise ValueError("Unconfirmed screenshot metadata")
-        if info["expires_at"] - info["created_at"] != TTL or info["expires_at"] <= time() + 60:
-            raise ValueError("Unconfirmed screenshot metadata")
-        shot.file_id, shot.expires = fid, info["expires_at"]
+        async with asyncio.timeout(10):
+            fid, expires = await image_storage.upload(trace.http, self.provider, self.backend, raw, attempt, self.owned)
+        attempt.update(bytes=len(raw), expires_at=expires)
+        if expires <= time() + 60:
+            raise ValueError("Expired file receipt")
+        shot.file_id, shot.expires = fid, expires
         self._record(trace, shot)
 
-    async def _upload(self, trace, url, shot):
+    async def _upload(self, trace, source, shot):
         start, attempts, error = trace.now(), [], None
         try:
-            raw = base64.b64decode(url.split(",", 1)[1], validate=True)
+            raw = source if isinstance(source, bytes) else base64.b64decode(source.split(",", 1)[1], validate=True)
             if digest(raw) != shot.checksum:
                 raise ValueError("Screenshot checksum mismatch")
             for delay in (0, 0.1, 0.25):
@@ -114,16 +144,31 @@ class ScreenFiles:
                     await asyncio.sleep(delay)
                 async with self.limit:
                     await trace.fast_sent.wait()
+                    if self.rejected:
+                        error = "rejected"
+                        return
                     attempt = {"start": trace.now()}
                     attempts.append(attempt)
                     try:
                         await self._post(trace, raw, shot, attempt)
                         return
-                    except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError) as exc:
+                    except (
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        AttributeError,
+                        OverflowError,
+                    ) as exc:
                         attempt["error"] = type(exc).__name__
                         # A lost acknowledgement may already have created a file.
                         connect = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
-                        if not connect and attempt.get("status") not in (502, 503, 504):
+                        acknowledged = 200 <= attempt.get("status", 0) < 300
+                        if isinstance(exc, httpx.HTTPStatusError):
+                            attempt["status"] = exc.response.status_code
+                        if acknowledged or (not connect and attempt.get("status") not in (502, 503, 504)):
                             break
                     finally:
                         attempt["ms"] = trace.now() - attempt["start"]
@@ -144,7 +189,8 @@ class ScreenFiles:
                 checksum=shot.checksum,
                 start=start,
                 ms=trace.now() - start,
-                background=True,
+                background=not isinstance(source, bytes),
+                backend=self.backend,
                 attempts=attempts,
                 **info,
             )
@@ -155,6 +201,8 @@ class ScreenFiles:
 
     def request(self, trace, view):
         """Project a snapshot for this request only. Never wait for storage."""
+        if trace.screen_files is not self:
+            return view
         messages = list(view.messages)
         now = time()
         for i, message in enumerate(messages):
@@ -168,22 +216,13 @@ class ScreenFiles:
                     continue
                 key = trace.log["frame_images"][str(view.frame.seq)]["checksum"]
                 shot = self.images[url] = self.by_checksum.setdefault(key, Screenshot(key))
-            if shot.file_id and shot.expires <= now + 60:
-                trace.event("screen_expired", previous=shot.file_id, checksum=shot.checksum)
-                shot.file_id = None
-                self.started.discard(shot.checksum)
-            if not shot.file_id:
-                if shot.checksum not in self.started:
-                    self.started.add(shot.checksum)
-                    task = asyncio.create_task(self._upload(trace, url, shot))
-                    self.tasks.add(task)
-                    task.add_done_callback(self.tasks.discard)
+            if self._schedule(trace, url, shot, now):
                 if current:
                     trace.event("screen_direct", frame=view.frame.seq, checksum=shot.checksum)
                 continue
             self._record(trace, shot)
             parts = list(message["content"])
-            parts[-2] = {"type": "file", "file_id": shot.file_id}
+            parts[-2] = shot.part()
             messages[i] = dict(message, content=parts)
             if current:
                 trace.event("screen_file", frame=view.frame.seq, file_id=shot.file_id, reused=True)
@@ -213,11 +252,10 @@ class ScreenFiles:
         async def delete(http, fid):
             async with limit:
                 try:
-                    response = await http.delete(f"{FILES}/{fid}", timeout=3)
-                    if response.is_success and response.json().get("deleted") is True:
+                    if await image_storage.deleted(http, self.backend, fid):
                         ids.discard(fid)
-                except (httpx.HTTPError, ValueError, AttributeError):
-                    pass  # Unconfirmed files still have the requested one-hour TTL.
+                except (httpx.HTTPError, OSError, ValueError, AttributeError):
+                    pass
 
         try:
             async with asyncio.timeout(4), client(self.provider, self.api_key) as http:
@@ -225,11 +263,13 @@ class ScreenFiles:
         except (httpx.HTTPError, OSError, ValueError) as exc:
             warnings.warn(f"Screenshot cleanup failed ({type(exc).__name__})")
         if ids:
-            warnings.warn(f"{len(ids)} screenshot deletions unconfirmed. Requested 1h expiry.")
+            warnings.warn(f"{len(ids)} {self.backend} screenshot deletions unconfirmed.")
 
     def reset(self):
         """Clear the conversation immediately. Only delete IDs from our own uploads."""
+        self.rejected = False
         self.images.clear()
+        self.started.clear()
         self.by_checksum.clear()
         if not self.owned:
             return

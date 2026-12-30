@@ -42,11 +42,11 @@ def step(desktop, generate_commands):
 
 [异步 Agent](../../computer_use_agent/async_agent/README.md) 设置 `interval=None, prefer_diff=True, action_gap=0.02`。原生截图流保持打开，调用 `observe` 时才采样前台树并选择画面。同一批输入结束后读一次反馈。需要独立新样本时传 `after=上次观察`，不带参数可复用覆盖最近回执的样本。
 
-`observation.state()` 返回本次应用、标题、原始树和图像尺寸。主屏模式还会尝试提供核对过的插入点或选区，位置从第 1 行、第 1 列开始。`observation.state(after=上次实际交付的观察)` 可返回相同窗口的未变化摘要或差异。Agent 以模型实际看到的观察为基准。换窗口或压缩历史后重新交付当前树。保留的原始观察和元素引用不受展示变化影响。
+`observation.state()` 返回本次应用、标题、原始树和图像尺寸。桌面模式还会尝试提供核对过的插入点或选区，位置从第 1 行、第 1 列开始。`observation.state(after=上次实际交付的观察)` 可返回相同窗口的未变化摘要或差异。Agent 以模型实际看到的观察为基准。换窗口或压缩历史后重新交付当前树。保留的原始观察和元素引用不受展示变化影响。
 
 指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。使用该窗口同一次 `App.read(view="both")` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。仅此模式可用 `focus_window` 重新聚焦。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
 
-调用 `latest_image()` 可以在两次决策间单独检查界面变化。桌面模式返回主屏原始帧及确认时间，指定窗口模式返回该窗口的截图。采样不读取前台无障碍树，不推进观察历史，也不替换动作绑定。可选参数 `thumbnail_size=(384, 216)` 在压缩 JPEG 前生成固定尺寸的 RGB 缩略图，保存在 `Screenshot.thumbnail_rgb`。
+调用 `latest_image()` 可以在两次决策间单独检查界面变化。全局 Hybrid 模式按前台窗口所在屏幕取帧，纯截图模式使用主屏。指定窗口模式只返回该窗口的截图。采样不读取前台无障碍树，不推进观察历史，也不替换动作绑定。可选参数 `thumbnail_size=(384, 216)` 在压缩 JPEG 前生成固定尺寸的 RGB 缩略图，保存在 `Screenshot.thumbnail_rgb`。
 
 `observation.window_refs` 只包含本次观察公开的窗口编号。`observation.window_bounds` 提供原窗口在屏幕上的 `(x, y, 宽, 高)`，无可靠数据时为 `None`。`observation.resolve_label("文本")` 在本次树中按名称、描述或值精确定位唯一控件，歧义时报告错误。
 
@@ -79,6 +79,8 @@ def step(desktop, generate_commands):
 - Windows 前台 `type` 以原生单行 Edit 或单段 RichEdit 的当前选区为目标时，在满足条件的控件上整段写入并核对完整字段。回执 `verified` 仅表示字段与预期一致，保存结果需要另外核实。写入后若发生截断或无法验证，返回 `execution_unknown`，不自动重放。其他编辑器沿用现有输入方式，回执可能只有 `dispatched`。
 - `Runtime("ax")` 通过 SDK 的窗口目录识别前台应用。Windows 根据活动窗口句柄区分同一应用的多个窗口，读取精简 UIA 树，可能省略离屏分支、重复容器文本和详细排版。编号先在原观察内核对，再在原应用会话中以 SDK 的绑定元素执行。前台模式下 SDK 可置前所选窗口。
 - `Runtime("image")` 只读取主显示器的实时截图。默认原生帧流 30 FPS，JPEG 长边上限 `max_side=1600`，不放大小图。相同原生帧复用编码。坐标通过原帧的尺寸、原点和缩放换算。
+- 全局 Hybrid 的截图跟随前台窗口。窗口横跨多屏时，macOS 按全局点、Windows 按物理像素选择窗口覆盖面积最大的屏幕。优先使用同次无障碍观察的窗口范围，缺少范围或只检查画面变化时使用系统前台窗口。切屏或分辨率变化时重新订阅，原观察上的坐标仍按原帧换算。旧驱动缺少选屏能力时仍报告主屏。
+- `observation.state()["screen"]` 中的 `display`、`origin`、`scale`、`pixels` 和 `window` 可用于排查选屏和坐标映射。窗口范围采用桌面空间的左上角与宽高，缺失时为 `null`。模型仍以当前 JPEG 左上角为原点，坐标范围取决于 `width` 和 `height`。
 - `Runtime("hybrid")` 为默认模式。树或输入发生变化时，画面必须在本次树读取后得到确认。输入之后首次读到的树没变化时，并行复读前台树和选择截图。如果树已变更，重新检查画面时间。默认任一通道缺失时 `observe` 报错。两个来源的采样有时间差，无法保证界面已稳定。
 - `AX:` 表示单个界面的采集状态。附属界面暂时消失时保留主窗口的有效树和原始诊断。
 - 桌面 Agent 在 macOS 和 Windows 上启用 `allow_image_fallback=True`。前台树缺失或读取暂时不可用时，观察中保留截图和 `issues`，`state()["accessibility"]` 为 `"unavailable"`，保留当次 SDK 返回的缺失报告，不提供旧元素引用。macOS Agent 需要当次报告和截图，Windows 允许明确标记的纯图观察。缺少截图、权限错误或存在未确定的准备效果时仍会报错。

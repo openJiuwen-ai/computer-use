@@ -10,6 +10,11 @@ import os
 import sys
 
 
+def interpreter_flags():
+    """Keep an isolated, read-only runtime isolated across Python process boundaries."""
+    return ("-I", "-B") if sys.flags.isolated and sys.flags.dont_write_bytecode else ()
+
+
 def main():
     preview, lifetime = int(sys.argv[1]), int(sys.argv[2])
     command = sys.argv[3:]

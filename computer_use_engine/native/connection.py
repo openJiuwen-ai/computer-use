@@ -303,6 +303,7 @@ class Connection:
                 env["COMPUTER_USE_PREVIEW_FD"] = "3" if preview is not None else ""
                 program = [
                     sys.executable,
+                    *driver_exec.interpreter_flags(),
                     driver_exec.__file__,
                     str(write_fd),
                     str(lifetime),

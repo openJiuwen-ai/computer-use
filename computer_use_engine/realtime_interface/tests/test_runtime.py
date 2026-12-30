@@ -45,7 +45,7 @@ def pixels(seq, *, origin=(-8.0, 10.0), confirmed=None):
 
 def connection():
     transport = SimpleNamespace()
-    client = MagicMock(_controller=SimpleNamespace(transport=transport))
+    client = MagicMock(_controller=SimpleNamespace(transport=transport), _frame_display=MagicMock(return_value=None))
     client.transport = transport
     client.__enter__.return_value = client
     for method in ("click", "press_key", "paste", "type_text", "drag", "scroll"):

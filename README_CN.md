@@ -141,19 +141,19 @@ macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 和 Windows 的[桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。可选 DeepSeek Flash 和百炼 Qwen4 35B A3B 预设，或接入支持流式 Chat Completions 的自定义视觉模型。执行中可以补充指令，按 Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
+macOS 和 Windows 的[安装包](PACKAGING.md#桌面助手安装包)默认打开[桌面助手](computer_use_agent/async_agent/README.md)。前台使用 Serial P 和全局键鼠。空闲且关麦时，点击底栏「前台」切换到原版 Agent 后台操作，关闭全局键鼠。两种模式分别保留会话，都可能向模型发送指令、截图、无障碍信息和历史。拖动浮窗边缘的空白处可移动窗口。通过「更多操作 → 设置 → 界面语言」切换中文或英文。
 
-从源码运行桌面助手时，使用 `--extra desktop` 安装精简依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。完整安装 `live` 后，`openjiuwen-cua` 默认沿用已有的传统 Agent 配置，无此配置时进入桌面助手。要使用 Responses 或 Realtime，请按下文启动 `--legacy`。
+源码使用 `--extra desktop --extra agent` 安装两种模式的依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。原生实时模式请使用下方的 `--legacy` 入口。
 
-**配置首个模型。** 首次启动时如果还没有模型，悬浮窗会打开配置页。选择服务商，确认服务地址（Base URL）和模型名，按需填写 API Key。可选的别名用于菜单显示，实际请求使用模型名。桌面助手使用 Chat Completions，传统 Agent 还可选择 Responses 和 Realtime。
+**配置首个模型。** 首次启动时如果还没有模型，悬浮窗会打开配置页。选择服务商，确认服务地址（Base URL）和模型名，按需填写 API Key。可选的别名用于菜单显示，实际请求使用模型名。面板在本地识别[协议与模型能力](computer_use_agent/async_agent/PROVIDERS.md)。前台支持 Chat Completions、Responses、Anthropic Messages 和 Gemini。后台支持 Chat Completions 和 Responses。
 
-可先点「测试连接」。普通模型接收一张生成的纯色图片和文字，面板检查流式回复。实时模式建立 WebSocket 连接并等待服务确认会话。测试不采集桌面或麦克风，可能产生服务费用。点击「保存并使用」开启会话。如果模型清单原本为空，首个模型会成为默认模型。
+可先点「测试连接」。桌面助手发送合成色块和文字，检查视觉和流式回复，并按可用能力测试快慢档请求与文件引用。实时模式建立 WebSocket 连接并等待服务确认会话。测试不采集桌面或麦克风，可能产生服务费用。点击「保存并使用」开启会话。如果模型清单原本为空，首个模型会成为默认模型。
 
-**切换和管理模型。** 空闲且关麦后，正式版打开「更多操作 → 模型」，开发版点击模型名。可直接切换或选择「添加模型」。切换成功后新建会话并恢复对应草稿，失败时保留原会话。在「管理模型」中可编辑模型、删除非当前模型，或点「设为默认」指定下次启动的模型。
+**切换和管理模型。** 空闲且关麦后，点击模型名。可直接切换或选择「添加模型」。切换成功后新建会话并恢复对应草稿，失败时保留原会话。在「管理模型」中可编辑模型、删除非当前模型，或点「设为默认」指定下次启动的模型。
 
 **共享模型。** 两种模式共用 `~/.computer-use/agent/config.yaml` 顶层的 `models`，缺省时读取已有的 `config.json`。新填的 API Key 存入系统凭据库。两种模式使用同一个 Chat Completions 条目及其密钥引用，编辑或删除该条目会影响两种模式。桌面操作权限各自生效。
 
-Responses 和 Realtime 仅在完整模式中显示。如果其中一个是默认模型，桌面助手会选用可用的 Chat Completions 模型，保留完整模式的默认项。没有可用的 Chat Completions 模型时，桌面助手会提示配置，已有的其他模型会保留。
+**本地日志**可能含屏幕内容。摘要、详情和截图分别保留 30、7 和 3 天。在「更多操作 → 运行日志」导出摘要或确认导出完整内容。详见[留存与导出](computer_use_agent/async_agent/DIAGNOSTICS.md)。
 
 #### 传统 Agent 与原生实时模式
 
