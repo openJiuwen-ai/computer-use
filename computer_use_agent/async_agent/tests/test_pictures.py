@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -102,10 +103,14 @@ class Screens(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(agent, "Runtime", return_value=screen))
         assistant = agent.AsyncAgent(scope="desktop", api_key="offline")
         try:
+            # The desktop panel applies its defaults even before the first turn.
+            assistant.set_reasoning(high=True, fast=False)
             await assistant.run("read")
             screen.frames.clear()
+            assistant.set_reasoning(high=False, fast=False)
             await assistant.run("read again")
             screen.frames.clear()
+            assistant.set_reasoning(high=True, fast=True)
             await assistant.run("check")
             self.assertEqual(len(self.posts), 1)
             self.assertIn(b"data:image/jpeg", self.chat[0])
@@ -123,6 +128,14 @@ class Screens(unittest.IsolatedAsyncioTestCase):
         finally:
             await assistant.aclose()
         self.assertEqual(self.deleted, ["file-api-1"])
+
+    async def test_file_references_stay_bound_to_the_original_endpoint(self):
+        other = replace(
+            self.files.provider, endpoint="https://example.org/chat/completions", reasoning_modes=(True, False)
+        )
+        trace = Trace(self.http, other)
+        self.files.begin(trace)
+        self.assertIsNone(trace.screen_files)
 
     async def test_shared_wire_references_and_archived_original_followup(self):
         self.assertEqual(self.trace.log["fast_storage"], "file")

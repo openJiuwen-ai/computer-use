@@ -85,7 +85,9 @@ class ScreenFiles:
         self.rejected = False
 
     def begin(self, trace):
-        active = self.enabled and not self.rejected and trace.provider == self.provider
+        # Desktop effort preferences change between turns without changing the file service.
+        storage_provider = replace(trace.provider, reasoning_modes=self.provider.reasoning_modes)
+        active = self.enabled and not self.rejected and storage_provider == self.provider
         trace.screen_files = self if active else None
         trace.log["fast_storage"] = "file" if active else "inline"
         trace.log["image_backend"] = self.backend if active else "inline"
