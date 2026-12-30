@@ -57,6 +57,20 @@ def launcher(work, cli):
     )
 
 
+def file_version(version):
+    """Keep the full release label in the text fields; use the last suffix number for the PE revision."""
+    match = re.fullmatch(
+        r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:(?:a|b|rc)([0-9]+))?(?:\.post([0-9]+))?(?:\.dev([0-9]+))?", version
+    )
+    if not match:
+        raise ValueError(f"Unsupported Windows release version: {version}")
+    major, minor, patch, pre, post, dev = match.groups()
+    parts = (major, minor, patch, dev or post or pre or "0")
+    if any(int(part) > 65535 for part in parts):
+        raise ValueError(f"Windows file version component exceeds 65535: {version}")
+    return ".".join(parts)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -70,6 +84,7 @@ def main():
     )
     args = parser.parse_args()
     version = args.wheel.name.split("-")[1].split("+")[0]
+    numeric = file_version(version)
     args.output.mkdir(parents=True, exist_ok=True)
     label = re.sub(r"b(?=[0-9]+$)", "-beta.", version)
     display = re.sub(r"b(?=[0-9]+$)", " Beta ", version)
@@ -90,7 +105,7 @@ def main():
                 args.iscc,
                 "/Qp",
                 f"/DReleaseVersion={display}",
-                f"/DFileVersion={version.replace('b', '.')}",
+                f"/DFileVersion={numeric}",
                 f"/DStage={work}",
                 f"/O{work}",
                 f"/F{setup.stem}",

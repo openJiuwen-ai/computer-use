@@ -9,7 +9,6 @@ from .models import SelectionError
 from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED, Session
 
-
 _EFFORT_KEYS = {"reasoning", "reasoning_effort", "thinking", "enable_thinking", "thinking_budget"}
 
 
@@ -102,6 +101,8 @@ class BackgroundSession(Session):
         agent.toolkit.connection.config.env["COMPUTER_USE_LOG_DIR"] = str(sdk_log_root() / self.conversation)
 
     def set_reasoning(self, values):
+        if self.model is None:
+            return
         from .async_session import AsyncModels
 
         spec, _ = AsyncModels.connection(self.settings)

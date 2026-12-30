@@ -183,8 +183,14 @@ def test_background_supplements_use_model_boundary_and_stop_prevents_late_output
             events.append({"type": "status", "id": str(panel.revision), "text": text, "busy": busy, "step": step})
 
         panel = BackgroundSession(
-            agent, publish, settings={}, model=None, report=events.append, stream_text=False
+            agent,
+            publish,
+            settings=models[0].catalog.ordinary("lab"),
+            model=None,
+            report=events.append,
+            stream_text=False,
         )
+        panel.set_reasoning({"high": False, "fast": False})
         panel.submit("开始")
         await asyncio.wait_for(entered.wait(), 2)
         first = panel.current
@@ -322,7 +328,6 @@ def test_shared_deep_setting_preserves_both_sessions(models, monkeypatch):
     asyncio.run(live.serve(inputs(), lambda line: sent.append(json.loads(line)), store=store, normal=front))
 
 
-
 def test_background_accepts_missing_title_and_uses_native_step(models):
     from mcp.types import CallToolResult, TextContent
 
@@ -345,6 +350,8 @@ def test_background_accepts_missing_title_and_uses_native_step(models):
 
     asyncio.run(run())
     assert [e["text"] for e in events if e.get("step")] == [
-        "正在处理…", "正在操作…", "正在核对操作结果…",
+        "正在处理…",
+        "正在操作…",
+        "正在核对操作结果…",
     ]
     assert events[-1]["text"] == "" and not events[-1]["busy"]
