@@ -7,6 +7,8 @@ import sys
 from queue import Empty, Queue
 from threading import Thread
 
+from computer_use_agent.voice.model import LocalModelError
+
 from .dictation import MODEL_ERROR, SELECTION_ERROR, Decoder, load_recognizer, send_event
 
 
@@ -77,6 +79,9 @@ def main():
         decoder = Decoder(model, 16000)
     except (ImportError, OSError):
         send_event({"error": "请安装 macOS 面板的 live 依赖并检查模型目录权限。"})
+        return
+    except LocalModelError as error:
+        send_event({"error": str(error)})
         return
     except (ValueError, RuntimeError):
         send_event({"error": MODEL_ERROR})

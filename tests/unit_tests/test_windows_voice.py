@@ -1,7 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Exercise Windows local dictation without network, microphones or model downloads."""
 
-import hashlib
 import importlib.util
 import io
 import json
@@ -33,6 +32,25 @@ def test_voice_events_survive_windows_pipe_encoding(monkeypatch, encoding):
     for event in events:
         dictation.send_event(event)
     assert [json.loads(line) for line in pipe.getvalue().decode("utf-8").splitlines()] == events
+
+
+@pytest.mark.parametrize("dependency", ["numpy", "sherpa_onnx"])
+def test_missing_dependency_reports_model_error_before_any_mic_command(monkeypatch, dependency):
+    from computer_use_agent.cli import windows_voice as voice
+
+    messages = []
+    failure = Mock(side_effect=ImportError("private path"))
+    if dependency == "numpy":
+        monkeypatch.setattr(voice, "import_module", failure)
+        monkeypatch.setattr(voice, "send_event", messages.append)
+        monkeypatch.setattr(sys, "stdin", io.StringIO())
+        voice.main()
+    else:
+        monkeypatch.setattr(voice, "load_recognizer", failure)
+        worker = voice.Worker(messages.append)
+        worker.stopped.set()
+        worker.run()
+    assert messages == [{"type": "voice_model", "downloading": False, "error": voice._COMPONENT_ERROR}]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows stdin and native module initialization")
@@ -91,7 +109,7 @@ def test_voice_dependencies_belong_to_the_windows_panel():
         assert not any(item.startswith(package) for item in project["dependencies"])
 
 
-def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatch):
+def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatch, sensevoice_probe):
     from computer_use_agent.voice import model
 
     src = tmp_path / "本地模型"
@@ -99,22 +117,26 @@ def test_offline_import_is_verified_reusable_and_repairable(tmp_path, monkeypatc
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(model, "voice_dir", lambda: cache)
-    files = [(name, "", hashlib.sha256(name.encode()).hexdigest()) for name in ("model.int8.onnx", "tokens.txt")]
-    monkeypatch.setattr(model, "SENSEVOICE_FILES", files)
-    weights = src / "model.int8.onnx"
-    weights.write_bytes(weights.name.encode())
+    weights = src / "model.onnx"
+    weights.write_bytes(b"custom model")
     tokens = src / "tokens.txt"
     tokens.write_bytes(b"bad")
     with pytest.raises(ValueError, match="校验"):
         model.import_sensevoice(src)
-    assert not (cache / model.SENSEVOICE_NAME).exists()
-    tokens.write_bytes(tokens.name.encode())
+    assert not model.imported_sensevoice_dir().exists()
+    tokens.write_bytes(b"custom tokens")
     root = model.import_sensevoice(src)
     weights.unlink()
     assert model.import_sensevoice(src) == root
+    tokens.write_bytes(b"tokens.txt")
+    with pytest.raises(ValueError, match="校验"):
+        model.import_sensevoice(src)
+    assert (root / tokens.name).read_bytes() == b"custom tokens"
+    tokens.write_bytes(b"custom tokens")
     (root / tokens.name).write_bytes(b"bad")
     model.import_sensevoice(src)
-    assert (root / tokens.name).read_bytes() == tokens.name.encode()
+    assert (root / tokens.name).read_bytes() == b"custom tokens"
+    assert (root / weights.name).read_bytes() == b"custom model"
     assert model.ensure_sensevoice() == (root / weights.name, root / tokens.name)
 
 

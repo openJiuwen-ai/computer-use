@@ -3,6 +3,7 @@
 
 import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -11,7 +12,9 @@ from typing import TYPE_CHECKING
 
 from computer_use_native_tools.console import write_result
 
+from computer_use_agent.cli.config import ASR_MODEL_DIR_ENV
 from computer_use_agent.voice.asr import LocalDictation
+from computer_use_agent.voice.model import LocalModelError
 from computer_use_agent.voice.overlap import OverlapDetector
 from computer_use_agent.voice.pcm import RATE, PCMFrames, source_to_samples
 
@@ -34,7 +37,10 @@ def load_recognizer():
         send_event({"type": "voice_model", "downloading": True})
 
     try:
-        recognizer = LocalDictation(on_missing=downloading)
+        recognizer = LocalDictation(model_dir=os.getenv(ASR_MODEL_DIR_ENV), on_missing=downloading)
+    except LocalModelError as error:
+        send_event({"type": "voice_model", "downloading": False, "error": str(error)})
+        raise
     except (OSError, ValueError, RuntimeError, EOFError, HTTPException) as error:
         send_event({"type": "voice_model", "downloading": False, "error": MODEL_ERROR})
         raise ValueError(MODEL_ERROR) from error

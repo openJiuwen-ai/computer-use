@@ -227,6 +227,9 @@ function renderModelSettings() {
   const first = !settings.models.length;
   element("modelTitle").textContent = !form ? t("管理模型") : modelSetup.editing ? t("编辑模型") : first ? t("配置首个模型") : t("添加模型");
   element("cancelModel").hidden = first;
+  const voice = element("firstVoiceSettings") as HTMLButtonElement;
+  voice.hidden = !first || !voiceEnabled();
+  voice.disabled = !!voiceRestriction();
   document.querySelector<HTMLButtonElement>("#cancelModel")!.disabled = pending;
   element("modelForm").hidden = !form;
   element("modelList").hidden = form;

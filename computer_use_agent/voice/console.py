@@ -12,13 +12,14 @@ from uuid import uuid4
 
 from computer_use_native_tools.console import report
 
+from computer_use_agent.cli.config import asr_model_dir
 from computer_use_agent.cli.panel_session import _RECOVERY
 
 from .asr import LocalDictation
 from .capture import MicrophoneError, microphone
 from .detect import load_speech
 from .endpoint import Endpoint
-from .model import prepare_voice_models, progress_text
+from .model import LocalModelError, prepare_voice_models, progress_text
 
 _FOLLOW_UP = 5.0
 _EOF = object()
@@ -270,15 +271,18 @@ async def run(serve, args, settings) -> None:
             report(text)
             shown = text
 
-    report("正在准备本机语音模型。首次使用会下载到用户目录，之后直接复用。")
+    model_dir = asr_model_dir(getattr(args, "config", None)) if mode == "normal" else None
+    report("正在准备本机语音模型。")
     try:
-        await asyncio.to_thread(prepare_voice_models, download, dictation=mode == "normal")
+        await asyncio.to_thread(prepare_voice_models, download, dictation=mode == "normal" and model_dir is None)
     except Exception:  # noqa: BLE001 - typed commands stay available when the local model cannot start
         if mode == "normal":
             report("本机听写暂不可用，仍可直接输入文字。")
     if mode == "normal":
         try:
-            dictation = await asyncio.to_thread(LocalDictation)
+            dictation = await asyncio.to_thread(LocalDictation, model_dir=model_dir)
+        except LocalModelError as error:
+            report(f"{error}仍可直接输入文字。")
         except Exception:  # noqa: BLE001 - typed commands stay available when the local model cannot start
             report("本机听写暂不可用，仍可直接输入文字。")
     speech = await asyncio.to_thread(load_speech)

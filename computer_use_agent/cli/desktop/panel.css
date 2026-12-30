@@ -1186,7 +1186,7 @@ textarea,
   border-radius: 6px;
   height: 30px;
 }
-.dropdown .commands :is([data-act="model"], [data-act="perms"], [data-act="diagnostics"])::after {
+.dropdown .commands :is([data-act="model"], [data-act="voiceSettings"], [data-act="perms"], [data-act="diagnostics"])::after {
   content: "";
   width: 6px;
   height: 6px;
@@ -1556,10 +1556,11 @@ html[data-material=solid] .panel.glass { background: light-dark(#fcfdff, #24262c
 @media (prefers-reduced-motion:reduce) { .panel.glass,.panel.glass * { animation:none!important; transition:none!important; } }
 
 /* Model setup stays inside the panel so that only the main renderer owns form data. */
-.panel:has(#modelSettings:not([hidden])) .head button:not([data-act="close"]) {
+.panel:has(:is(#modelSettings, #voiceSettings):not([hidden])) .head button:not([data-act="close"]) {
   display: none;
 }
-#modelSettings {
+#modelSettings,
+#voiceSettings {
   padding: 12px 17px 16px;
   font-size: 12px;
 }
@@ -1662,7 +1663,7 @@ html[data-material=solid] .panel.glass { background: light-dark(#fcfdff, #24262c
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-#modelSettings button {
+:is(#modelSettings, #voiceSettings) button {
   padding: 0 8px;
   color: var(--accent-ink);
 }
@@ -1677,12 +1678,12 @@ html[data-material=solid] .panel.glass { background: light-dark(#fcfdff, #24262c
   border-radius: 10px;
   border: 1px solid var(--line);
 }
-#modelSettings button.primary {
+:is(#modelSettings, #voiceSettings) button.primary {
   background: #006bc9;
   color: white;
   border-color: transparent;
 }
-#modelSettings button.primary:hover {
+:is(#modelSettings, #voiceSettings) button.primary:hover {
   background: #005fb5;
 }
 #modelRows {
@@ -1692,7 +1693,8 @@ html[data-material=solid] .panel.glass { background: light-dark(#fcfdff, #24262c
   overflow-y: auto;
   scrollbar-width: thin;
 }
-#modelRows section {
+#modelRows section,
+.voiceDirectory {
   display: grid;
   gap: 5px;
   min-width: 0;
@@ -1704,4 +1706,20 @@ html[data-material=solid] .panel.glass { background: light-dark(#fcfdff, #24262c
 #modelRows .row:last-child {
   justify-content: flex-end;
   gap: 0;
+}
+#voiceBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+#voiceBody [role="status"]:empty {
+  display: none;
+}
+.voiceDirectory .modelNote {
+  max-height: 54px;
+  overflow: auto;
+  scrollbar-width: thin;
+  user-select: text;
 }
