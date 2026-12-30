@@ -439,9 +439,8 @@ function popup() {
     case "execution": {
       title = t("执行方式");
       const disabled = !!sessionRestriction() || !!settings.switching;
-      body = option("run-foreground", t("前台操作"), t("全局键鼠"), settings.execution === "foreground", disabled) +
-        option("run-background", t("后台操作"), t("独立窗口"), settings.execution === "background", disabled) +
-        note(t("前台可操作整个桌面。后台使用原版 Agent，部分应用可能需要前台操作。两种模式分别保留对话。"));
+      body = option("run-foreground", t("前台操作"), "", settings.execution === "foreground", disabled) +
+        option("run-background", t("后台操作"), "", settings.execution === "background", disabled);
       break;
     }
     case "language":
@@ -487,6 +486,7 @@ function popup() {
     }
     case "model": {
       title = t("选择模型");
+      const restriction = sessionRestriction();
       const names = settings.models.map(modelName);
       const counts = new Map<string, number>();
       for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
@@ -499,12 +499,11 @@ function popup() {
         })
         .join("");
       if (settings.manageModels) {
-        const disabled = !!sessionRestriction() || !!settings.switching;
+        const disabled = !!restriction || !!settings.switching;
         body += "<hr>" + option("addModel", t("添加模型"), symbolPath("plus", 15), false, disabled) +
           option("manageModels", t("管理模型"), symbolPath("model", 15), false, disabled);
       }
-      if (livePanel() && settings.current.capabilities) body += note(capabilityText(settings.current.capabilities));
-      body += note(sessionRestriction() || t("切换后开启新会话，保留各模型的草稿。"));
+      if (restriction) body += note(restriction);
       break;
     }
     case "perms":

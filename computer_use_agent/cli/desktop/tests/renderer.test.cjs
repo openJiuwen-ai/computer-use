@@ -26,7 +26,7 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
       "deferText, editor, voiceState, voiceCaption, heading:panelHeading(), environment, formattedReply, footer, developerStrip, " +
       "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
-      "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
+      "modelAction, modelResult, capabilityText, bindModelForm, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -341,6 +341,24 @@ test("the desktop assistant uses a single setup path for the selected catalog", 
   assert.deepEqual(actions(popup()), ["back", "addModel", "manageModels"]);
 });
 
+test("desktop pickers show choices without technical summaries or idle instructions", () => {
+  for (const language of ["zh-CN", "en"]) {
+    const { configure, ui, popup, capabilityText } = panel(false, true, true, { navigator: { platform: "Win32", language } });
+    const capabilities = { vendor: "deepseek", protocol: "chat_completions", images: "file", effort: "switch" };
+    const models = [{ id: "a", model: "Example", mode: "normal", capabilities }];
+    configure({ asyncAgent: true, configured: true, models, modelId: "a", defaultModel: "a" });
+    ui.menu = "model";
+    assert.match(popup(), /Example/);
+    assert.doesNotMatch(popup(), /class="note"|Chat Completions/);
+    ui.menu = "execution";
+    assert.deepEqual(actions(popup()), ["back", "run-foreground", "run-background"]);
+    assert.doesNotMatch(popup(), /class="note"|<small>/);
+    assert.equal(capabilityText(capabilities), "");
+    assert.match(capabilityText({ ...capabilities, vision: "unsupported" }), /截图|screenshot/i);
+    assert.match(capabilityText({ ...capabilities, images: "inline" }), /慢|slow/i);
+  }
+});
+
 function modelControls() {
   const controls = new Map();
   return function element(id) {
@@ -480,9 +498,9 @@ test("first-run form ignores late probes and retains the password only for the c
     crypto: require("node:crypto"),
     element,
     document: { getElementById: element },
-    window: { panel: { windows: true, send: event => sent.push(event) } },
+    window: { clearTimeout, panel: { windows: true, send: event => sent.push(event) } },
   });
-  const empty = { manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
+  const empty = { asyncAgent: true, manageModels: true, models: [], modelId: "", configured: false, configError: "请先配置模型。" };
   configure(empty);
   modelAction("addModel");
   assert.equal(element("modelStatus").textContent, "");
@@ -495,8 +513,8 @@ test("first-run form ignores late probes and retains the password only for the c
   assert.equal(sent[0].label, "演示");
   modelResult({ request: "old", success: true, text: "stale" });
   assert.match(element("modelStatus").textContent, /正在测试/);
-  modelResult({ request: sent[0].request, success: true, text: "已连接" });
-  assert.equal(element("modelStatus").textContent, "已连接");
+  modelResult({ request: sent[0].request, success: true, text: "连接成功，图像识别与流式回复通过。" });
+  assert.equal(element("modelStatus").textContent, "连接成功");
   assert.equal(element("apiKey").value, "temporary");
   modelAction("saveModel");
   assert.equal(sent[1].action, "save_model");

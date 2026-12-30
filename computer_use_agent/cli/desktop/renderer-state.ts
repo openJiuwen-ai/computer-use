@@ -23,7 +23,6 @@ interface ModelChoice {
   label?: string;
   model?: string;
   protocol?: string;
-  capabilities?: PanelEvent;
   provider?: string;
   region?: string;
   workspaceId?: string;

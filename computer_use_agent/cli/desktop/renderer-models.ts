@@ -26,16 +26,10 @@ const protocols: Record<string, string> = {
 };
 
 function capabilityText(caps?: PanelEvent) {
-  if (!caps?.vendor) return "";
-  const vendor = ({deepseek:"DeepSeek", openai:"OpenAI", dashscope:t("百炼"), anthropic:"Anthropic",
-    gemini:"Gemini", openrouter:"OpenRouter", ark:t("火山方舟"), custom:t("自定义")} as Record<string,string>)[asText(caps.vendor)];
-  const parts = [vendor, protocols[asText(caps.protocol)]];
-  if (caps.vision === "unsupported") return [...parts, t("不支持截图，请更换视觉模型")].join(" · ");
-  if (caps.vision === "unknown") parts.push(t("视觉能力待测试"));
-  parts.push(caps.images === "inline" ? t("图片内联") : t("异步传图"));
-  parts.push(caps.effort === "default" ? t("默认推理") : caps.effort === "levels" ? t("分档推理") : t("快慢切换"));
-  if (caps.images === "inline" || caps.effort === "default") parts.push(t("可能影响效率"));
-  return parts.join(" · ");
+  if (caps?.vision === "unsupported") return t("不支持截图，请更换视觉模型");
+  if (caps?.vision === "unknown") return t("请测试模型能否识别截图");
+  if (caps?.images === "inline" || caps?.effort === "default") return t("此模型响应可能较慢");
+  return "";
 }
 
 let inspectTimer = 0;
@@ -291,6 +285,7 @@ function modelAction(action: string) {
 
 function modelResult(event: PanelEvent) {
   if (!modelSetup.pending || event.request !== settings.switching) return;
+  const connected = settings.asyncAgent && modelSetup.pending === "test_model" && event.success;
   settings.switching = modelSetup.pending = "";
   if (event.success) {
     modelSetup.deleting = "";
@@ -302,7 +297,7 @@ function modelResult(event: PanelEvent) {
     }
     if (typeof event.defaultModel === "string") settings.defaultModel = event.defaultModel;
   }
-  modelFeedback(hostText(event.text), !event.success);
+  modelFeedback(connected ? t("连接成功") : hostText(event.text), !event.success);
 }
 
 function bindModelForm() {
