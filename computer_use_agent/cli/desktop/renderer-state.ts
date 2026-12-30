@@ -420,11 +420,13 @@ class PanelTask {
     if (dev && type === "text") this.partial += asText(message.text);
     if (type === "status" && message.busy && (dev || message.step === true)) {
       const phase = asText(message.phase);
-      const step = livePanel() ? phases.get(phase) : asText(message.text);
-      // A quick tool result can arrive before the next paint. Keep its title through verification.
-      if (livePanel() && settings.execution === "background" && phase !== "checking") {
-        const title = phase === "acting" ? asText(message.text).trim() : "";
-        this.stepTitle = title === "正在操作…" ? "" : title;
+      const background = livePanel() && settings.execution === "background";
+      const native = background && (!phase || phase === "acting" || phase === "checking");
+      const text = asText(message.text);
+      const step = !livePanel() || (native && text) ? text : phases.get(phase);
+      // A receipt may precede the first paint. Keep the public title across that receipt.
+      if (background && phase !== "checking") {
+        this.stepTitle = phase === "acting" && text !== "正在操作…" ? text.trim() : "";
       }
       if (step) this.progress = step;
     }

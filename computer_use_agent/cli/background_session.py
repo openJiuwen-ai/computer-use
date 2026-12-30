@@ -83,10 +83,10 @@ class BackgroundSession(Session):
     execution_mode = "background"
     input_type = _FinalInputs
 
-    def __init__(self, agent, send, settings, trace, *, model=None):
+    def __init__(self, agent, publish, *, settings, model, **options):
         from .desktop_activity import BackgroundActivity, sdk_log_root
 
-        super().__init__(agent, self.status, report=send, trace=trace, stream_text=False)
+        super().__init__(agent, publish, **options)
         self.activity = BackgroundActivity(
             self.conversation,
             settings.get("provider", "OpenAI"),
@@ -97,7 +97,7 @@ class BackgroundSession(Session):
         self.model = model
         self.settings = settings
         self.turn = 0
-        self.phase = "waiting"
+        self.phase = None
         # Only this MCP subprocess receives the directory. No process-wide environment changes.
         agent.toolkit.connection.config.env["COMPUTER_USE_LOG_DIR"] = str(sdk_log_root() / self.conversation)
 
@@ -108,18 +108,8 @@ class BackgroundSession(Session):
         options = _request_options(self.settings, spec, values["high"])
         self.model.model_config.extra_body = options["extra_body"]
 
-    def status(self, text, busy, step=False, *, phase=None):
-        event = {"type": "status", "id": str(self.revision), "busy": busy, "text": text}
-        if busy:
-            event.update(step=True, phase=phase or self.phase)
-        elif text == _STOPPED:
-            event["outcome"] = "stopped"
-        else:
-            event["outcome"] = "unverified" if self.unconfirmed else "answered"
-        self.report(event)
-
     def event(self, kind, data):
-        self.phase = {"tool_call": "acting", "tool_result": "checking"}.get(kind, "observing")
+        self.phase = {"tool_call": "acting", "tool_result": "checking"}.get(kind)
         super().event(kind, data)
 
     def frontend_event(self, event):
@@ -134,7 +124,8 @@ class BackgroundSession(Session):
             self.revision += 1
             self.inputs.append(text)
             self._start_worker()
-            self.status("已收到补充", True, phase="updated")
+            self.phase = None
+            self.publish("已收到补充", True, True)
             return
         super().submit(text, inputs=inputs)
 
@@ -169,7 +160,7 @@ class BackgroundSession(Session):
             self.activity.failed(error, "internal", _UNCONFIRMED)
             raise
         finally:
-            self.phase = "waiting"
+            self.phase = None
             if shortcut:
                 shortcut.cancel()
                 await asyncio.gather(shortcut, return_exceptions=True)

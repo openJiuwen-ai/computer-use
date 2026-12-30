@@ -19,7 +19,7 @@ from .conftest import answer, tool_call
 def models(monkeypatch, isolated_realtime, tmp_path, model_server):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("COMPUTER_USE_MACOS_PASSIVE_WINDOW", raising=False)
-    server = model_server([answer("后台结果"), answer("继续后台")])
+    server = model_server([answer("ASK 是否继续？"), answer("DONE")])
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     entry = {"model": "test-model", "api_base": server.api_base, "api_key": "private-key"}
@@ -74,7 +74,8 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
         assert not sent[-1]["success"] and sent[-1]["executionMode"] == "background"
         await asyncio.wait_for(panel.worker, 12)
         toolkit.connection.call.assert_awaited_once()
-        assert sent[-1]["id"] == "1" and sent[-1]["text"] == "后台结果"
+        assert sent[-1]["id"] == "1" and sent[-1]["text"] == "是否继续？"
+        assert sent[-1]["outcome"] == "needs_input" and panel.require_completion
         yield dict(switch, executionMode="foreground")
         assert sent[-1]["success"] and sent[-1]["globalInput"]
         assert panel.conversation != foreground[0].conversation
@@ -86,7 +87,7 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
         assert len(background) == 1 and sent[-1]["conversation"] == panel.conversation
         yield {"type": "text", "text": "继续", "generation": generation}
         await asyncio.wait_for(panel.worker, 12)
-        assert sent[-1]["text"] == "继续后台" and sent[-1]["generation"] == generation
+        assert sent[-1]["text"] == "" and sent[-1]["generation"] == generation
         assert sent[-1]["id"] == "1"
         yield {"action": "switch_model", "modelId": "other", "request": "change", "generation": generation}
         assert sent[-1]["success"] and sent[-1]["executionMode"] == "background"
@@ -105,8 +106,13 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
     assert steps == [("acting", "Test operation"), ("checking", "正在核对操作结果…")]
     assert "AXButton label=synthetic" in str(server.requests[1]["messages"])
     assert "data:image/png;base64,AAAA" in str(server.requests[1]["messages"])
-    assert "后台结果" in str(server.requests[-1]["messages"])
-    assert 'view="both"' in str(server.requests[-1]["messages"])
+    assert "ASK 是否继续？" in str(server.requests[-1]["messages"])
+    system = server.requests[0]["messages"][0]["content"]
+    assert live._COMMANDS in system
+    assert "For this background panel" not in system
+    tool = next(t["function"] for t in server.requests[0]["tools"] if t["function"]["name"] == "computer_use")
+    assert "title" in tool["parameters"]["properties"]
+    assert tool["parameters"]["required"] == ["code"]
     folder = background[0].activity.folder
     assert all((folder / f"{turn}.json").is_file() for turn in (1, 2))
     assert json.loads((folder / "1.json").read_text("utf-8"))["mode"] == "background"
@@ -153,6 +159,7 @@ def test_background_supplements_use_model_boundary_and_stop_prevents_late_output
     from types import SimpleNamespace
 
     from computer_use_agent.cli.background_session import BackgroundSession
+    from computer_use_agent.cli.panel_session import _STOPPED
     from computer_use_agent.connection import turn_updates
 
     async def run():
@@ -171,7 +178,13 @@ def test_background_supplements_use_model_boundary_and_stop_prevents_late_output
 
         toolkit = SimpleNamespace(connection=SimpleNamespace(config=SimpleNamespace(env={})))
         agent = SimpleNamespace(toolkit=toolkit, stream=stream)
-        panel = BackgroundSession(agent, events.append, {}, None)
+
+        def publish(text, busy, step=False):
+            events.append({"type": "status", "id": str(panel.revision), "text": text, "busy": busy, "step": step})
+
+        panel = BackgroundSession(
+            agent, publish, settings={}, model=None, report=events.append, stream_text=False
+        )
         panel.submit("开始")
         await asyncio.wait_for(entered.wait(), 2)
         first = panel.current
@@ -201,7 +214,7 @@ def test_background_supplements_use_model_boundary_and_stop_prevents_late_output
         await asyncio.wait_for(entered.wait(), 2)
         panel.submit(None)
         await panel.worker
-        assert events[-1]["id"] == "5" and events[-1]["outcome"] == "stopped"
+        assert events[-1]["id"] == "5" and events[-1]["text"] == _STOPPED
         assert "已过期" not in str(events)
         assert all(event["type"] != "desktop_input" for event in events)
         await panel.close()
@@ -307,3 +320,31 @@ def test_shared_deep_setting_preserves_both_sessions(models, monkeypatch):
         assert {k: v.conversation for k, v in panels.items()} == ids
 
     asyncio.run(live.serve(inputs(), lambda line: sent.append(json.loads(line)), store=store, normal=front))
+
+
+
+def test_background_accepts_missing_title_and_uses_native_step(models):
+    from mcp.types import CallToolResult, TextContent
+
+    store, server = models
+    call = tool_call("print(1)")
+    call["tool_calls"][0]["function"]["arguments"] = json.dumps({"code": "print(1)"})
+    server.replies.clear()
+    server.replies.extend([call, answer("DONE")])
+    events = []
+
+    async def run():
+        async with live._ordinary(store.catalog.ordinary("lab"), events.append, background=True) as panel:
+            invoke = panel.agent.toolkit.connection.call = AsyncMock(
+                return_value=CallToolResult(content=[TextContent(type="text", text="1")])
+            )
+            panel.submit("运行")
+            await asyncio.wait_for(panel.worker, 12)
+            invoke.assert_awaited_once()
+            assert len(server.requests) == 2
+
+    asyncio.run(run())
+    assert [e["text"] for e in events if e.get("step")] == [
+        "正在处理…", "正在操作…", "正在核对操作结果…",
+    ]
+    assert events[-1]["text"] == "" and not events[-1]["busy"]

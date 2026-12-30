@@ -27,7 +27,7 @@ from computer_use_agent.cli import config as cli_config
 from computer_use_agent.cli.config import MissingModel, build, load, read
 from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
-from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
+from computer_use_agent.cli.panel_session import _STOPPED, _UNCONFIRMED, Session
 
 _SPEECH = """Speech: each numbered utterance replaces earlier versions of that utterance only.
 Even 终稿 can contain homophones, misspellings, omissions or misplaced sentence breaks.
@@ -237,12 +237,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True, background=
             raise
         raise SelectionError("无法初始化模型，请检查服务地址、模型名、协议和 API Key。") from None
     extra = {}
-    if background:
-        extra["output_instructions"] = (
-            _SPEECH + '\nFor this background panel, prefer app.read(window=w, view="both") for window observations '
-            "over the tree-only default above. Use directed App and Element operations. Preserve the user's focus."
-        )
-    elif command_only:
+    if command_only:
         extra["output_instructions"] = _SPEECH if dev else _COMMANDS
     trace = None
     if (dev or background) and not getattr(config, "browser", False):
@@ -267,24 +262,27 @@ async def _ordinary(settings, send, *, dev=False, command_only=True, background=
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
             if step:
                 event["step"] = True
-            if compact and not busy and not session.unconfirmed:
+                if background and session.phase:
+                    event["phase"] = session.phase
+            if background and not busy and text == _STOPPED:
+                event["outcome"] = "stopped"
+            elif compact and not busy and not session.unconfirmed:
                 event.update(_command_result(text))
             elif not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)
 
-        if background:
-            session = BackgroundSession(agent, send, settings, trace, model=model)
-        else:
-            session = Session(
-                agent,
-                publish,
-                report=send,
-                trace=trace,
-                stream_text=dev or not command_only,
-                require_completion=compact,
-            )
-        if not background and command_only and callable(getattr(model, "stream", None)):
+        session_type = BackgroundSession if background else Session
+        session = session_type(
+            agent,
+            publish,
+            report=send,
+            trace=trace,
+            stream_text=dev or not command_only,
+            require_completion=compact,
+            **({"settings": settings, "model": model} if background else {}),
+        )
+        if command_only and callable(getattr(model, "stream", None)):
             from .voice_cache import Warmup, supported
 
             prompt = getattr(agent, "desktop_prompt", None)
