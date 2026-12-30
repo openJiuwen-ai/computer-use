@@ -17,7 +17,7 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
     editor: { value: "" },
     ...globals,
   });
-  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models"]) {
+  for (const file of ["renderer-state", "renderer-view", "renderer-debug", "renderer-models", "renderer-voice"]) {
     vm.runInContext(readFileSync(path.join(__dirname, "../dist", file + ".js"), "utf8"), context);
   }
   return vm.runInContext(
@@ -25,7 +25,8 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
       "inputControls: () => Object.values(inputControls()).join(''), " +
       "deferText, editor, voiceState, heading, environment, formattedReply, footer, developerStrip, developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
-      "modelAction, modelResult, bindModelForm, setTask: t=>activeTask=t})",
+      "modelAction, modelResult, bindModelForm, voiceAction, voiceResult, voiceSettingsView, voiceModelUpdate, " +
+      "setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -50,9 +51,10 @@ test("desktop assistant keeps diagnostics reachable alongside native menus in bo
       assert.deepEqual(actions(popup()), dev ? [] : ["new", "settings", "diagnostics", "fold", "close"]);
       if (!dev) {
         ui.menu = "settings";
-        assert.deepEqual(actions(popup()), ["back", "model", "perms", "prefs", "appearance", "about"]);
+        assert.deepEqual(actions(popup()), ["back", "model", "voiceSettings", "perms", "prefs", "appearance", "about"]);
+        assert.match(popup(), /data-act="voiceSettings"[^>]*>[^]*?语音识别<span class="grow"><\/span><span class="shortcut">›<\/span>/);
       }
-      if (dev) assert.deepEqual(actions(environment()), ["model", "diagnostics", "perms"]);
+      if (dev) assert.deepEqual(actions(environment()), ["model", "voiceSettings", "diagnostics", "perms"]);
       ui.menu = "diagnostics";
       assert.match(popup(), /导出本会话 ZIP/);
       ui.menu = "model";
@@ -183,21 +185,22 @@ function actions(html) {
   return Array.from(html.matchAll(/data-act="([^"]+)"/g), (match) => match[1]);
 }
 
-test("macOS release puts New Session immediately before More and keeps only three menu commands", () => {
+test("macOS release puts New Session before More and separates voice from model selection", () => {
   const { heading, ui, popup } = panel(false, true);
   assert.deepEqual(actions(heading), ["close", "new", "commands"]);
   assert.match(heading, /data-act="new"[^>]*aria-label="新会话"/);
   ui.menu = "commands";
-  assert.deepEqual(actions(popup()), ["fold", "model", "perms"]);
+  assert.deepEqual(actions(popup()), ["fold", "model", "voiceSettings", "perms"]);
+  assert.doesNotMatch(popup(), /class="shortcut">›/);
   assert.doesNotMatch(popup(), /新会话|语音与隐私/);
 });
 
-test("macOS developer header exposes New Session and Fold directly, keeping the three contextual menus", () => {
+test("macOS developer mode offers voice settings in the environment row", () => {
   const { heading, environment, developerTask, PanelTask, setTask, ui, popup } = panel(true, true);
   assert.match(heading, />DEV</);
   assert.deepEqual(actions(heading), ["close", "new", "fold"]);
   assert.match(heading, /data-act="fold"[^>]*aria-label="收为状态条"/);
-  assert.deepEqual(actions(environment()), ["model", "perms"]);
+  assert.deepEqual(actions(environment()), ["model", "voiceSettings", "perms"]);
   const task = new PanelTask("1", { kind: "text", text: "打开日历" });
   setTask(task);
   task.receive({ type: "done", outcome: "completed", text: "已打开" });
@@ -232,7 +235,7 @@ test("Windows removes privacy settings and only offers More in the release view"
   for (const dev of [false, true]) {
     const { ui, popup } = panel(dev, true, true);
     ui.menu = "commands";
-    assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "perms"]);
+    assert.deepEqual(actions(popup()), dev ? [] : ["fold", "model", "voiceSettings", "perms"]);
     ui.menu = "prefs";
     assert.equal(popup(), "");
   }
@@ -253,6 +256,7 @@ test("Linux retains More, privacy and a left-side Close in both views", () => {
     if (dev) assert.equal(actions(developerStrip())[0], "close");
     ui.menu = "commands";
     assert.match(popup(), /data-act="new".*data-act="prefs"/s);
+    assert.doesNotMatch(popup() + heading, /voiceSettings/);
   }
 });
 
@@ -887,6 +891,233 @@ test("first-run download uses the release mic spinner and keeps details in More"
   assert.match(popup(), /正在下载听写模型 42%/);
   assert.doesNotMatch(inputControls(), /class="wave"/);
   assert.match(inputControls(), /data-act="mic"/);
+});
+
+function dictationPanel(chooseVoiceDirectory) {
+  const sent = [];
+  const view = panel(false, true, false, {
+    crypto: require("node:crypto"),
+    window: { panel: { voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    render() {},
+  });
+  view.configure({ type: "status", asyncAgent: true, configured: true });
+  function reply(fields = {}) {
+    const { request, op, source, directory } = sent.at(-1);
+    view.voiceResult({
+      type: "voice_settings", request, op, source: source || "default", directory: directory || "/cache",
+      state: "ready", text: "校验通过", success: true, ...fields,
+    });
+  }
+  return { ...view, sent, reply };
+}
+
+test("checking a compatible ONNX folder is separate from loading the active recognizer", async () => {
+  const p = dictationPanel(async () => "/own");
+  p.voiceAction("voiceSettings");
+  p.reply();
+  const html = p.voiceSettingsView();
+  assert.match(html, /model\.int8\.onnx.*或 model\.onnx.*tokens\.txt/);
+  assert.match(html, /试加载.*解码/);
+  await p.voiceAction("chooseVoice");
+  p.reply();
+  assert.match(p.voiceSettingsView(), /所选目录 · 未保存.*校验通过.*\/own/s);
+  assert.doesNotMatch(p.voiceSettingsView(), /已加载/);
+  p.voiceAction("saveVoice");
+  p.reply();
+  assert.doesNotMatch(p.voiceSettingsView(), /已加载/);
+  p.voiceModelUpdate({ notice: "" });
+  assert.match(p.voiceSettingsView(), /当前听写模型已加载/);
+});
+
+test("bundled dictation works offline and rechecking tracks the resolved default directory", () => {
+  const p = dictationPanel();
+  const bundled = { bundled: true, directory: "/app/voice" };
+  p.voiceAction("voiceSettings");
+  p.reply(bundled);
+  assert.match(p.voiceSettingsView(), /当前 · 内置模型.*校验通过.*\/app\/voice.*离线/s);
+  assert.doesNotMatch(p.voiceSettingsView(), /自动下载|data-act="defaultVoice"/);
+  p.voiceAction("checkVoice");
+  assert.equal(p.sent.at(-1).source, "default");
+  assert.equal(p.sent.at(-1).directory, undefined);
+  p.reply();
+  assert.match(p.voiceSettingsView(), /当前 · 默认缓存.*\/cache/s);
+  assert.doesNotMatch(p.voiceSettingsView(), /\/app\/voice/);
+  p.voiceAction("checkVoice");
+  p.reply(bundled);
+  assert.match(p.voiceSettingsView(), /当前 · 内置模型.*\/app\/voice/s);
+  p.voiceAction("checkVoice");
+  p.reply({ success: false, state: "missing", text: "文件缺失" });
+  assert.match(p.voiceSettingsView(), /当前 · 默认缓存.*文件缺失.*\/cache.*重试默认模型/s);
+});
+
+test("restoring defaults from a local folder can select the bundled model", () => {
+  const p = dictationPanel();
+  p.voiceAction("voiceSettings");
+  p.reply({ source: "local", directory: "/local" });
+  assert.match(p.voiceSettingsView(), /导入默认缓存.*恢复默认模型/s);
+  p.voiceAction("defaultVoice");
+  p.reply({ bundled: true, directory: "/app/voice" });
+  assert.match(p.voiceSettingsView(), /当前 · 内置模型.*\/app\/voice/s);
+  assert.doesNotMatch(p.voiceSettingsView(), /已恢复默认缓存|\/local/);
+});
+
+test("failed revalidation during reload or import invalidates the current directory", () => {
+  for (const action of ["saveVoice", "importVoice"]) {
+    const p = dictationPanel();
+    p.voiceAction("voiceSettings");
+    p.reply({ source: "local", directory: "/current" });
+    assert.match(p.voiceSettingsView(), /校验通过/);
+    p.voiceAction(action);
+    p.reply({ success: false, state: "invalid", text: "tokens.txt 校验失败" });
+    const html = p.voiceSettingsView();
+    assert.doesNotMatch(html, /校验通过/);
+    assert.match(html, /校验失败.*\/current.*tokens.txt 校验失败/s);
+    assert.match(html, /data-act="saveVoice"[^>]*disabled/);
+    assert.match(html, /data-act="importVoice"[^>]*disabled/);
+    p.voiceAction("checkVoice");
+    p.reply();
+    assert.match(p.voiceSettingsView(), /校验通过/);
+  }
+});
+
+test("dismissing a download error keeps the runtime failure and retry available in voice settings", () => {
+  for (const state of ["missing", "ready"]) {
+    const p = dictationPanel();
+    p.voiceModelUpdate({ error: "听写准备失败" });
+    assert.match(p.issueView(), /听写准备失败/);
+    p.voiceAction("dismissModelNotice");
+    assert.doesNotMatch(p.issueView(), /听写准备失败/);
+    p.voiceAction("voiceSettings");
+    p.reply({ state });
+    assert.match(p.voiceSettingsView(), /听写准备失败.*重试默认模型/s);
+    p.voiceAction("defaultVoice");
+    assert.equal(p.sent.at(-1).source, "default");
+    p.reply();
+    p.voiceModelUpdate({ error: "重试失败" });
+    assert.match(p.issueView(), /重试失败/);
+  }
+});
+
+test("local folder can replace a downloading model only after validation, without switching agents", async () => {
+  const dir = "/语言模型/<Speech> & files";
+  const { voiceAction, voiceSettingsView, voiceModelUpdate, settings, sent, reply } = dictationPanel(async () => dir);
+  voiceModelUpdate({ downloading: true });
+  voiceAction("voiceSettings");
+  assert.deepEqual(Object.keys(sent[0]).sort(), ["action", "op", "request"]);
+  assert.equal(sent[0].action, "voice_settings");
+  assert.equal(sent[0].op, "status");
+  reply({ state: "missing", text: "缓存缺失" });
+  assert.match(voiceSettingsView(), /SenseVoice Small.*默认缓存.*\/cache/s);
+  await voiceAction("chooseVoice");
+  assert.equal(sent[1].op, "check");
+  assert.equal(sent[1].source, "local");
+  assert.equal(sent[1].directory, dir);
+  voiceAction("saveVoice");
+  reply({ request: "stale" });
+  voiceAction("importVoice");
+  assert.equal(sent.length, 2);
+  reply({ state: "invalid", success: false, text: "tokens.txt 校验失败" });
+  assert.match(voiceSettingsView(), /\/cache.*&lt;Speech&gt; &amp; files.*tokens.txt 校验失败/s);
+  voiceAction("saveVoice");
+  voiceAction("importVoice");
+  assert.equal(sent.length, 2);
+  voiceAction("checkVoice");
+  assert.equal(sent[2].directory, dir);
+  reply();
+  voiceAction("saveVoice");
+  assert.equal(sent[3].op, "save");
+  assert.equal(sent[3].directory, dir);
+  reply({ text: "已保存" });
+  assert.match(voiceSettingsView(), /本地目录.*已保存/s);
+  assert.doesNotMatch(voiceSettingsView(), /\/cache|模型已加载/);
+  voiceModelUpdate({ downloading: false, loading: true });
+  assert.match(voiceSettingsView(), /正在加载/);
+  voiceModelUpdate({ downloading: false, error: "加载失败" });
+  assert.match(voiceSettingsView(), /加载失败/);
+  settings.notice = "其他提示";
+  voiceAction("defaultVoice");
+  assert.equal(sent[4].op, "save");
+  assert.equal(sent[4].source, "default");
+  assert.equal(sent[4].directory, undefined);
+  reply({ state: "missing", text: "已恢复默认" });
+  voiceModelUpdate({ loading: true });
+  assert.doesNotMatch(voiceSettingsView(), /加载失败|&lt;Speech&gt;/);
+  voiceModelUpdate({ downloading: false, notice: "" });
+  assert.match(voiceSettingsView(), /校验通过.*当前听写模型已加载/s);
+  assert.equal(settings.notice, "其他提示");
+  assert.equal(settings.switching, "");
+});
+
+test("returning from voice settings discards the draft and ignores any late folder or status result", async () => {
+  let finish;
+  const p = dictationPanel(() => new Promise(resolve => { finish = resolve; }));
+  p.voiceAction("voiceSettings");
+  p.reply();
+  const choosing = p.voiceAction("chooseVoice");
+  p.voiceAction("cancelVoice");
+  p.voiceAction("voiceSettings");
+  p.reply({ source: "local", directory: "/original" });
+  finish("/discarded");
+  await choosing;
+  assert.equal(p.sent.length, 2);
+  p.reply({ request: p.sent[0].request, directory: "/late" });
+  assert.match(p.voiceSettingsView(), /\/original/);
+  assert.doesNotMatch(p.voiceSettingsView(), /discarded|late/);
+  p.voiceAction("checkVoice");
+  assert.equal(p.sent.at(-1).directory, "/original");
+  p.reply();
+  p.configure({ mode: "realtime" });
+  assert.match(p.voiceSettingsView(), /仅用于普通模式听写/);
+});
+
+test("directory picker cancellation, rejection and failed imports preserve the current source", async () => {
+  let step = 0;
+  const { voiceAction, voiceSettingsView, sent, reply } = dictationPanel(async () => {
+    if (++step === 1) throw new Error("private");
+    if (step === 3) return "/new";
+  });
+  voiceAction("voiceSettings");
+  reply({ source: "local", directory: "/old" });
+  await voiceAction("chooseVoice");
+  assert.match(voiceSettingsView(), /无法打开/);
+  assert.doesNotMatch(voiceSettingsView(), /private/);
+  await voiceAction("chooseVoice");
+  assert.equal(sent.length, 1);
+  await voiceAction("chooseVoice");
+  reply();
+  voiceAction("importVoice");
+  assert.equal(sent.at(-1).op, "import");
+  assert.equal(sent.at(-1).source, "local");
+  assert.equal(sent.at(-1).directory, "/new");
+  reply({ success: false, state: "invalid", text: "导入失败" });
+  assert.match(voiceSettingsView(), /\/old.*\/new.*导入失败/s);
+  voiceAction("checkVoice");
+  reply();
+  voiceAction("importVoice");
+  reply({ source: "default", directory: "/cache", text: "已导入" });
+  assert.match(voiceSettingsView(), /默认缓存.*\/cache.*已导入/s);
+  assert.doesNotMatch(voiceSettingsView(), /\/old|\/new/);
+});
+
+test("voice settings block changes during a task, microphone preparation, capture and session switching", async () => {
+  const p = dictationPanel(async () => "/new");
+  p.ui.menu = "settings";
+  for (const field of ["active", "preparing"]) {
+    p.voiceState[field] = true;
+    assert.match(p.popup(), /data-act="voiceSettings"[^>]*disabled/);
+    p.voiceAction("voiceSettings");
+    p.voiceState[field] = false;
+  }
+  p.settings.switching = "new";
+  p.voiceAction("voiceSettings");
+  assert.equal(p.sent.length, 0);
+  p.settings.switching = "";
+  p.voiceAction("voiceSettings");
+  p.reply();
+  p.setTask(new p.PanelTask("1", { kind: "text" }));
+  p.voiceAction("defaultVoice");
+  await p.voiceAction("chooseVoice");
+  assert.equal(p.sent.length, 1);
 });
 
 test("a missing optional voice model leaves normal dictation available and stays out of realtime", () => {

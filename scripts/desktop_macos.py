@@ -2,6 +2,7 @@
 """Assemble a relocatable signed desktop app from a macOS SDK wheel and standalone CPython."""
 
 import argparse
+import logging
 import os
 import plistlib
 import runpy
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from desktop_ui import build_ui
+from desktop_voice import bundle_sensevoice
 
 PRODUCT = "openJiuwen CUA"
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,10 +137,16 @@ def sign_app(app, work, identity):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("python", "wheel", "electron", "output"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--arch", choices=("arm64", "x86_64"), required=True)
+    parser.add_argument(
+        "--sensevoice-dir",
+        type=Path,
+        help="Local SenseVoice Small folder. Otherwise use the build cache (CUA_SENSEVOICE_CACHE_DIR) or download.",
+    )
     args = parser.parse_args()
     identity = os.environ["CUA_MACOS_SIGN_IDENTITY"]
     if identity in ("", "-"):
@@ -155,6 +163,7 @@ def main():
         home = app / "Contents/Resources"
         home.mkdir(parents=True)
         cli = runtime(home, args.python, args.wheel.resolve(), args.arch)
+        bundle_sensevoice(cli, args.sensevoice_dir, home / "python/bin/python3.12")
         frontend(home, cli, args.electron, work, args.arch)
         launcher(app, args.arch, version)
         sign_app(app, work, identity)

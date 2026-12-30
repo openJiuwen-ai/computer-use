@@ -9,6 +9,7 @@ interface Window {
     material: "translucent" | "solid";
     dropdown?(menu?: import("./dropdown").Dropdown): void;
     onMenuAction(callback: (action: string) => void): void;
+    chooseVoiceDirectory(): Promise<string | undefined>;
     send(message: PanelEvent): void;
     onEvent(handler: (message: PanelEvent) => void): void;
     resize(width: number, height: number): void;
@@ -77,7 +78,10 @@ const settings = {
 };
 const voiceState = {
   downloading: false,
+  modelStatus: "",
+  modelError: "",
   modelNotice: "",
+  modelNoticeDismissed: false,
   active: false,
   preparing: false,
   preparationText: "",

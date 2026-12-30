@@ -163,14 +163,17 @@ def _panel_identity(pid, line):
 
 
 @asynccontextmanager
-async def _panel_channel(*, realtime=False, dev=False, async_agent=False):
+async def _panel_channel(*, realtime=False, dev=False, async_agent=False, asr_model_dir=None):
     command = await asyncio.to_thread(desktop_command, dev=dev, realtime=realtime)
     overlay = async_agent and sys.platform in {"darwin", "win32"}
     if overlay:
         command = [*command, "--async-panel"]
+    env = child_environment()
+    if asr_model_dir is not None:
+        env[cli_config.ASR_MODEL_DIR_ENV] = asr_model_dir
     child = await asyncio.create_subprocess_exec(
         *command,
-        env=child_environment(),
+        env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -498,6 +501,7 @@ async def serve(
     mode = modes[selected]
     generation = None
     permission_task = None
+    voice_settings = None
     stack = AsyncExitStack()
     try:
         send = partial(_send, write, generation)
@@ -540,6 +544,13 @@ async def serve(
             if event.get("generation") != generation:
                 continue
             action = event.get("action")
+            if action == "voice_settings":
+                if voice_settings is None:
+                    from .voice_settings import VoiceSettings
+
+                    voice_settings = VoiceSettings(store)
+                send(await asyncio.to_thread(voice_settings.handle, event))
+                continue
             if action in ("export_diagnostics", "open_diagnostics") and active and fields.get("asyncAgent"):
                 await active.diagnostic_action(action)
                 continue
@@ -638,6 +649,14 @@ def _scope_hint(active, mode, restricted):
     return "普通模式 · 桌面操作，禁止全局键鼠"
 
 
+def _panel_options(store, **options):
+    # A standalone realtime panel can switch to ordinary dictation using the default configuration.
+    directory = store.asr_model_dir if store else cli_config.asr_model_dir()
+    if directory is not None:
+        options["asr_model_dir"] = directory
+    return options
+
+
 async def launch(args, settings):
     catalog = getattr(args, "catalog", None)
     selected = getattr(args, "model_id", None)
@@ -649,7 +668,7 @@ async def launch(args, settings):
         from .async_session import AsyncModels
 
         models = AsyncModels()
-        async with _panel_channel(async_agent=True, **extra) as (reader, write):
+        async with _panel_channel(**_panel_options(models, async_agent=True, **extra)) as (reader, write):
             await serve(reader, write, store=models, normal=models.open, **extra)
         return None
 
@@ -671,7 +690,7 @@ async def launch(args, settings):
         await run(serve, args, settings)
         return None
     preload = None if realtime else asyncio.get_running_loop().run_in_executor(None, _preload_ordinary_agent)
-    async with _panel_channel(realtime=realtime, **extra) as (reader, write):
+    async with _panel_channel(**_panel_options(store, realtime=realtime, **extra)) as (reader, write):
         await serve(
             reader,
             write,
@@ -688,7 +707,7 @@ async def launch(args, settings):
 
 
 async def _serve_media(realtime_config=None, **extra):
-    async with _panel_channel(realtime=True, **extra) as (reader, write):
+    async with _panel_channel(**_panel_options(None, realtime=True, **extra)) as (reader, write):
         await serve(reader, write, realtime_config=realtime_config, **extra)
 
 

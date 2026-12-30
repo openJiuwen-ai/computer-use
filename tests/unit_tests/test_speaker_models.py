@@ -22,7 +22,6 @@ def weights(monkeypatch, tmp_path):
     source.mkdir()
     monkeypatch.setattr(model, "voice_dir", lambda: cache)
     monkeypatch.setattr(model, "SPEAKER_FILES", (_spec("conv.onnx"), _spec("cam.onnx")))
-    monkeypatch.setattr(model, "SENSEVOICE_FILES", (_spec("model.int8.onnx"), _spec("tokens.txt")))
     monkeypatch.setattr(live, "_select_model", Mock(side_effect=AssertionError("must not start agent")))
     monkeypatch.setattr(model.urllib.request, "urlopen", Mock(side_effect=AssertionError("unexpected network")))
     return cache, source
@@ -42,24 +41,28 @@ def test_speaker_cache_is_local_only_and_validates_each_file_independently(weigh
     assert not (cache / model.SENSEVOICE_NAME).exists()
 
 
-def test_combined_offline_import_rejects_corruption_even_if_cache_is_valid(weights):
+def test_combined_offline_import_rejects_corruption_even_if_cache_is_valid(weights, sensevoice_probe):
     cache, source = weights
-    for name, _, _ in (*model.SENSEVOICE_FILES, *model.SPEAKER_FILES):
+    for name, _, _ in model.SPEAKER_FILES:
         (source / name).write_bytes(name.encode())
+    (source / "model.int8.onnx").write_bytes(b"custom model")
+    (source / "tokens.txt").write_bytes(b"custom tokens")
     (source / "cam.onnx").write_bytes(b"partial")
     assert live.main(["--import-voice", str(source)]) == 1
     assert not list(cache.iterdir())
     (source / "cam.onnx").write_bytes(b"cam.onnx")
     assert live.main(["--import-voice", str(source)]) == 0
     assert model.speaker_models() == (cache / "conv.onnx", cache / "cam.onnx")
-    root = cache / model.SENSEVOICE_NAME
+    root = model.imported_sensevoice_dir()
     assert model.ensure_sensevoice() == (root / "model.int8.onnx", root / "tokens.txt")
     for name in ("model.int8.onnx", "conv.onnx"):
+        original = (source / name).read_bytes()
         (source / name).write_bytes(b"invalid")
         assert live.main(["--import-voice", str(source)]) == 1
-        (source / name).write_bytes(name.encode())
+        (source / name).write_bytes(original)
     assert model.speaker_models() == (cache / "conv.onnx", cache / "cam.onnx")
-    assert (root / "model.int8.onnx").read_bytes() == b"model.int8.onnx"
+    assert (root / "model.int8.onnx").read_bytes() == b"custom model"
+    assert (root / "tokens.txt").read_bytes() == b"custom tokens"
 
 
 def test_explicit_preparation_checks_downloads_and_reuses_valid_files(weights, monkeypatch):

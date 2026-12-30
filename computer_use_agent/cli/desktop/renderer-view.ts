@@ -228,7 +228,10 @@ function environment() {
   const diagnostics = settings.asyncAgent && macOrWindows
     ? button("diagnostics", "运行日志" + down, "运行日志")
     : "";
-  return `<div class="row env">${trigger}${gap}${diagnostics}${permissions}</div>`;
+  const voice = voiceEnabled()
+    ? button("voiceSettings", "语音识别", voiceRestriction() || "语音识别", "", !!voiceRestriction())
+    : "";
+  return `<div class="row env">${trigger}${gap}${voice}${diagnostics}${permissions}</div>`;
 }
 
 function issueView() {
@@ -240,8 +243,8 @@ function issueView() {
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
   let text = error || (settings.switching ? "正在开启会话…" : warning);
   let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
-  if (!text && !isRealtime() && voiceEnabled()) {
-    text = voiceState.modelNotice;
+  if (!text && !isRealtime() && voiceEnabled() && !voiceState.modelNoticeDismissed) {
+    text = voiceState.modelError || voiceState.modelNotice;
     action = "dismissModelNotice";
   }
   if (!text) return "";
@@ -384,10 +387,17 @@ function sessionRestriction() {
   return mic ? "请先关麦" : "";
 }
 
+function voiceRestriction() {
+  return settings.switching ? "正在切换会话" : sessionRestriction();
+}
+
 function popup() {
   const mod = macOS ? "⌘" : "Ctrl+";
   const item = (action: string, key: SymbolName, title: string, hint = "", disabled = false) =>
     button(action, `${symbolPath(key, 15)}${title}${gap}<span class="shortcut">${escapeText(hint)}</span>`, title, "", disabled);
+  const voiceItem = (hint = "") => voiceEnabled()
+    ? item("voiceSettings", "mic", "语音识别", voiceRestriction() || hint, !!voiceRestriction())
+    : "";
   const option = (action: string, label: string, hint = "", selected = false, disabled = false) =>
     button(
       action,
@@ -416,6 +426,7 @@ function popup() {
       const extra = dev
         ? ""
         : item("model", "model", "模型", modelName(settings.current)) +
+          voiceItem() +
           item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "");
       const diagnostics = settings.asyncAgent
         ? item("diagnostics", "term", "运行日志")
@@ -428,6 +439,7 @@ function popup() {
     case "settings":
       title = "设置";
       body = item("model", "model", "模型与 API Key", "›") +
+        voiceItem("›") +
         item("perms", "shield", "本机权限", permissionSummary().missing.length ? "需授权" : "") +
         item("prefs", "mic", "语音与隐私", mod + ",") +
         item("appearance", "screen", "外观", "›") +

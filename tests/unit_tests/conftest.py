@@ -22,3 +22,19 @@ def isolated_realtime(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     path = tmp_path / ".computer-use" / "agent" / "config.json"
     monkeypatch.setattr("computer_use_agent.cli.config.config_path", lambda: path)
+
+
+@pytest.fixture
+def sensevoice_probe(monkeypatch):
+    """Stand in for the native decoder in tests using miniature model/word list pairs."""
+    from computer_use_agent.voice import model
+
+    def probe(weights, tokens, python):
+        return (weights.read_bytes(), tokens.read_bytes()) in {
+            (b"model.int8.onnx", b"tokens.txt"),
+            (b"valid", b"valid"),
+            (b"custom model", b"custom tokens"),
+        }
+
+    monkeypatch.setattr(model, "_probe_sensevoice", probe)
+    return probe

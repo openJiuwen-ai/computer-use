@@ -141,7 +141,7 @@ macOS 父进程驱动支持一个由宿主管理的只读浮窗。启动驱动�
 
 ### openJiuwen CUA 悬浮窗
 
-macOS 和 Windows 的[桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。可选 DeepSeek Flash 和百炼 Qwen4 35B A3B 预设，或接入支持流式 Chat Completions 的自定义视觉模型。执行中可以补充指令，按 Esc 停止并关麦。首次使用本地听写会下载模型。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
+macOS 和 Windows 的[桌面助手安装包](PACKAGING.md#桌面助手安装包)直接进入 [Async Agent](computer_use_agent/async_agent/README.md)。可选 DeepSeek Flash 和百炼 Qwen4 35B A3B 预设，或接入支持流式 Chat Completions 的自定义视觉模型。执行中可以补充指令，按 Esc 停止并关麦。安装包内置 SenseVoice Small，首次听写可离线加载，也可[指定本地目录](docs/realtime.md#本机听写模型)。**该模式使用全局键鼠，向所选服务发送桌面截图、无障碍信息和对话。** 请在可以监督的桌面试用。
 
 从源码运行桌面助手时，使用 `--extra desktop` 安装精简依赖，构建 SDK 后运行 `uv run --no-sync openjiuwen-cua --async-agent`。完整安装 `live` 后，`openjiuwen-cua` 默认沿用已有的传统 Agent 配置，无此配置时进入桌面助手。要使用 Responses 或 Realtime，请按下文启动 `--legacy`。
 
@@ -181,7 +181,7 @@ uv run --no-sync openjiuwen-cua --legacy
 
 正式版从「更多操作」查看「本机权限」，开发版直接点击权限状态。macOS 可打开授权引导并重新检查，普通模式听写只需麦克风权限。Windows 请允许桌面应用访问麦克风。文字输入无需语音授权。
 
-**macOS 和 Windows 听写模型。** 首次启动普通模式时，面板在后台自动下载并校验约 240 MB 的 SenseVoice Small，支持普通话和中英混说。下载期间可使用文字输入。离线环境可用 `openjiuwen-cua --import-voice DIR` [从本地目录导入](docs/realtime.md#本机听写模型)。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
+**macOS 和 Windows 听写模型。** 默认的 SenseVoice Small（约 240 MB）支持普通话和中英混说。也可使用通过试解码的自备 SenseVoice Small 模型。普通模式默认先检查用户缓存，再加载安装包内置模型。两者都不可用时，面板在后台下载并校验模型，期间可使用文字输入。在「更多操作 → 语音识别」中可[校验并使用本地目录或导入默认缓存](docs/realtime.md#本机听写模型)。也可配置 `asr.model_dir` 或运行 `openjiuwen-cua --import-voice DIR`。识别在本机 CPU 上运行，免密钥。开麦预热和任务模型请求可能计费。
 
 **多人选声（可选）。** 运行 `uv run --extra live openjiuwen-cua --prepare-speakers` 下载约 48 MB 的[选声模型](docs/realtime.md#普通模式多人选声)，重启普通模式面板后生效。无需预录声纹。轮流讲话时，每句可换人。两人同时说话时，面板尽量保留一句中正在说话的人，同时开口时优先选择较响的一人。只提交选中一路的文字，仍可能听错或选错。
 

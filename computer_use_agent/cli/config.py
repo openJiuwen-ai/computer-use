@@ -9,6 +9,8 @@ from pathlib import Path
 
 from .models import ModelCatalog, SelectionError
 
+ASR_MODEL_DIR_ENV = "JIUWEN_CUA_ASR_MODEL_DIR"
+
 
 class MissingModel(ValueError):
     """The configuration is readable, but no model has been selected."""
@@ -72,10 +74,32 @@ def serialize_document(path: Path, document: dict) -> str:
 
 
 def read(path: Path | None = None):
-    # Both agents use the root models. Desktop launch preferences are host-only.
+    # Host preferences must not change the default panel or enter model settings.
     value = _document(path)
     value.pop("async_agent", None)
+    value.pop("asr", None)
     return value
+
+
+def asr_model_dir(path: Path | None = None, *, document: dict | None = None) -> str | None:
+    """Resolve relative to the active configuration before launching the dictation worker."""
+    if document is None:
+        try:
+            document = _document(path)
+        except (OSError, TypeError, ValueError):
+            # A separate realtime profile remains usable even if the ordinary file cannot be read.
+            return ""
+    section = document.get("asr", {})
+    if isinstance(section, dict) and "model_dir" not in section:
+        return None
+    directory = section.get("model_dir") if isinstance(section, dict) else None
+    # An explicit but invalid setting must fail only in dictation, never select the download path.
+    if not isinstance(directory, str) or not directory.strip() or "\0" in directory:
+        return ""
+    try:
+        return str((path or config_path()).resolve().parent / Path(directory).expanduser())
+    except (OSError, RuntimeError, ValueError):
+        return ""
 
 
 def desktop_by_default():

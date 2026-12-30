@@ -185,6 +185,8 @@ class ModelStore:
             raise SelectionError("请检查配置文件的格式和读取权限。") from None
         self.desktop = desktop
         self._preferences = data.pop("async_agent", {})
+        self.asr_model_dir = config.asr_model_dir(self.path, document=data)
+        self._asr = {"asr": data.pop("asr")} if "asr" in data else {}
         if not isinstance(self._preferences, dict):
             raise SelectionError("请检查桌面助手的 async_agent 配置。")
         root = ModelCatalog.parse(data)
@@ -344,6 +346,29 @@ class ModelStore:
         self._write(entries, selected if self.catalog.default == key else self.catalog.default)
         self._forget(key, previous)
 
+    def set_asr_model_dir(self, directory: str | None):
+        """Edit only the host setting, without migrating a flat profile or saving inferred credentials."""
+        if directory == self.asr_model_dir:
+            # Reload sends the resolved path. Keep the original relative or home-relative spelling.
+            self.check_snapshot()
+            return
+        document = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+        previous = document.pop("asr", None)
+        section = dict(previous) if isinstance(previous, dict) else {}
+        if directory is None:
+            section.pop("model_dir", None)
+        else:
+            section["model_dir"] = directory
+        asr = {"asr": section} if section else {}
+        document.update(asr)
+        self._replace(document)
+        self._asr = asr
+        self.asr_model_dir = directory
+
+    def check_snapshot(self):
+        if _read_bytes(self.path) != self._snapshot:
+            raise SelectionError(_CHANGED)
+
     def _write(self, entries, default):
         preferences = self._preferences.copy()
         if self.desktop and self._full:
@@ -369,6 +394,13 @@ class ModelStore:
                 preferences.pop("default_model", None)
         if preferences:
             document["async_agent"] = preferences
+        document.update(self._asr)
+        self._replace(document)
+        self._preferences = preferences
+        self._full = catalog
+        self.catalog = self._visible_catalog()
+
+    def _replace(self, document):
         encoded = config.serialize_document(self.path, document).encode("utf-8")
         temporary = None
         try:
@@ -376,13 +408,9 @@ class ModelStore:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as output:
                 temporary = Path(output.name)
                 output.write(encoded)
-            if _read_bytes(self.path) != self._snapshot:
-                raise SelectionError(_CHANGED)
+            self.check_snapshot()
             temporary.replace(self.path)
             self._snapshot = encoded
-            self._preferences = preferences
-            self._full = catalog
-            self.catalog = self._visible_catalog()
         except OSError:
             raise SelectionError("无法写入模型配置，请检查目录权限和磁盘空间。") from None
         finally:

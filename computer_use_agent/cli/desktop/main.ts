@@ -1,5 +1,5 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, shell, Tray } from "electron";
 import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -177,9 +177,6 @@ function launch() {
   const receive = (frame: Frame) => bridge.native(frame);
   const helper = nativeIndex > 0 ? process.argv[nativeIndex + 1] : undefined;
   const voiceIndex = process.argv.indexOf("--voice-python");
-  const native = helper && mac && voiceIndex > 0
-    ? macVoicePort(process.argv[voiceIndex + 1], receive, (callback) => nativePort(helper, callback))
-    : helper && windows ? windowsVoicePort(helper, receive) : undefined;
   const bridge: Bridge = new Bridge(
     {
       view,
@@ -193,6 +190,20 @@ function launch() {
     realtime,
     windows,
   );
+  const native = helper && mac && voiceIndex > 0
+    ? macVoicePort(process.argv[voiceIndex + 1], receive, (callback) => nativePort(helper, callback), bridge.dictationEnv)
+    : helper && windows ? windowsVoicePort(helper, receive, bridge.dictationEnv) : undefined;
+  contents.ipc.handle("choose-voice-directory", async () => {
+    const prompt = "选择包含 model.int8.onnx（或 model.onnx）和 tokens.txt 的文件夹";
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: mac ? "选择 SenseVoice Small 模型目录" : prompt,
+      message: prompt,
+      properties: ["openDirectory", "showHiddenFiles"],
+    });
+    if (canceled || !filePaths.length) return;
+    bridge.pickedVoiceDirectory(filePaths[0]);
+    return filePaths[0];
+  });
   if (!realtime) native?.send({ action: "warm" });
   // On Windows Electron can expose an already-ended process.stdin even while the inherited pipe is live.
   const hostInput = windows ? new Socket({ fd: 0, readable: true, writable: false }) : process.stdin;
@@ -205,7 +216,7 @@ function launch() {
     } catch {
       return;
     }
-    // Only the Python host selects a local diagnostic file. Renderer commands never carry paths.
+    // Only the Python host selects the local diagnostic file.
     if (overlay && message?.type === "desktop_input") {
       owner(message);
     } else if (message?.type === "diagnostics" && typeof message.file === "string") {

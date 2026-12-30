@@ -4,6 +4,7 @@ import { LocalCapture } from "./local-capture";
 
 export type Frame = Record<string, unknown>;
 type Send = (msg: Frame) => void;
+const voiceDirectoryKey = "JIUWEN_CUA_ASR_MODEL_DIR";
 export interface Ports {
   host: Send;
   view: Send;
@@ -15,6 +16,10 @@ export interface Ports {
 
 // The Python host owns model selection. The window keeps one active task and one microphone session.
 export class Bridge {
+  // Shared only by this panel's local decoders. Each spawn takes a fresh snapshot.
+  readonly dictationEnv = { ...process.env };
+  private pickedDirectory?: string;
+  private voiceRequest?: { request: string; op: string };
   private generation?: string;
   private switching?: string;
   private revision = 0;
@@ -198,9 +203,57 @@ export class Bridge {
     }
   }
 
+  pickedVoiceDirectory(directory: string) {
+    this.pickedDirectory = directory;
+  }
+
+  private voiceCommand(msg: Frame) {
+    const { request, op, source, directory } = msg;
+    const reject = (text: string) => this.ports.view({ type: "voice_settings", request, op, success: false, text });
+    if (typeof request !== "string" || !request || typeof op !== "string" ||
+        !["status", "check", "save", "import"].includes(op)) return reject("语音设置请求无效。");
+    const change = op === "save" || op === "import";
+    if (this.switching || (change && (this.busy || this.capture || this.recordings.size)))
+      return reject("请等待任务结束并关麦。");
+    const frame: Frame = { action: "voice_settings", request, op };
+    if (op !== "status") {
+      if (source === "local") {
+        // Only the native picker and the saved configuration authorize local file access.
+        if (typeof directory !== "string" || !directory ||
+            (directory !== this.pickedDirectory && directory !== this.dictationEnv[voiceDirectoryKey]))
+          return reject("请先选择本地模型目录。");
+        frame.directory = directory;
+      } else if (source !== "default" || op === "import") return reject("请选择本地模型目录。");
+      frame.source = source;
+    }
+    if (Buffer.byteLength(JSON.stringify(frame)) > 65000) return reject("模型目录路径过长。");
+    this.voiceRequest = { request, op };
+    if (change) this.switching = request;
+    this.write(frame);
+  }
+
+  private voiceResult(msg: Frame) {
+    const pending = this.voiceRequest;
+    if (!pending || pending.request !== msg.request || pending.op !== msg.op || msg.generation !== this.generation) return;
+    this.voiceRequest = undefined;
+    const change = pending.op === "save" || pending.op === "import";
+    if (change) this.switching = undefined;
+    this.ports.view(msg);
+    if (!change || msg.success !== true) return;
+    if (msg.source === "local" && typeof msg.directory === "string") this.dictationEnv[voiceDirectoryKey] = msg.directory;
+    else delete this.dictationEnv[voiceDirectoryKey];
+    if (this.realtime) return;
+    this.downloading = false;
+    this.ports.native({ action: "unload" });
+    this.ports.view({ type: "voice_model", downloading: false, loading: true });
+    this.ports.native({ action: "warm" });
+  }
+
   command(msg: Frame) {
     const { action, request } = msg;
     switch (action) {
+      case "voice_settings":
+        return this.voiceCommand(msg);
       case "open_diagnostics":
       case "export_diagnostics":
         if (this.asyncAgent && !this.switching && !this.busy) this.write({ action });
@@ -384,7 +437,7 @@ export class Bridge {
       }
       return;
     }
-    if (msg.type === "unavailable" && this.downloading) {
+    if (msg.type === "unavailable" && !this.realtime) {
       this.downloading = false;
       this.ports.view({ type: "voice_model", downloading: false, error: "听写模型准备中断，请重新开麦。" });
     }
@@ -451,6 +504,7 @@ export class Bridge {
   private parts: string[] = [];
 
   host(msg: Frame) {
+    if (msg.type === "voice_settings") return this.voiceResult(msg);
     // Python sends one receipt contiguously. Delay rendering until its final fragment.
     if (msg.type === "trace" && this.dev && typeof msg.text === "string") {
       if (msg.more) {
