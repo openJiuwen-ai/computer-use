@@ -2,6 +2,9 @@
 
 """Shared unit test fixtures."""
 
+import tarfile
+from functools import partial
+from importlib import import_module
 from importlib.util import find_spec
 
 import pytest
@@ -38,3 +41,14 @@ def sensevoice_probe(monkeypatch):
 
     monkeypatch.setattr(model, "_probe_sensevoice", probe)
     return probe
+
+
+@pytest.fixture
+def voice_archive(monkeypatch):
+    """Keep archive extraction and path checks active on Python builds without bz2."""
+    try:
+        import_module("bz2")
+    except ImportError:
+        # Use plain tar for both writing and reading this fixture only.
+        monkeypatch.setattr(tarfile.TarFile, "bz2open", tarfile.TarFile.taropen)
+    return partial(tarfile.open, mode="w:bz2")

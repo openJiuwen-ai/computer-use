@@ -34,17 +34,17 @@ def _response(data):
     return response
 
 
-def _archive(source, monkeypatch):
+def _archive(source, monkeypatch, voice_archive):
     data = io.BytesIO()
-    with tarfile.open(mode="w:bz2", fileobj=data) as bundle:
+    with voice_archive(fileobj=data) as bundle:
         bundle.add(source, arcname=model.SENSEVOICE_NAME)
     payload = data.getvalue()
     monkeypatch.setattr(model, "SENSEVOICE_SHA256", hashlib.sha256(payload).hexdigest())
     monkeypatch.setattr(model.urllib.request, "urlopen", lambda url, **kwargs: _response(payload))
 
 
-def test_killed_archive_worker_cannot_truncate_newly_imported_model(source, monkeypatch):
-    _archive(source, monkeypatch)
+def test_killed_archive_worker_cannot_truncate_newly_imported_model(source, monkeypatch, voice_archive):
+    _archive(source, monkeypatch, voice_archive)
     root = model.imported_sensevoice_dir()
 
     def interrupted(archive, destination):
@@ -60,13 +60,28 @@ def test_killed_archive_worker_cannot_truncate_newly_imported_model(source, monk
     assert model._installed(root)
 
 
-def test_verified_archive_publishes_only_required_files_without_extra_copy(source, monkeypatch):
+def test_verified_archive_publishes_only_required_files_without_extra_copy(source, monkeypatch, voice_archive):
     (source / "notes.txt").write_bytes(b"unrelated")
-    _archive(source, monkeypatch)
+    _archive(source, monkeypatch, voice_archive)
     monkeypatch.setattr(model.shutil, "copyfile", Mock(side_effect=AssertionError("unexpected extra copy")))
     weights, tokens = model.ensure_sensevoice()
     assert model._installed(weights.parent)
     assert set(weights.parent.iterdir()) == {weights, tokens}
+
+
+def test_missing_bz2_downloads_the_model_and_tokens_individually(source, monkeypatch):
+    payload = b"release archive"
+    monkeypatch.setattr(model, "SENSEVOICE_SHA256", hashlib.sha256(payload).hexdigest())
+    fetch = Mock(side_effect=[_response(payload), _response(b"model.int8.onnx"), _response(b"tokens.txt")])
+    monkeypatch.setattr(model.urllib.request, "urlopen", fetch)
+    open_archive = Mock(side_effect=tarfile.CompressionError("bz2 module is not available"))
+    monkeypatch.setattr(tarfile, "open", open_archive)
+
+    weights, tokens = model.ensure_sensevoice()
+
+    open_archive.assert_called_once()
+    assert [call.args[0] for call in fetch.call_args_list] == [model.SENSEVOICE_URL, "model.int8.onnx", "tokens.txt"]
+    assert (weights.read_bytes(), tokens.read_bytes()) == (b"model.int8.onnx", b"tokens.txt")
 
 
 def test_incomplete_fallback_cannot_publish_any_unverified_set(source, monkeypatch):
