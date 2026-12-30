@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+from dataclasses import replace
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
@@ -85,6 +86,10 @@ class AsyncAgent:
         self._session = None
         self.files = ScreenFiles(self._provider, api_key)
         self.reset()
+
+    def set_reasoning(self, *, high: bool, fast: bool) -> None:
+        """Change effort for subsequent turns without rebuilding the journal or the device."""
+        self._provider = replace(self._provider, reasoning_modes=(high, fast))
 
     def reset(self) -> None:
         """Start a new conversation without deleting any previous archives."""

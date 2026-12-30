@@ -3,6 +3,9 @@
 AppId=com.openjiuwen.cua.desktop
 AppName=openJiuwen CUA
 AppVersion={#ReleaseVersion}
+VersionInfoVersion={#FileVersion}
+VersionInfoProductTextVersion={#ReleaseVersion}
+VersionInfoTextVersion={#ReleaseVersion}
 AppPublisher=openJiuwen
 DefaultDirName={localappdata}\Programs\openJiuwen CUA
 PrivilegesRequired=lowest

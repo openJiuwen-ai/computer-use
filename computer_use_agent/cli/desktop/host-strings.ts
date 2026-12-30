@@ -1,6 +1,7 @@
 // Only match controlled host messages. Leave user input, transcripts, and model output unchanged.
 const hostEnglish: Record<string, string> = {
   // Session, desktop access, diagnostics, and panel controls
+  "桌面助手仅支持 Chat Completions 和 Responses 协议。": "The desktop app supports Chat Completions and Responses only.",
   "后台操作仅支持 Chat Completions 和 Responses 协议，请切换模型。": "Background control requires Chat Completions or Responses. Choose a compatible model.",
   "后台操作 · 禁止全局键鼠": "Background control · Global input off",
   "桌面助手 · 全局键鼠开启": "Desktop assistant · Global input on",

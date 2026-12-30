@@ -12,8 +12,6 @@ const modelSetup = {
 
 const modelPresets: Record<string, [string, string]> = {
   custom: ["", ""],
-  anthropic: ["https://api.anthropic.com", "claude-sonnet-4-5"],
-  gemini: ["https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"],
   ark: ["https://ark.cn-beijing.volces.com/api/v3", ""],
   openrouter: ["https://openrouter.ai/api/v1", ""],
   openai: ["https://api.openai.com/v1", "gpt-4o-mini"],
@@ -22,7 +20,7 @@ const modelPresets: Record<string, [string, string]> = {
 };
 
 const protocols: Record<string, string> = {
-  chat_completions: "Chat Completions", responses: "Responses", anthropic: "Messages", gemini: "Gemini", realtime: "Realtime",
+  chat_completions: "Chat Completions", responses: "Responses", realtime: "Realtime",
 };
 
 function capabilityText(caps?: PanelEvent) {
@@ -192,7 +190,7 @@ function openModelForm(choice?: ModelChoice) {
   protocol.disabled = settings.chatOnly;
   for (const option of protocol.options) {
     option.hidden = settings.chatOnly ? option.value !== "chat_completions" :
-      settings.asyncAgent ? option.value === "realtime" : ["auto", "anthropic", "gemini"].includes(option.value);
+      settings.asyncAgent ? option.value === "realtime" : option.value === "auto";
   }
   protocol.value = settings.chatOnly ? "chat_completions" : choice?.protocol || (settings.asyncAgent ? "auto" : "chat_completions");
   modelSelect("region").value = choice?.region || "cn-beijing";

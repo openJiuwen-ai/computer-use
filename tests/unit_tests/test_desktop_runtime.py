@@ -81,3 +81,29 @@ def test_installers_include_the_agent_and_check_the_bundled_interpreter(monkeypa
         arch = "aarch64" if platform == "arm64" else "x86_64"
         assert command[command.index("--python-platform") + 1] == f"{arch}-apple-darwin"
     assert any(cmd[:3] == [str(binary), "-I", "-B"] for cmd, _ in calls)
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("0.2.0", "0.2.0.0"),
+        ("0.2.0b1", "0.2.0.1"),
+        ("0.2.0rc12", "0.2.0.12"),
+        ("0.2.0b1.post2", "0.2.0.2"),
+        ("1.0.0.dev3", "1.0.0.3"),
+    ],
+)
+def test_windows_file_version(monkeypatch, version, expected):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import desktop_windows
+
+    assert desktop_windows.file_version(version) == expected
+
+
+@pytest.mark.parametrize("version", ["0.2.0build", "0.2.0rc65536", "65536.0.0"])
+def test_windows_file_version_rejects_invalid_components(monkeypatch, version):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import desktop_windows
+
+    with pytest.raises(ValueError, match="Windows"):
+        desktop_windows.file_version(version)

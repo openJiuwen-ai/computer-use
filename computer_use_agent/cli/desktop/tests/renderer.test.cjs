@@ -52,7 +52,7 @@ test("desktop assistant keeps diagnostics reachable alongside native menus in bo
       assert.deepEqual(actions(popup()), dev ? [] : ["new", "settings", "diagnostics", "fold", "close"]);
       if (!dev) {
         ui.menu = "settings";
-        assert.deepEqual(actions(popup()), ["back", "model", "voiceSettings", "perms", "prefs", "appearance", "language", "about"]);
+        assert.deepEqual(actions(popup()), ["back", "model", "reasoning", "voiceSettings", "perms", "prefs", "appearance", "language", "about"]);
         assert.match(popup(), /data-act="voiceSettings"[^>]*>[^]*?语音识别<span class="grow"><\/span><span class="shortcut">›<\/span>/);
       }
       if (dev) assert.deepEqual(actions(environment()), ["model", "voiceSettings", "diagnostics", "perms"]);
@@ -356,7 +356,9 @@ test("desktop pickers show choices without technical summaries or idle instructi
     assert.doesNotMatch(popup(), /class="note"|Chat Completions/);
     ui.menu = "execution";
     assert.deepEqual(actions(popup()), ["back", "run-foreground", "run-background"]);
-    assert.doesNotMatch(popup(), /class="note"|<small>/);
+    assert.match(popup(), language === "en" ? /Responds in real time/ : /实时响应你的指令/);
+    assert.match(popup(), language === "en" ? /Works independently/ : /尽可能在后台独立执行/);
+    assert.match(popup(), /data-act="run-background"[^>]*class="option execution-choice on"|class="option execution-choice on"[^>]*data-act="run-background"/);
     assert.equal(capabilityText(capabilities), "");
     assert.match(capabilityText({ ...capabilities, vision: "unsupported" }), /截图|screenshot/i);
     assert.match(capabilityText({ ...capabilities, images: "inline" }), /慢|slow/i);
@@ -1204,6 +1206,7 @@ test("release shows the submitted task and current step while keeping drafts and
 test("the desktop agent shows replies and allows a typed supplement alongside Stop", () => {
   const ui = panel(false, true);
   ui.configure({
+    executionMode: "foreground",
     type: "status", asyncAgent: true, configured: true, modelId: "deepseek",
     models: [{id: "deepseek", model: "deepseek-flash", mode: "normal"}],
   });
@@ -1221,7 +1224,7 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.releaseTask(), /data-act="copy"/);
 });
 
-test("background shows the current operation through verification without leaking other messages", () => {
+test("background holds the tool title until another call, stop or completion", () => {
   for (const windows of [false, true]) {
     const p = panel(false, true, windows);
     p.configure({ type: "status", asyncAgent: true, configured: true, executionMode: "background" });
@@ -1232,20 +1235,41 @@ test("background shows the current operation through verification without leakin
       return p.activityLabel(task);
     };
     assert.equal(step("waiting", "private"), "等待响应");
+    assert.equal(step(undefined, "正在处理…"), "正在处理…");
     assert.equal(step("acting", "打开备忘录"), "打开备忘录");
-    assert.equal(step("checking", "正在核对操作结果…"), "核对中 · 打开备忘录");
+    assert.equal(step("checking", "正在核对操作结果…"), "打开备忘录");
+    task.receive({type:"trace", kind:"call", text:"private"});
+    task.receive({type:"status", busy:true, text:"private"});
+    assert.equal(p.activityLabel(task), "打开备忘录");
     p.ui.folded = true;
     assert.equal(step("acting", "查看 <计划>"), "查看 <计划>");
     assert.doesNotMatch(p.releaseTask(), /<计划>/);
-    assert.equal(step("acting", "  "), "操作中");
-    assert.equal(step("acting", "正在操作…"), "操作中");
-    assert.equal(step("checking"), "核对中");
+    assert.equal(step("acting", "正在操作…"), "正在操作…");
+    assert.equal(step("checking", "正在核对操作结果…"), "正在核对操作结果…");
     assert.equal(step("acting", "检查日期"), "检查日期");
-    assert.equal(step("updated"), "已收到补充");
-    assert.equal(step("checking"), "核对中");
-    assert.equal(step("thinking", "private"), "思考中");
+    assert.equal(step(undefined, "画面已更新，正在核对…"), "检查日期");
+    assert.equal(step("updated", "已收到补充"), "检查日期");
+    assert.equal(step("checking", "正在核对操作结果…"), "检查日期");
+    assert.equal(step(undefined, "继续检查"), "检查日期");
+    assert.equal(step("thinking", "private"), "检查日期");
+    for (const event of [
+      { type: "replanning" }, { type: "resumed" }, { type: "speech", accepted: true },
+      { type: "answer_delta", text: "回复" },
+    ]) {
+      task.receive(event);
+      assert.equal(p.activityLabel(task), "检查日期");
+    }
+    p.ui.editing = true;
+    assert.equal(p.activityLabel(task), "检查日期");
+    p.ui.editing = false;
     task.receive({ type: "stopping" });
     assert.equal(p.activityLabel(task), "正在停止");
+    assert.equal(task.stepTitle, "");
+    assert.equal(step("waiting", "private"), "等待响应");
+    assert.equal(step("acting", "读取日程"), "读取日程");
+    task.receive({type:"status", busy:false, outcome:"answered", text:"完成"});
+    assert.equal(task.stepTitle, "");
+    assert.equal(step(undefined, "正在处理…"), "正在处理…");
   }
 });
 
@@ -1362,4 +1386,18 @@ test("an idle desktop can switch execution scope without losing a language or re
   p.ui.menu="diagnostics";
   assert.match(p.popup(), /Export/);
   assert.doesNotMatch(p.popup(), /导出/);
+});
+
+test("desktop exposes only deep thinking and quick actions on both platforms", () => {
+  for (const windows of [true, false]) {
+    const {configure, ui, popup} = panel(false, true, windows);
+    configure({type:"status", asyncAgent:true, configured:true});
+    ui.menu="reasoning";
+    assert.deepEqual(actions(popup()), ["back", "effort-high", "effort-fast"]);
+    assert.match(popup(), /effort-high" role="switch" aria-checked="true"/);
+    assert.match(popup(), /effort-fast" role="switch" aria-checked="false"/);
+    configure({type:"status", asyncAgent:true, reasoning:{high:false,fast:true}});
+    assert.match(popup(), /effort-high" role="switch" aria-checked="false"/);
+    assert.match(popup(), /effort-fast" role="switch" aria-checked="true"/);
+  }
 });
