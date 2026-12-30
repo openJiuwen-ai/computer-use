@@ -27,7 +27,7 @@ from computer_use_agent.cli import config as cli_config
 from computer_use_agent.cli.config import MissingModel, build, load, read
 from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
-from computer_use_agent.cli.panel_session import _UNCONFIRMED, Session
+from computer_use_agent.cli.panel_session import _STOPPED, _UNCONFIRMED, Session
 
 _SPEECH = """Speech: each numbered utterance replaces earlier versions of that utterance only.
 Even 终稿 can contain homophones, misspellings, omissions or misplaced sentence breaks.
@@ -237,12 +237,7 @@ async def _ordinary(settings, send, *, dev=False, command_only=True, background=
             raise
         raise SelectionError("无法初始化模型，请检查服务地址、模型名、协议和 API Key。") from None
     extra = {}
-    if background:
-        extra["output_instructions"] = (
-            _SPEECH + '\nFor this background panel, prefer app.read(window=w, view="both") for window observations '
-            "over the tree-only default above. Use directed App and Element operations. Preserve the user's focus."
-        )
-    elif command_only:
+    if command_only:
         extra["output_instructions"] = _SPEECH if dev else _COMMANDS
     trace = None
     if (dev or background) and not getattr(config, "browser", False):
@@ -267,24 +262,27 @@ async def _ordinary(settings, send, *, dev=False, command_only=True, background=
             event = {"type": "status", "id": str(session.revision), "busy": busy, "text": text}
             if step:
                 event["step"] = True
-            if compact and not busy and not session.unconfirmed:
+                if background and session.phase:
+                    event["phase"] = session.phase
+            if background and not busy and text == _STOPPED:
+                event["outcome"] = "stopped"
+            elif compact and not busy and not session.unconfirmed:
                 event.update(_command_result(text))
             elif not busy and session.unconfirmed:
                 event["outcome"] = "unverified"
             send(event)
 
-        if background:
-            session = BackgroundSession(agent, send, settings, trace)
-        else:
-            session = Session(
-                agent,
-                publish,
-                report=send,
-                trace=trace,
-                stream_text=dev or not command_only,
-                require_completion=compact,
-            )
-        if not background and command_only and callable(getattr(model, "stream", None)):
+        session_type = BackgroundSession if background else Session
+        session = session_type(
+            agent,
+            publish,
+            report=send,
+            trace=trace,
+            stream_text=dev or not command_only,
+            require_completion=compact,
+            **({"settings": settings, "model": model} if background else {}),
+        )
+        if command_only and callable(getattr(model, "stream", None)):
             from .voice_cache import Warmup, supported
 
             prompt = getattr(agent, "desktop_prompt", None)
@@ -419,8 +417,8 @@ async def _model_action(store, event, selected, active, send):
                 await asyncio.to_thread(store.set_default, key)
                 text = "已设为默认模型，下次启动时生效。"
             result.update(store.panel(selected))
-            if store.desktop and getattr(active, "execution_mode", None) == "background":
-                result.update(executionMode="background", globalInput=False)
+            if store.desktop and active and getattr(active, "execution_mode", None) != "background":
+                result.update(executionMode="foreground", globalInput=True)
     except SelectionError as error:
         send(dict(result, success=False, text=str(error)))
     else:
@@ -448,7 +446,7 @@ def _selection(event, selected, modes, catalog):
 def _ordinary_startup_fields(source, selected, value):
     fields = source.panel(selected) if source else {}
     if fields.get("asyncAgent"):
-        fields["executionMode"] = "foreground"
+        return fields
     if value:
         if not value.get("mcp"):
             fields["globalInput"] = value.get("allow_global_input", True)
@@ -484,8 +482,8 @@ async def serve(
         selected = "normal" if normal else "realtime"
 
     active = standby = None
-    execution = "foreground"
     desktop = bool(store and store.desktop)
+    execution = "background" if desktop else "foreground"
     ordinary_settings = None
     common = store.common if store else catalog.common if catalog else {}
 
@@ -510,6 +508,8 @@ async def serve(
                 else:
                     context = normal(publish, value=value, diagnostics=diagnostics)
                 panel = await stack.enter_async_context(context)
+                if hasattr(panel, "set_reasoning"):
+                    panel.set_reasoning(store.reasoning)
                 return panel
             if normal is None:
                 # A legacy realtime launch resolves ordinary settings on entry, not on conversation reset.
@@ -606,6 +606,25 @@ async def serve(
                     voice_settings = VoiceSettings(store)
                 send(await asyncio.to_thread(voice_settings.handle, event))
                 continue
+            if desktop and action == "set_reasoning":
+                reason = ""
+                try:
+                    if active and active.busy:
+                        raise SelectionError("请等待当前任务和语音处理结束。")
+                    store.set_reasoning(event.get("stage"), event.get("enabled"))
+                    for panel in (active, standby[0] if standby else None):
+                        if panel and hasattr(panel, "set_reasoning"):
+                            panel.set_reasoning(store.reasoning)
+                except SelectionError as error:
+                    reason = str(error)
+                send({
+                    "type": "reasoning",
+                    "request": event.get("request"),
+                    "success": not reason,
+                    "reasoning": store.reasoning,
+                    "text": reason,
+                })
+                continue
             if desktop and action == "model_capabilities":
                 from .model_store import inspect_profile
 
@@ -628,7 +647,8 @@ async def serve(
                 if not isinstance(event.get("request"), str) or target not in ("background", "foreground"):
                     reason = "请选择前台或后台操作。"
                 elif not configured:
-                    reason = startup_error or "请先配置模型。"
+                    # Remember the user's choice before the first connection is saved.
+                    execution = target
                 elif active.busy:
                     reason = "请等待当前任务和语音处理结束。"
                 elif target != execution:
@@ -649,7 +669,7 @@ async def serve(
                         "success": not reason,
                         "asyncAgent": True,
                         "executionMode": execution,
-                        "globalInput": execution == "foreground",
+                        "globalInput": configured and execution == "foreground",
                         "conversation": fields.get("conversation"),
                         "diagnostics": getattr(active, "diagnostics", False),
                         "text": reason,
@@ -905,7 +925,7 @@ def main(argv=None):
         allow_abbrev=False,
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面助手，启用全局键鼠及无障碍树和截图")
+    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面悬浮窗，默认后台操作，可切换至前台操作")
     mode.add_argument("--legacy", action="store_true", help="使用原版 ComputerUseAgent 悬浮窗")
     parser.add_argument(
         "--realtime",

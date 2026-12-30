@@ -278,6 +278,7 @@ function act(action: string) {
     return render();
   }
   switch (action) {
+    case "reasoning":
     case "language":
     case "execution":
     case "details":
@@ -295,7 +296,7 @@ function act(action: string) {
       break;
     case "back":
       if (previous === "details") ui.menu = "diagnostics";
-      else if (livePanel() && ["language", "appearance", "about", "perms", "prefs"].includes(previous)) ui.menu = "settings";
+      else if (livePanel() && ["reasoning", "language", "appearance", "about", "perms", "prefs"].includes(previous)) ui.menu = "settings";
       else if (livePanel() && ["settings", "diagnostics"].includes(previous)) ui.menu = "commands";
       break;
     case "collapseReply":
@@ -362,6 +363,14 @@ function act(action: string) {
       bridge.send({ action });
       break;
     default:
+      if (action === "effort-high" || action === "effort-fast") {
+        ui.menu = "reasoning";
+        if (settings.asyncAgent && !sessionRestriction() && !settings.switching) {
+          const stage = action === "effort-high" ? "high" : "fast";
+          settings.switching = crypto.randomUUID();
+          bridge.send({action:"set_reasoning", request:settings.switching, stage, enabled:!settings.reasoning[stage]});
+        }
+      }
       if (action.startsWith("run-") && !sessionRestriction() && !settings.switching) {
         const executionMode = action.slice(4);
         if (settings.execution !== executionMode) {
@@ -502,6 +511,12 @@ function receive(message: PanelEvent) {
       element("capabilityHint").textContent = capabilityText(message.capabilities as PanelEvent);
       fitWindow();
       return;
+    case "reasoning":
+      if (!settings.switching || message.request !== settings.switching) return;
+      settings.switching = "";
+      if (message.success) readReasoning(message.reasoning);
+      else tell(hostText(message.text) || t("未能保存模型"));
+      break;
     case "log_result":
       settings.logPending = "";
       if (message.stats) settings.logStats = message.stats as PanelEvent;
@@ -516,11 +531,15 @@ function receive(message: PanelEvent) {
       modelResult(message);
       break;
     case "started": {
-      const started = livePanel() && activeTask?.running ? activeTask.start : undefined;
+      // A typed supplement gets a new message id while the current tool is still running.
+      const previous = livePanel() && activeTask?.running ? activeTask : undefined;
       clearTask();
       ui.menu = "";
       activeTask = new PanelTask(asText(message.id), message);
-      if (started !== undefined) activeTask.start = started;
+      if (previous) {
+        activeTask.start = previous.start;
+        activeTask.stepTitle = previous.stepTitle;
+      }
       if (message.kind === "text") {
         if (submitted === editor.value) editor.value = "";
         submitted = "";

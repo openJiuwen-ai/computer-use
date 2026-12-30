@@ -25,6 +25,7 @@ from .panel_input import SpeechInput
 from .panel_session import _STOPPED, _UNCONFIRMED
 
 _SLOW_SECONDS = 3.0
+_DEFAULT_REASONING = {"high": True, "fast": False}
 
 
 async def manage_logs(send, op, folder=None):
@@ -143,6 +144,12 @@ class AsyncModels(ModelStore):
 
     def __init__(self):
         super().__init__(config.config_path(), None, desktop=True)
+        saved = self._preferences.get("reasoning", {})
+        self.reasoning = _DEFAULT_REASONING.copy()
+        if isinstance(saved, dict):
+            for stage in self.reasoning:
+                if isinstance(saved.get(stage), bool):
+                    self.reasoning[stage] = saved[stage]
         limit = self._preferences.get("compact_wait_tokens", DEFAULT_COMPACT_WAIT_TOKENS)
         if not valid_wait_tokens(limit):
             warnings.warn(
@@ -150,6 +157,18 @@ class AsyncModels(ModelStore):
             )
             limit = DEFAULT_COMPACT_WAIT_TOKENS
         self.compact_wait_tokens = limit
+
+    def panel(self, selected):
+        return dict(super().panel(selected), reasoning=self.reasoning.copy())
+
+    def set_reasoning(self, stage, enabled):
+        if not isinstance(stage, str) or stage not in self.reasoning or not isinstance(enabled, bool):
+            raise SelectionError("请选择有效的推理设置。")
+        values = {**self.reasoning, stage: enabled}
+        document = self._snapshot_document()
+        document.setdefault("async_agent", {})["reasoning"] = values
+        self._replace(document)
+        self._preferences["reasoning"] = self.reasoning = values
 
     @staticmethod
     def connection(value):
@@ -233,6 +252,10 @@ class AsyncSession:
                 archive_factory=self.activity.archive,
                 **({"runtime_factory": self.input_owner.runtime} if self.input_owner else {}),
             )
+
+    def set_reasoning(self, values):
+        if self.agent:
+            self.agent.set_reasoning(high=values["high"], fast=values["fast"])
 
     async def activity_logs(self, op):
         await self.activity.flush()

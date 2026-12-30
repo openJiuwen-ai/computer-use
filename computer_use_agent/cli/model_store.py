@@ -98,11 +98,11 @@ def _flat_model(settings):
     return entry
 
 
-def _read_bytes(path):
+def _read_bytes(path) -> bytes | None:
     try:
         return path.read_bytes()
     except FileNotFoundError:
-        return b""
+        return None
 
 
 def _realtime_entry(event, previous, model, address):
@@ -177,9 +177,12 @@ def _desktop_spec(address, model, protocol):
     from computer_use_agent.async_agent.common import resolve_provider
 
     try:
-        return resolve_provider("custom", base_url=address, model=model, protocol=protocol)
+        spec = resolve_provider("custom", base_url=address, model=model, protocol=protocol)
     except ValueError as error:
         raise SelectionError(str(error)) from None
+    if spec.protocol not in ("chat_completions", "responses"):
+        raise SelectionError("桌面助手仅支持 Chat Completions 和 Responses 协议。")
+    return spec
 
 
 def inspect_profile(event):
@@ -191,7 +194,16 @@ def inspect_profile(event):
 
 def _available(catalog, key):
     protocol = catalog.protocol(key)
-    return protocol == "chat_completions" or (protocol != "realtime" and bool(_endpoint(catalog.entries[key])))
+    if protocol not in ("chat_completions", "responses"):
+        return False
+    entry = catalog.entries[key]
+    address = _endpoint(entry)
+    if address and "protocol" not in entry:
+        try:
+            _desktop_spec(address, entry["model"], _client(entry).get("api_mode"))
+        except SelectionError:
+            return False
+    return protocol == "chat_completions" or bool(address)
 
 
 class ModelStore:
@@ -201,7 +213,7 @@ class ModelStore:
         try:
             self.path = path.resolve()
             self._snapshot = _read_bytes(self.path)
-            data = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+            data = self._snapshot_document()
         except (OSError, TypeError, ValueError):
             raise SelectionError("请检查配置文件的格式和读取权限。") from None
         self.desktop = desktop
@@ -258,7 +270,7 @@ class ModelStore:
     def panel(self, selected):
         fields = {"manageModels": True}
         if self.desktop:
-            fields.update(asyncAgent=True, chatOnly=False, globalInput=True)
+            fields.update(asyncAgent=True, chatOnly=False, executionMode="background", globalInput=False)
         if not self.catalog:
             return dict(fields, defaultModel="", modelId="", models=[])
         result = self.catalog.panel(selected)
@@ -286,7 +298,7 @@ class ModelStore:
         key = event.get("modelId", "")
         previous = self._existing(key) if key != "" else {}
         protocol = event.get("protocol")
-        allowed = ("auto", "chat_completions", "responses", "anthropic", "gemini") if self.desktop else (
+        allowed = ("auto", "chat_completions", "responses") if self.desktop else (
             "chat_completions", "responses", "realtime",
         )
         if protocol not in allowed:
@@ -303,8 +315,6 @@ class ModelStore:
         else:
             if self.desktop:
                 protocol = _desktop_spec(address, model, protocol).protocol
-                if address.endswith(":streamGenerateContent?alt=sse"):
-                    address = address.removesuffix("?alt=sse")
             entry = {"protocol": protocol, "model": model, "api_base": _base_url(address)}
         if label:
             entry["label"] = label
@@ -381,7 +391,7 @@ class ModelStore:
             # Reload sends the resolved path. Keep the original relative or home-relative spelling.
             self.check_snapshot()
             return
-        document = config.parse_document(self.path, self._snapshot.decode("utf-8"))
+        document = self._snapshot_document()
         previous = document.pop("asr", None)
         section = dict(previous) if isinstance(previous, dict) else {}
         if directory is None:
@@ -393,6 +403,12 @@ class ModelStore:
         self._replace(document)
         self._asr = asr
         self.asr_model_dir = directory
+
+    def _snapshot_document(self):
+        # Only a missing file starts a new profile. An empty file must still pass format validation.
+        if self._snapshot is None:
+            return {}
+        return config.parse_document(self.path, self._snapshot.decode("utf-8"))
 
     def check_snapshot(self):
         if _read_bytes(self.path) != self._snapshot:

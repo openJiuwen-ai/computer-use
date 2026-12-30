@@ -269,6 +269,15 @@ export class Bridge {
       case "open_permission_guide":
         this.ports.host({ action, request });
         break;
+      case "set_reasoning":
+        if (!this.asyncAgent || this.busy || this.capture || this.recordings.size || this.switching ||
+            typeof request !== "string" || !["high", "fast"].includes(String(msg.stage)) || typeof msg.enabled !== "boolean") {
+          this.ports.view({ type: "reasoning", request, success: false, text: "请等待任务结束并关麦。" });
+          return;
+        }
+        this.switching = request;
+        this.write({action, request, stage:msg.stage, enabled:msg.enabled});
+        break;
       case "switch_execution":
         if (!this.asyncAgent || this.busy || this.capture || this.recordings.size || this.switching ||
             typeof request !== "string" || !["foreground", "background"].includes(String(msg.executionMode))) {
@@ -541,7 +550,7 @@ export class Bridge {
       }
       return this.ports.view(msg);
     }
-    if (msg.type === "model_result") {
+    if (msg.type === "model_result" || msg.type === "reasoning") {
       if (!this.switching || msg.request !== this.switching || msg.generation !== this.generation) return;
       this.switching = undefined;
       return this.ports.view(msg);

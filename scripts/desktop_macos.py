@@ -5,6 +5,7 @@ import argparse
 import logging
 import os
 import plistlib
+import re
 import runpy
 import shutil
 import subprocess
@@ -110,7 +111,8 @@ def launcher(app, arch, version):
         "CFBundleIconFile": "JiuwenCUA.icns",
         "CFBundlePackageType": "APPL",
         "CFBundleVersion": version,
-        "CFBundleShortVersionString": version,
+        "CFBundleShortVersionString": re.sub(r"b[0-9]+$", "", version),
+        "CFBundleGetInfoString": re.sub(r"b(?=[0-9]+$)", " Beta ", version),
         "LSMinimumSystemVersion": "14.0",
         "LSUIElement": True,
         "NSMicrophoneUsageDescription": "Use the microphone for local dictation.",
@@ -169,7 +171,8 @@ def main():
         parser.error("Set CUA_MACOS_SIGN_IDENTITY to a Developer ID Application identity.")
     version = args.wheel.name.split("-")[1].split("+")[0]
     args.output.mkdir(parents=True, exist_ok=True)
-    image = args.output.resolve() / f"openJiuwen-CUA-{version}-macOS-{args.arch}.dmg"
+    label = re.sub(r"b(?=[0-9]+$)", "-beta.", version)
+    image = args.output.resolve() / f"openJiuwen-CUA-{label}-macOS-{args.arch}.dmg"
     if image.exists():
         parser.error(f"Will not overwrite {image}")
     with tempfile.TemporaryDirectory(dir=args.output.resolve()) as temp:

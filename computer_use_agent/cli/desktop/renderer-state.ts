@@ -30,6 +30,7 @@ interface ModelChoice {
   baseUrl?: string;
   hasKey?: boolean;
   editable?: boolean;
+  capabilities?: PanelEvent;
 }
 interface ToolCall {
   id: string;
@@ -63,7 +64,8 @@ const settings = {
   incompleteLog: false,
   catalog: false,
   manageModels: false,
-  execution: "foreground",
+  execution: "background",
+  reasoning: { high: true, fast: false },
   logStats: {} as PanelEvent,
   logPending: "",
   chatOnly: false,
@@ -105,9 +107,15 @@ const isRealtime = () => settings.current.mode === "realtime";
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
 
+function readReasoning(value: unknown) {
+  const modes = value as PanelEvent | undefined;
+  settings.reasoning = { high: modes?.high !== false, fast: modes?.fast === true };
+}
+
 function configure(event: PanelEvent) {
+  readReasoning(event.reasoning);
   settings.asyncAgent = event.asyncAgent === true;
-  settings.execution = event.executionMode === "background" ? "background" : "foreground";
+  settings.execution = settings.asyncAgent && event.executionMode !== "foreground" ? "background" : "foreground";
   settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
   settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");
@@ -346,6 +354,7 @@ class PanelTask {
     const type = message.type;
     if (livePanel() && type === "stopping") {
       this.stopping = true;
+      this.stepTitle = "";
       this.progress = t("正在停止");
       return;
     }
@@ -377,11 +386,11 @@ class PanelTask {
     if (resumed || type === "replanning" || (type === "status" && message.busy)) {
       // A queued turn can start without a terminal status for the stopped turn.
       if (this.stopping && message.outcome === "stopped") return;
-      if (this.stopping) this.progress = this.stepTitle = "";
+      if (this.stopping) this.progress = "";
       this.stopping = false;
       if (livePanel()) this.partial = "";
       if (!this.running || type === "replanning") {
-        this.partial = this.progress = this.stepTitle = "";
+        this.partial = this.progress = "";
         this.calls = undefined;
       }
       this.end = undefined;
@@ -412,11 +421,13 @@ class PanelTask {
     if (dev && type === "text") this.partial += asText(message.text);
     if (type === "status" && message.busy && (dev || message.step === true)) {
       const phase = asText(message.phase);
-      const step = livePanel() ? phases.get(phase) : asText(message.text);
-      // A quick tool result can arrive before the next paint. Keep its title through verification.
-      if (livePanel() && settings.execution === "background" && phase !== "checking") {
-        const title = phase === "acting" ? asText(message.text).trim() : "";
-        this.stepTitle = title === "正在操作…" ? "" : title;
+      const background = livePanel() && settings.execution === "background";
+      const native = background && (!phase || phase === "acting" || phase === "checking");
+      const text = asText(message.text);
+      const step = !livePanel() || (native && text) ? text : phases.get(phase);
+      // Only a new tool call replaces the title. Untitled calls return to ordinary status text.
+      if (background && phase === "acting") {
+        this.stepTitle = text === "正在操作…" ? "" : text.trim();
       }
       if (step) this.progress = step;
     }
@@ -429,6 +440,7 @@ class PanelTask {
       (type === "status" && message.busy === false)
     ) {
       this.end ??= performance.now();
+      this.stepTitle = "";
       for (const step of this.timings) {
         if (step.end === undefined) step.interrupted = true;
       }

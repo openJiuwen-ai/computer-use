@@ -5,6 +5,12 @@ const englishUI: Record<string, string> = {
   "展开悬浮窗": "Expand panel",
   "收为状态条": "Collapse to status bar",
   "更多操作": "More",
+  "推理强度": "Reasoning effort",
+  "深度思考": "Deep thinking",
+  "快速操作": "Quick actions",
+  "高": "High",
+  "最低": "Lowest",
+  "服务默认": "Provider default",
   "新会话": "New chat",
   "正在准备本机语音，点击取消准备": "Preparing dictation. Click to cancel",
   "正在下载 SenseVoice Small 听写模型": "Downloading SenseVoice Small",
@@ -320,7 +326,9 @@ const englishUI: Record<string, string> = {
   "任务输入": "Task input",
   "助手回复": "Assistant reply",
   "前台操作": "Foreground",
-  "后台操作": "Background"
+  "后台操作": "Background",
+  "实时响应你的指令，适合需要快速操作和即时协作的任务。": "Responds in real time for quick actions and interactive tasks.",
+  "尽可能在后台独立执行，适合耗时较长的复杂任务。": "Works independently in the background when possible, ideal for longer, more complex tasks."
 };
 
 // Only UI labels and host-defined notices go through these lookups. Never translate the DOM of a conversation.
