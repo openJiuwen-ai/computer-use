@@ -13,7 +13,7 @@ from computer_use_agent.async_agent import AsyncAgent
 
 
 class WebTurns(unittest.IsolatedAsyncioTestCase):
-    async def test_desktop_web_desktop_one_conversation(self):
+    async def test_desktop_web_records_desktop_one_conversation(self):
         screen = Screen()
         pages = []
         inputs = []
@@ -27,7 +27,7 @@ class WebTurns(unittest.IsolatedAsyncioTestCase):
             @staticmethod
             def perform(action, **kwargs):
                 inputs.append(action)
-                return {"status": "ok", "attempts": [], "value": {"text": "private page content"}}
+                return {"status": "ok", "attempts": [], "value": {"records": ["private page content"]}}
 
             @staticmethod
             def close():
@@ -35,7 +35,7 @@ class WebTurns(unittest.IsolatedAsyncioTestCase):
 
         replies = iter([
             'browser_action {"kind":"navigate","url":"https://example.org"}',
-            'browser_action {"kind":"snapshot"}',
+            'browser_action {"kind":"snapshot","domWatch":"records"}',
             "desktop", "click 2", "done ok",
         ])
 
@@ -65,7 +65,7 @@ class WebTurns(unittest.IsolatedAsyncioTestCase):
                 await agent.aclose()
         self.assertEqual(pages, ["cdp", "closed"])
         self.assertEqual([item["kind"] for item in inputs], ["navigate", "snapshot"])
-        self.assertEqual(inputs[1], {"kind": "snapshot"})
+        self.assertEqual(inputs[1]["domWatch"], "records")
         self.assertEqual(len(screen.frames), 3)
         self.assertEqual(screen.sent, ["click 2"])
         for obs in observations[1:3]:
@@ -140,8 +140,8 @@ class WebTurns(unittest.IsolatedAsyncioTestCase):
             try:
                 invalid, _ = await web.call('{"kind":"tabs","endpoint":"private"}')
                 self.assertEqual(invalid["reason"], "invalid_action")
-                receipt, image = await web.call('{"kind":"snapshot"}')
-                self.assertEqual(actions, [{"kind": "snapshot"}])
+                receipt, image = await web.call('{"kind":"snapshot","recordQuery":{"limit":1}}')
+                self.assertEqual(actions, [{"kind": "snapshot", "domWatch": "records", "recordQuery": {"limit": 1}}])
                 self.assertNotIn("imageBase64", receipt)
                 self.assertIn("guidance", receipt)
                 self.assertEqual(image, "AA==")

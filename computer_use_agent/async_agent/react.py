@@ -12,7 +12,7 @@ from .history import SUMMARY
 from .progress import Progress
 from .replies import history_content, output_lines
 from .targets import evidence
-from .web import GUIDE
+from .web import GUIDE, answer_scope
 from .wire import Trace, View
 
 COMMANDS = """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
@@ -99,9 +99,12 @@ def observation(frame, events, deep, previous=None):
                     "观察": frame.seq,
                     "毫秒": round(frame.observed_ms),
                     "界面": frame.state(previous),
-                    "本轮": "深度档。深度档操作时首行写 fact 加简短笔记，记录已确定的可直接采用的结果、适用对象和未决条件，保留原文要求。随后每行一条命令。"
-                    if deep
-                    else "快速档",
+                    "本轮": (
+                        "网页深度档。独立导航直接发单行 browser_action，不写笔记。跨区条件先写 fact。"
+                        "按证据范围选用 fact TITLE 或 fact MAIN，下一行 done 加答案。"
+                        if frame.web is not None else
+                        "深度档。深度档操作时首行写 fact 加简短笔记，记录已确定的可直接采用的结果、适用对象和未决条件，保留原文要求。随后每行一条命令。"
+                    ) if deep else "快速档",
                 }
             ),
         }
@@ -198,11 +201,41 @@ class Serial:
         self.previous = view.frame
         return view
 
+    async def observe_during(self, view):
+        # One active model, one invalidation signal. Only this foreground loop may
+        # replace the frame. A simultaneous invalidation beats a completed command.
+        model = asyncio.create_task(self.t.call(self.j, view))
+        signal = asyncio.create_task(self.device.wait_scene(view.frame))
+        try:
+            await asyncio.wait((model, signal), return_when=asyncio.FIRST_COMPLETED)
+            if signal.done() and signal.result() is True:
+                self.t.event("scene_interrupt", frame=view.frame.seq)
+                return None
+            # Ordinary changes do not interrupt inference. Revalidate the latest
+            # state before accepting any command, fact or final answer.
+            call = await model
+            lines = output_lines(call["text"])
+            raw = None
+            if view.frame.web is not None:
+                if len(lines) == 1 and lines[0].startswith("browser_action "):
+                    raw = lines[0].partition(" ")[2]
+                else:
+                    raw = answer_scope(lines, view.frame.web)
+            if await self.device.wait_scene(view.frame, final=True, raw=raw):
+                self.t.event("scene_superseded", frame=view.frame.seq, call=call["id"])
+                return None
+            return call
+        finally:
+            for task in (signal, model):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(signal, model, return_exceptions=True)
+
     async def decide(self, view):
         calls = self.t.log["calls"]
         cid = len(calls)
         try:
-            return await self.t.call(self.j, view)
+            return await self.observe_during(view)
         except (Exception, asyncio.CancelledError) as exc:
             # Keep the sent prefix even when the user stops before the first token.
             # Never parse or dispatch an incomplete response.
@@ -233,6 +266,13 @@ class Serial:
                 if self.updates.changed:
                     continue
             call = await self.decide(view)
+            if call is None:
+                # Keep the delivered baseline for native diffs and browser patches,
+                # but never replay generated fragments or treat them as actions.
+                self.history.commit(view, "界面已变化，本次回复未采用，未派发操作。", None)
+                deep = view.actor == "think"
+                await self.device.publish_scene(view.frame)
+                continue
             output = call["text"]
             cid = call["id"]
             lines = output_lines(output)
@@ -261,8 +301,12 @@ class Serial:
         self.history.commit(view, content, call.get("prompt_tokens"))
 
     async def respond(self, view, cid, lines, output):
+        scoped = len(lines) == 1 and lines[0].startswith("browser_action ")
         if lines and lines[0].startswith("fact "):
-            self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
+            scope = answer_scope(lines, view.frame.web) if view.frame.web is not None else None
+            note = lines.pop(0)[5:]
+            if scope is None:
+                self.j.add(view.actor, "fact", call=cid, text=note)
         verb = lines[0].split()[0] if lines else ""
         if self.updates is not None and (verb == "done" or lines == ["WAIT"]):
             await self.updates.wait_settled()
@@ -278,7 +322,7 @@ class Serial:
             self.progress.acknowledge(view.actor, cid)
             return True, None
         if lines:
-            await self.device.execute(view.actor, cid, view.frame, lines)
+            await self.device.execute(view.actor, cid, view.frame, lines, scoped=scoped)
         else:
             self.j.add(
                 view.actor,

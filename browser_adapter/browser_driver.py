@@ -31,6 +31,12 @@ class BrowserDriver(Protocol):
         """Return evidence for the current tab, document and layout."""
         ...
 
+    async def wait_scene(
+        self, snapshot: str, records: bool, *, final: bool = False, ref: str | None = None
+    ) -> bool | str:
+        """Wait for an effective change to a private document projection."""
+        ...
+
     async def viewport_png(self) -> bytes:
         """Capture the current web viewport as PNG bytes."""
         ...

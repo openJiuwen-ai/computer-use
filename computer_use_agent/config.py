@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Desktop configuration independent of the model's native configuration."""
@@ -55,6 +54,7 @@ class AgentConfig:
     continuous_observation: bool = False
     browser: bool = False
     browser_auto: bool = True
+    browser_local_query: bool = True
     browser_headless: bool = False
     browser_executable: str | None = None
     browser_timeout_ms: int = 15000
@@ -68,6 +68,8 @@ class AgentConfig:
             raise TypeError("allow_global_input must be a boolean")
         if not isinstance(self.browser_auto, bool):
             raise TypeError("browser_auto must be a boolean")
+        if not isinstance(self.browser_local_query, bool):
+            raise TypeError("browser_local_query must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
         if not isinstance(self.continuous_observation, bool):
