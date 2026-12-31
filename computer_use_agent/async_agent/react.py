@@ -6,6 +6,8 @@ import sys
 
 from computer_use.realtime_interface import MENU_SETTLE_MS
 
+from computer_use_agent.turn_updates import SPEECH, turn_updates
+
 from . import operand, windows
 from .common import pack
 from .device import Device, desktop_handles
@@ -121,6 +123,9 @@ class Serial:
         desktop, selection = desktop_handles(port), operand.supported(port)
         self.native_tree = desktop and sys.platform == "darwin"
         self.system = system_prompt(desktop=desktop, selection=selection)
+        self.updates = turn_updates.get()
+        if self.updates is not None:
+            self.system["content"] += "\n" + SPEECH + "\n等待语音定稿时单独输出大写 WAIT，区别于等待界面稳定的 wait。"
         self.previous = None
         self.progress = Progress(self.t, journal, desktop=desktop, selection=selection)
 
@@ -179,6 +184,11 @@ class Serial:
             await self.device.refresh()
         elif self.previous is not None:
             await self.settle_menu(self.previous, self.device.current)
+        if self.updates is not None:
+            await self.updates.wait_ready()
+            latest = self.updates.take()
+            if latest:
+                self.user(latest)
         view = self.snapshot(deep)
         if await self.history.prepare(view.messages[-1], self.summarize, self.t.event):
             await self.device.refresh()
@@ -221,6 +231,11 @@ class Serial:
         deep = True
         while True:
             view = await self.next_view(deep)
+            if self.updates is not None:
+                # Observation, compaction and progress review can all yield to the microphone.
+                await self.updates.wait_ready()
+                if self.updates.changed:
+                    continue
             call = await self.decide(view)
             output = call["text"]
             cid = call["id"]
@@ -233,6 +248,13 @@ class Serial:
             if lines and lines[0].startswith("fact "):
                 self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
             verb = lines[0].split()[0] if lines else ""
+            if self.updates is not None and (verb == "done" or lines == ["WAIT"]):
+                await self.updates.wait_settled()
+                if self.updates.changed or (verb == "WAIT" and self.updates.confirmed):
+                    deep = True
+                    continue
+                if verb == "WAIT":
+                    return "请补充下一步需要执行的操作。"
             if verb == "done" and (len(lines[0]) > 4 or len(lines) > 1):
                 if any(e.kind in {"user", "question"} for e in self.j.events(self.j.cut, view.cut)):
                     deep = True

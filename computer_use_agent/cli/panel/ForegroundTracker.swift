@@ -17,13 +17,17 @@ enum DictationEvent {
 
 @MainActor protocol PanelMicrophone {
     var capturedAt: TimeInterval? { get }
+    var inputKey: String { get }
     func start(
         onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void)
     func flushAvailable()
     func stop()
 }
 
-extension PanelMicrophone { var capturedAt: TimeInterval? { nil } }
+extension PanelMicrophone {
+    var capturedAt: TimeInterval? { nil }
+    var inputKey: String { "" }
+}
 extension Microphone: PanelMicrophone {}
 
 /// Base64 may consist entirely of slashes. Avoid doubling a buffered audio frame on the wire.

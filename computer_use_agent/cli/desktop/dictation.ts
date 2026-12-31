@@ -113,6 +113,10 @@ export class Dictation {
     return this.version > 0;
   }
 
+  get transcript() {
+    return this.words;
+  }
+
   advance(words: string, final: boolean, quietMs = 0): Change {
     this.previous = this.words;
     this.words = words = words.trim();
@@ -124,10 +128,10 @@ export class Dictation {
     // A blank preview breaks consecutive evidence above. It says nothing
     // about the submitted text, so it cannot start or release a hold.
     if (!meaningful.test(key)) {
-      // An empty final does not erase a clause that was already submitted.
+      // Missing audio cannot resolve a disputed prefix. Keep it on hold in
+      // case a late transcript arrives for this same utterance.
+      if (final && this.held) return { event: "failed", draft: "", version };
       if (final && this.submitted) {
-        this.held = false;
-        this.reason = "终稿";
         return { event: "final", text: this.sentText, draft: "", version: this.version };
       }
       return { draft: "", version };

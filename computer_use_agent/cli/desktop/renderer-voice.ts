@@ -15,6 +15,7 @@ interface VoiceSetup {
   pending?: { request: string; op: VoiceOperation };
   choosing?: boolean;
   test?: { request: string; sample?: PanelEvent; peak?: PanelEvent };
+  micError?: string;
   message?: string;
   warning?: boolean;
 }
@@ -58,6 +59,18 @@ function stopMicTest() {
   voiceSetup.test = undefined;
 }
 
+function clearQuietInput() {
+  voiceState.quietDraft = voiceState.quietCapture = "";
+  voiceState.lowInput = undefined;
+}
+
+function lowInputHint(sample: PanelEvent) {
+  return sample.reason === "noise" ? t("背景声较强，请靠近麦克风或换到安静处。") :
+    t("声音偏小，请靠近麦克风或调高输入音量。");
+}
+
+const supportsMicTest = () => bridge.windows || !isRealtime();
+
 function voiceAction(action: string) {
   if (action === "insertQuiet" || action === "dismissQuiet") {
     if (action === "insertQuiet" && voiceState.quietDraft) {
@@ -65,8 +78,7 @@ function voiceAction(action: string) {
       ui.folded = false;
       if (voiceState.active) bridge.send({action: "insert_quiet", capture: voiceState.quietCapture});
     }
-    voiceState.quietDraft = "";
-    voiceState.lowInput = undefined;
+    clearQuietInput();
     return;
   }
   if (action === "dismissModelNotice") {
@@ -86,9 +98,10 @@ function voiceAction(action: string) {
   }
   const setup = voiceSetup;
   if (!setup || setup.pending || setup.choosing) return;
-  if (bridge.windows && action === "testMic") {
+  if (action === "testMic" && supportsMicTest()) {
     stopMicTest();
     const request = crypto.randomUUID();
+    setup.micError = undefined;
     setup.test = {request};
     bridge.send({action: "mic_test", op: "start", request});
     return;
@@ -111,8 +124,13 @@ function voiceAction(action: string) {
 function voiceResult(event: PanelEvent) {
   const setup = voiceSetup;
   if (event.type === "mic_sample") {
-    const test = setup?.test;
-    if (!test || test.request !== event.capture) return;
+    if (!setup?.test || setup.test.request !== event.capture) return;
+    if (event.error) {
+      setup.micError = hostText(event.error);
+      setup.test = undefined;
+      return;
+    }
+    const test = setup.test;
     test.sample = event;
     if (event.vad && (!test.peak || Number(event.level) > Number(test.peak.level))) test.peak = event;
     return;
@@ -147,6 +165,47 @@ function voiceResult(event: PanelEvent) {
   }
 }
 
+let countdown = 0;
+function voiceUpdate(event: PanelEvent) {
+  if (!voiceEnabled()) return;
+  switch (event.type) {
+    case "low_input":
+      voiceState.lowInput = event;
+      if (ui.folded) tell(lowInputHint(event));
+      return;
+    case "quiet_draft":
+      voiceState.quietDraft = asText(event.text);
+      voiceState.quietCapture = asText(event.capture);
+      voiceState.lowInput = undefined;
+      if (ui.folded) tell(t("已生成轻声草稿，展开后可核对。"));
+      return;
+  }
+  // A draft can arrive after manual mute. A warm Mac mic reopens without a preparation event.
+  if ((event.active && !voiceState.active) || event.preparing || event.speaking || event.error) clearQuietInput();
+  else if (!event.active) voiceState.lowInput = undefined;
+  voiceState.active = event.active === true;
+  voiceState.preparing = event.preparing === true;
+  voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
+  voiceState.speaking = voiceState.active && event.speaking === true;
+  voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
+  voiceState.preparationText = hostText(event.preparationText);
+  window.clearInterval(countdown);
+  if (dev && voiceState.remaining > 1) {
+    // Countdown is presentation only. The host alone closes the microphone.
+    countdown = window.setInterval(() => {
+      voiceState.remaining--;
+      if (voiceState.remaining <= 1) window.clearInterval(countdown);
+      render();
+    }, 1000);
+  }
+  const text = asText(event.text);
+  voiceState.transcript = voiceState.active ? text : "";
+  if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
+  // A failed model load can end a pending capture. Show the error only once.
+  const error = hostText(event.error);
+  if (!voiceState.modelError || error !== voiceState.modelError) settings.notice = error;
+}
+
 function voiceModelUpdate(event: PanelEvent) {
   voiceState.downloading = event.downloading === true;
   voiceState.modelError = hostText(event.error);
@@ -177,7 +236,6 @@ function levelDetails(sample: PanelEvent) {
 function micMeter(test: NonNullable<VoiceSetup["test"]>) {
   const sample = test.sample;
   if (!sample) return t("正在打开麦克风…");
-  if (sample.error) return `<span class="warn">${escapeText(hostText(sample.error))}</span>`;
   const frame = sample.done && test.peak ? test.peak : sample;
   const level = Number(frame.level);
   const label = sample.done && test.peak ? t("人声峰值") : frame.vad ? t("检测到人声") : t("等待人声");
@@ -191,7 +249,7 @@ function micMeter(test: NonNullable<VoiceSetup["test"]>) {
 }
 
 function microphoneView(setup: VoiceSetup, disabled: boolean) {
-  if (!bridge.windows) return "";
+  if (!supportsMicTest()) return "";
   const test = setup.test;
   const sample = test?.sample;
   const start = t("测试麦克风");
@@ -203,6 +261,7 @@ function microphoneView(setup: VoiceSetup, disabled: boolean) {
       ${sample?.done ? button("replayMic", replay, replay, "primary") : ""}
     </div>
     <div class="modelNote">${t("录制 5 秒，请先安静片刻再说话。录音仅供本机回放，结束测试后清除。")}</div>
+    ${setup.micError ? `<span class="warn" role="status">${escapeText(setup.micError)}</span>` : ""}
     ${test ? `<div id="micMeter">${micMeter(test)}</div>` : ""}
   </div>`;
 }

@@ -24,7 +24,7 @@ import Foundation
         self.microphone = microphone
         let decoder = DictationDecoder(send: send)
         self.decoder = decoder
-        self.local = local ?? LocalDictation(microphone: microphone, open: decoder.open)
+        self.local = local ?? LocalDictation(microphone: microphone, send: send, open: decoder.open)
         self.detector = detector
         self.send = send
     }
@@ -69,6 +69,7 @@ import Foundation
 
     func decoded(_ frame: [String: Any]) {
         if let error = frame["error"] as? String { local.failAll(error) }
+        else if let key = frame["review"] as? String { local.receiveReview(frame, for: key) }
         else { decoder.receive(frame) }
     }
 
@@ -162,6 +163,7 @@ import Foundation
 
     func followUp() {
         guard !capture.isEmpty, !speaking else { return }
+        if !realtime { local.cancelReview() }
         deadline = now() + 5
         checkDeadline()
     }

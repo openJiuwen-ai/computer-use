@@ -252,8 +252,7 @@ function issueView() {
   }
   if (!text && voiceState.lowInput) {
     const sample = voiceState.lowInput;
-    const hint = sample.reason === "noise" ? t("背景声较强，请靠近麦克风或换到安静处。") :
-      t("声音偏小，请靠近麦克风或调高输入音量。");
+    const hint = lowInputHint(sample);
     const details = `${Number(sample.level)} dBFS · ${levelDetails(sample)}`;
     return `<div class="issue" title="${escapeText(details)}">${symbolPath("mic", 15)}
       <span class="grow">${hint}</span>${icon("dismissQuiet", "close", t("收起提示"))}</div>`;

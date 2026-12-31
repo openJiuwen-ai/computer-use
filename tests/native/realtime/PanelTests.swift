@@ -75,7 +75,7 @@ import Foundation
     let mic = TestMicrophone()
     var phrases = [TestPhrase]()
     var messages = [[String: Any]]()
-    lazy var local = LocalDictation(microphone: mic) { [unowned self] callback in
+    lazy var local = LocalDictation(microphone: mic) { [unowned self] _, callback in
         let phrase = TestPhrase(callback)
         self.phrases.append(phrase)
         return phrase
@@ -94,6 +94,7 @@ import Foundation
 
 @main struct PanelTests {
     @MainActor static func main() async {
+        checkQuietReview()
         checkDecoderFailure()
         checkLocalPositions()
         await checkBackgroundAtBoundaries()
@@ -134,6 +135,41 @@ import Foundation
         let previous = messages.count
         late?(Data(repeating: 1, count: 3200), 0.1)
         precondition(messages.count == previous && mic.chunk == nil)
+    }
+
+    @MainActor static func checkQuietReview() {
+        let mic = TestMicrophone()
+        var frames = [[String: Any]]()
+        let voice = VoiceCapture(microphone: mic) { frames.append($0) }
+        let quiet = Data(repeating: 1, count: 3200)
+        voice.start("first", realtime: false)
+        for _ in 0..<6 { mic.chunk?(quiet, 0.006) }
+        let blocks = frames.filter { $0["review"] as? String == "first" }
+        precondition(blocks.count == 6 && blocks.first?["pcm"] as? String == quiet.base64EncodedString(),
+                     "Weak input never reached local draft detection")
+        precondition(!frames.contains { $0["type"] as? String == "activity" })
+        voice.control("drain", capture: "first")
+        precondition(frames.last?["final"] as? Bool == true)
+        let result = ["type": "quiet_draft", "text": "打开设置"]
+        voice.decoded(["review": "first", "event": result])
+        precondition(frames.last?["type"] as? String == "quiet_draft" && frames.last?["capture"] as? String == "first")
+        voice.decoded(["review": "first", "done": true])
+        precondition(frames.last?["type"] as? String == "drained")
+
+        voice.start("next", realtime: false)
+        mic.chunk?(quiet, 0.006)
+        mic.feed(1, count: 2)
+        precondition(frames.contains { $0["review"] as? String == "next" && $0["cancel"] as? Bool == true })
+        let count = frames.count
+        for key in ["first", "next"] { voice.decoded(["review": key, "event": result]) }
+        precondition(frames.count == count, "Normal onset must supersede pending drafts")
+        voice.stop()
+
+        voice.start("follow", realtime: false)
+        voice.followUp()
+        mic.chunk?(quiet, 0.006)
+        precondition(!frames.contains { $0["review"] as? String == "follow" })
+        voice.stop()
     }
 
     @MainActor static func checkLocalPositions() {
@@ -194,7 +230,7 @@ import Foundation
         voice.control("drain", capture: "a")
         voice.start("b", realtime: false)
         mic.feed(2, count: 2)
-        let id = frames.first { $0["type"] as? String == "decode" }!["phrase"]!
+        let id = frames.first { $0["phrase"] != nil }!["phrase"]!
         voice.decoded(["error": "解码器中断"])
         precondition(mic.chunk == nil)
         precondition(frames.filter { $0["type"] as? String == "failure" }.count == 2)

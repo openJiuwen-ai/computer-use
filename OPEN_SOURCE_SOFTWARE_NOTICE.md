@@ -56,7 +56,7 @@ These extras connect to a separately installed browser. The SDK does not redistr
 | SenseVoiceSmall INT8 (bundled with desktop installers) | [FunASR Model License v1.1](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) | Alibaba Group, [FunAudioLLM / SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall), [sherpa-onnx conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) |
 | NumPy | BSD-3-Clause | [NumPy](https://github.com/numpy/numpy) |
 | sounddevice (Windows) | MIT | [python-sounddevice](https://github.com/spatialaudio/python-sounddevice) |
-| webrtcvad-wheels (Windows) | MIT, WebRTC BSD | [py-webrtcvad-wheels](https://github.com/daanzu/py-webrtcvad-wheels) |
+| webrtcvad-wheels (macOS, Windows) | MIT, WebRTC BSD | [py-webrtcvad-wheels](https://github.com/daanzu/py-webrtcvad-wheels) |
 
 ### Rust accessibility read engine
 

@@ -211,8 +211,12 @@ def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
 
 
 def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
+    from computer_use_agent.turn_updates import turn_updates
+
     async def run():
         started = asyncio.Event()
+        read_speech = asyncio.Event()
+        received = asyncio.Event()
         stopped = asyncio.Event()
         events = []
         agent = Mock(accepting=False, aclose=AsyncMock(), stop=stopped.set)
@@ -225,6 +229,10 @@ def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
             assert goal == "开始"
             agent.accepting = True
             started.set()
+            await read_speech.wait()
+            updates = turn_updates.get()
+            agent.snapshot = updates.take()
+            received.set()
             await stopped.wait()
             agent.accepting = False
             return {"status": "stopped"}
@@ -234,11 +242,14 @@ def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
         session.submit("开始")
         await started.wait()
         session.submit("补充文字")
-        phrase = {"id": "2", "type": "speech", "capture": "x", "utterance": "1", "seq": 2, "version": 1}
-        await session.receive(dict(phrase, event="update", text="未确认"))
+        phrase = {"id": "2", "type": "speech", "capture": "x", "utterance": "1"}
+        await session.receive(dict(phrase, event="update", seq=1, version=1, text="未确认"))
         for _ in range(2):
-            await session.receive(dict(phrase, event="final", text="语音补充"))
-        assert [c.args[0] for c in agent.send.call_args_list] == ["补充文字", "语音补充"]
+            await session.receive(dict(phrase, event="final", seq=2, version=2, text="语音补充"))
+        read_speech.set()
+        await asyncio.wait_for(received.wait(), 2)
+        agent.send.assert_called_once_with("补充文字")
+        assert agent.snapshot.count("语音补充") == 1 and "未确认" not in agent.snapshot
         callback = create.call_args.kwargs["on_event"]
         callback("observation_error", code="missing_ax", actor="observer")
         callback("submitted", request="type 秘密")
@@ -703,6 +714,21 @@ def test_no_preview_from_old_revision_or_monitor():
     panel.event("fact", actor="think", text="secret")
     assert [e["text"] for e in events if e["type"] == "answer_delta"] == ["public"]
     assert "secret" not in str(events)
+
+
+def test_confirmation_mid_response_never_previews_only_the_suffix():
+    events = []
+    panel = AsyncSession(events.append, "deepseek", "")
+    phrase = {"capture": "c", "utterance": "u", "version": 1, "text": "查地址"}
+    panel.inputs.receive(dict(phrase, event="update", seq=1))
+    panel.inputs.take()
+    panel.event("request", actor="think", call=1)
+    panel.event("answer_delta", actor="think", call=1, text="地址是")
+    panel.inputs.receive(dict(phrase, event="final", seq=2))
+    panel.event("answer_delta", actor="think", call=1, text="北京")
+    panel.event("request", actor="think", call=2)
+    panel.event("answer_delta", actor="think", call=2, text="新回复")
+    assert [e["text"] for e in events if e["type"] == "answer_delta"] == ["新回复"]
 
 
 def test_only_one_input_grant_per_batch_and_no_stale_resume():

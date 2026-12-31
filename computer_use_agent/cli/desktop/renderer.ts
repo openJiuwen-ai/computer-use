@@ -418,8 +418,7 @@ function acknowledge(message: PanelEvent) {
     settings.notice = hostText(message.text) || t("未能开启会话");
     return;
   }
-  voiceState.quietDraft = "";
-  voiceState.lowInput = undefined;
+  clearQuietInput();
   if (message.type === "execution") {
     panels.set(settings.execution, {task:activeTask, draft:editor.value, incomplete:settings.incompleteLog});
     settings.execution = asText(message.executionMode);
@@ -447,33 +446,6 @@ function acknowledge(message: PanelEvent) {
     if (dev) tell(t("已开启新会话"));
   }
 }
-let countdown = 0;
-function voiceUpdate(event: PanelEvent) {
-  if (!voiceEnabled()) return;
-  if (!event.active || event.speaking) voiceState.lowInput = undefined;
-  if (event.preparing || event.speaking || event.error) voiceState.quietDraft = "";
-  voiceState.active = event.active === true;
-  voiceState.preparing = event.preparing === true;
-  voiceState.recordingFirst = voiceState.active && event.recordingFirst === true;
-  voiceState.speaking = voiceState.active && event.speaking === true;
-  voiceState.remaining = voiceState.active && typeof event.remaining === "number" ? event.remaining : 0;
-  voiceState.preparationText = hostText(event.preparationText);
-  window.clearInterval(countdown);
-  if (dev && voiceState.remaining > 1) {
-    // Countdown is presentation only. The host alone closes the microphone.
-    countdown = window.setInterval(() => {
-      voiceState.remaining--;
-      if (voiceState.remaining <= 1) window.clearInterval(countdown);
-      render();
-    }, 1000);
-  }
-  const text = asText(event.text);
-  voiceState.transcript = voiceState.active ? text : "";
-  if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
-  // A failed model load can end a pending capture. Show the error only once.
-  const error = hostText(event.error);
-  if (!voiceState.modelError || error !== voiceState.modelError) settings.notice = error;
-}
 function receive(message: PanelEvent) {
   switch (message.type) {
     case "editing":
@@ -500,20 +472,10 @@ function receive(message: PanelEvent) {
     case "voice_model":
       voiceModelUpdate(message);
       break;
-    case "low_input":
-      voiceState.lowInput = message;
-      if (ui.folded) tell(t("声音偏小，请靠近麦克风或调高输入音量。"));
-      break;
-    case "quiet_draft":
-      voiceState.quietDraft = asText(message.text);
-      voiceState.quietCapture = asText(message.capture);
-      voiceState.lowInput = undefined;
-      if (ui.folded) tell(t("已生成轻声草稿，展开后可核对。"));
-      break;
     case "mic_sample": {
-      voiceResult(message);
       const test = voiceSetup?.test;
       if (!test || test.request !== message.capture) return;
+      voiceResult(message);
       if (!message.done && !message.error) {
         // Keep the stop button mounted while the level changes under the pointer.
         update(element("micMeter"), micMeter(test));
@@ -525,6 +487,8 @@ function receive(message: PanelEvent) {
     case "voice_settings":
       voiceResult(message);
       break;
+    case "low_input":
+    case "quiet_draft":
     case "voice":
       voiceUpdate(message);
       break;
@@ -567,8 +531,7 @@ function receive(message: PanelEvent) {
         activeTask.start = previous.start;
         activeTask.stepTitle = previous.stepTitle;
       }
-      voiceState.quietDraft = "";
-      voiceState.lowInput = undefined;
+      clearQuietInput();
       if (message.kind === "text") {
         if (submitted === editor.value) editor.value = "";
         submitted = "";

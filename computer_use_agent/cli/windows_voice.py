@@ -2,25 +2,20 @@
 """Offline Windows panel helper. Only text and capture events cross the private pipe."""
 
 import json
-import math
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass
 from importlib import import_module
 from queue import Empty, Full, Queue
-from statistics import median
 from threading import Event, Thread
 
 from computer_use_agent.voice.model import LocalModelError
 from computer_use_agent.voice.pcm import source_to_samples
 
 from .dictation import MODEL_ERROR, SELECTION_ERROR, Decoder, load_recognizer, send_event
+from .quiet_input import FRAME_MS, QUIET_FRAMES, MicrophoneMeter, QuietInput, detector
 
-FRAME_MS = 20
 FOLLOW_UP = 5
-# WebRTC VAD retains roughly 0.1 s of speech at the end of a phrase.
-QUIET_FRAMES = 1100 // FRAME_MS
 MAX_FRAMES = 60_000 // FRAME_MS
 
 
@@ -142,135 +137,6 @@ class Dictation:
             )
 
 
-MINIMUM = 10 ** (-36 / 20)
-REVIEW_MINIMUM = 10 ** (-55 / 20)
-
-
-def _db(level):
-    return round(20 * math.log10(max(level, 1e-6)))
-
-
-@dataclass(frozen=True)
-class Signal:
-    speech: bool
-    level: float
-    floor: float | None = None
-
-    @property
-    def gate(self):
-        return max(MINIMUM, min(0.03, (self.floor or 0) * 2.5))
-
-    def diagnostics(self):
-        return {
-            "level": _db(self.level),
-            "floor": _db(self.floor) if self.floor is not None else None,
-            "snr": _db(self.level / max(self.floor, 1e-6)) if self.floor is not None else None,
-            "vad": self.speech,
-            "gate": _db(self.gate),
-        }
-
-
-def detector(rate):
-    """Require speech above the room floor to start a phrase. Keep soft continuations."""
-    import numpy as np
-    import webrtcvad
-
-    vad = webrtcvad.Vad(2)
-    vad_rate = rate if rate in (8000, 16000, 32000, 48000) else 16000
-    if vad_rate != rate:
-        # The shared decoder separately resamples the continuous phrase for ASR.
-        source = np.arange(round(rate * FRAME_MS / 1000))
-        target = np.arange(320) * (rate / vad_rate)
-
-    background = deque(maxlen=1000 // FRAME_MS)
-
-    def detect(audio, *, check_level):
-        if vad_rate != rate:
-            samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
-            audio = samples.astype(np.int16).tobytes()
-        speech = vad.is_speech(audio, vad_rate)
-        level = float(np.std(np.frombuffer(audio, dtype=np.int16))) / 32768
-        if check_level and not speech:
-            background.append(level)
-        floor = sorted(background)[len(background) // 5] if len(background) >= 200 // FRAME_MS else None
-        return Signal(speech, level, floor)
-
-    return detect
-
-
-class QuietInput:
-    """Keep weak first phrases local. Only the regular onset can start an Agent task."""
-
-    def __init__(self, history):
-        self.history = history
-        self.levels = []
-        self.recent = deque(maxlen=500 // FRAME_MS)
-        self.audio = bytearray()
-        self.weak = deque(maxlen=300 // FRAME_MS)
-        self.quiet = self.low = 0
-        self.warned = self.reviewed = False
-        # 12 dB below the median of recent successful phrases. Only local drafts
-        # use this reference, so a quiet device cannot lower automatic dispatch.
-        typical = median(history) if history else 0
-        self.reference = min(MINIMUM, max(REVIEW_MINIMUM, typical / 4))
-
-    def learn(self):
-        if len(self.levels) >= 200 // FRAME_MS:
-            self.history.append(median(self.levels))
-        self.levels.clear()
-
-    def observe(self, voice, signal, audio):
-        if voice.frames:
-            self.audio.clear()
-            self.recent.clear()
-            if signal.speech:
-                self.levels.append(signal.level)
-            return
-        if self.reviewed or voice.phrase or voice.deadline is not None or voice.expired:
-            return
-        noise = (signal.floor or 0) * 2.5
-        threshold = max(self.reference, noise)
-        low = signal.speech and 0 < signal.level < signal.gate
-        self.low = self.low + 1 if low else 0
-        if self.low >= 400 // FRAME_MS and not self.warned:
-            self.warned = True
-            voice.emit(
-                {
-                    "type": "low_input",
-                    "reason": "noise" if signal.level < noise else "level",
-                    "reviewGate": _db(threshold),
-                    **signal.diagnostics(),
-                }
-            )
-        if not self.audio:
-            self.recent.append(audio)
-            # Allow short energy dips within continuous VAD speech. Requiring
-            # every syllable to clear the gate can push the first word out of pre-roll.
-            if not signal.speech:
-                self.weak.clear()
-                return
-            self.weak.append(low and signal.level >= threshold)
-            if sum(self.weak) < 200 // FRAME_MS:
-                return
-            self.audio.extend(b"".join(self.recent))
-            self.recent.clear()
-        else:
-            self.audio.extend(audio)
-        self.quiet = 0 if signal.speech else self.quiet + 1
-        if self.quiet >= QUIET_FRAMES or len(self.audio) >= 2 * voice.decoder.rate * 15:
-            self.finish(voice)
-
-    def finish(self, voice):
-        if not self.audio or voice.frames or voice.phrase or voice.deadline is not None:
-            return
-        pcm = bytes(self.audio)
-        self.audio.clear()
-        self.reviewed = True
-        text = voice.decoder.feed(pcm, final=True)
-        if text:
-            voice.emit({"type": "quiet_draft", "text": text})
-
-
 class MicrophoneTest:
     """One five-second sample. PCM stays in this process until the user leaves the test."""
 
@@ -280,24 +146,12 @@ class MicrophoneTest:
         self.device = sd.query_devices(stream.device, "input")["name"]
         self.rate = int(stream.samplerate)
         self.audio = bytearray()
-        self.count = 0
-        self.peak = None
+        self.meter = MicrophoneMeter(self.device)
         self.playing = False
 
     def accept(self, audio, signal):
         self.audio.extend(audio)
-        self.count += 1
-        if self.peak is None or (signal.speech, signal.level) > (self.peak.speech, self.peak.level):
-            self.peak = signal
-        if self.count % (100 // FRAME_MS):
-            return None
-        signal, self.peak = self.peak, None
-        return {
-            "type": "mic_sample",
-            "device": self.device,
-            "done": self.count >= 5000 // FRAME_MS,
-            **signal.diagnostics(),
-        }
+        return self.meter.accept(signal)
 
     def replay(self):
         import numpy as np
@@ -437,8 +291,8 @@ class Worker:
             if self.device != device:
                 self.history.clear()
                 self.device = device
-            self.input = QuietInput(self.history)
             self.voice = Dictation(Decoder(self.recognizer, rate), self.emit)
+            self.input = QuietInput(self.history, self.voice.decoder, self.emit)
         if self.requested == capture:
             self.last_input = time.monotonic()
         else:
@@ -450,7 +304,8 @@ class Worker:
         if capture == self.capture and self.voice:
             stream, self.stream = self.stream, None
             stream.close()
-            self.input.finish(self.voice)
+            if self._can_review():
+                self.input.finish()
             self.voice.finish()
             self.close()
         if capture in self.draining:
@@ -472,6 +327,10 @@ class Worker:
         if self.stream is not None:
             stream, self.stream = self.stream, None
             stream.close()
+
+    def _can_review(self):
+        voice = self.voice
+        return not (voice.frames or voice.phrase or voice.deadline is not None or voice.expired)
 
     def step(self):
         waiting = self.voice.decoder.timeout if self.voice and self.capture == self.requested else None
@@ -532,7 +391,10 @@ class Worker:
                     return
                 speech = signal.speech and (not check or signal.level >= signal.gate)
                 self.voice.accept(msg, speech, at)
-                self.input.observe(self.voice, signal, msg)
+                if self.voice.frames:
+                    self.input.record(signal)
+                elif self._can_review():
+                    self.input.observe(signal, msg)
             elif msg["action"] == "finish":
                 self.voice.finish()
             elif msg["action"] == "deadline" and not self.voice.frames:

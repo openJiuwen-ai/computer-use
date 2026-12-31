@@ -10,8 +10,8 @@ function setup(t) {
   t.mock.method(require("node:child_process"), "spawn", (python, args) => {
     assert.equal(python, "/panel/python");
     assert.ok(args.includes("-B"));
-    assert.equal(args.at(-1), "computer_use_agent.cli.mac_voice");
-    const child = Object.assign(new EventEmitter(), {
+    assert.equal(args[args.indexOf("-m") + 1], "computer_use_agent.cli.mac_voice");
+    const child = Object.assign(new EventEmitter(), { args,
       stdin: new PassThrough(), stdout: new PassThrough(), kill() { this.killed = true; },
       emitFrame(frame) { this.stdout.write(JSON.stringify(frame) + "\n"); },
     });
@@ -82,4 +82,55 @@ test("Mac missing model, crash and retry leave the native helper usable", (t) =>
   port.send({ action: "listen", capture: "c" });
   children[2].emitFrame({ ready: true });
   assert.equal(native.at(-1).capture, "c");
+});
+
+test("Mac test capture bypasses ASR, isolates PCM, and stops on meter failure", async t => {
+  const {port, children, native, bridge, emit} = setup(t);
+  const start = {action: "listen", testMic: true, capture: "one"};
+  port.send(start);
+  assert.deepEqual(native.at(-1), start);
+  assert.ok(children[0].args.includes("--mic-test"));
+  const sample = {type: "mic_audio", capture: "one", pcm: "AAAA", device: "USB", done: true};
+  await emit(sample);
+  assert.deepEqual(JSON.parse(children[0].stdin.read()), sample);
+  children[0].emitFrame({type: "mic_sample", capture: "one", level: -43, done: true});
+  assert.equal(bridge.at(-1).level, -43);
+  port.send({...start, action: "replay"});
+  assert.equal(native.at(-1).action, "replay");
+  port.send({...start, action: "mute"});
+  assert.ok(children[0].killed);
+  port.send({...start, capture: "two"});
+  await emit(sample);
+  children[0].emitFrame({type: "mic_sample", capture: "one", level: -10});
+  assert.equal(children[1].stdin.read(), null);
+  assert.equal(bridge.length, 1);
+  children[1].emit("close");
+  assert.deepEqual(native.at(-1), {action: "mute", capture: "two", testMic: true});
+  assert.ok(bridge.at(-1).error);
+  assert.ok(!bridge.some(e => e.pcm));
+});
+
+test("Mac microphone permission failure releases only the meter", async t => {
+  const {port, children, bridge, emit} = setup(t);
+  port.send({action: "warm"});
+  children[0].emitFrame({ready: true});
+  port.send({action: "listen", testMic: true, capture: "test"});
+  await emit({type: "mic_sample", capture: "test", error: "no permission"});
+  assert.ok(children[1].killed && !children[0].killed);
+  assert.equal(bridge.at(-1).error, "no permission");
+});
+
+test("Mac drops stale test events and releases the meter on helper disconnect", async t => {
+  const {port, children, native, bridge, emit} = setup(t);
+  const start = {action: "listen", testMic: true, capture: "current"};
+  port.send(start);
+  await emit({type: "mic_sample", capture: "old", error: "stale"});
+  port.send({...start, action: "mute", capture: "old"});
+  assert.equal(native.length, 1);
+  assert.ok(!children[0].killed);
+  await emit({type: "unavailable"});
+  assert.ok(children[0].killed);
+  children[0].emit("close");
+  await emit({type: "mic_audio", capture: "current", pcm: "AAAA"});
+  assert.deepEqual(bridge, [{type: "unavailable"}]);
 });

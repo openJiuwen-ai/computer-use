@@ -66,12 +66,12 @@ def check_imports(site):
     eager = {"openjiuwen", "mcp"}.intersection(sys.modules)
     if eager:
         raise RuntimeError(f"Desktop startup imported background dependencies too early: {sorted(eager)}")
-    for name in ("numpy", "sherpa_onnx", "onnxruntime", "httpx"):
+    for name in ("numpy", "sherpa_onnx", "onnxruntime", "httpx", "webrtcvad"):
         importlib.import_module(name)
     if sys.platform == "win32":
         from computer_use.paths import installed_backend_unavailable_reason
 
-        for name in ("sounddevice", "webrtcvad", "win32job"):
+        for name in ("sounddevice", "win32job"):
             importlib.import_module(name)
         if "pywin32_bootstrap" not in sys.modules:
             raise RuntimeError("The embedded Windows interpreter did not load pywin32.pth.")

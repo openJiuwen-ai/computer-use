@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from computer_use_agent.cli import desktop_build
+from computer_use_agent.cli.quiet_input import Signal
 
 
 @pytest.mark.parametrize("encoding", ["cp1252", "gbk"])
@@ -264,6 +265,18 @@ def test_quiet_first_phrase_is_local_review_only_with_one_level_hint(listening_w
     assert not worker.voice.frames and not worker.voice.phrase
 
 
+def test_quiet_draft_keeps_one_second_when_the_first_word_is_below_review_level(listening_worker):
+    worker, events, feed = listening_worker
+    feed(12, 40, speech=False)
+    start = feed(40, 40)
+    body = feed(180, 10)
+    decoder = worker.voice.decoder
+    worker.command({"action": "drain", "capture": "test"})
+    worker.step()
+    assert [e["type"] for e in events] == ["ready", "low_input", "quiet_draft", "drained"]
+    assert decoder.audio == [start * 40 + body * 10]
+
+
 def test_noise_and_brief_weak_speech_never_produce_drafts(listening_worker):
     worker, events, feed = listening_worker
     feed(16, 50, speech=False)
@@ -419,7 +432,7 @@ def test_worker_closes_on_mute_and_drops_old_audio(monkeypatch):
 
     monkeypatch.setattr(voice, "open_microphone", open_device)
     monkeypatch.setattr(voice, "load_recognizer", object)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: voice.Signal(True, 0.1))
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(True, 0.1))
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)
@@ -507,7 +520,7 @@ def test_speaker_change_finishes_each_utterance_once_on_the_same_audio_clock(mon
 
     device = SimpleNamespace(channels=1, samplerate=16000, close=Mock())
     monkeypatch.setattr(voice, "open_microphone", lambda callback: device)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: voice.Signal(any(audio), 0.1))
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(any(audio), 0.1))
     events = []
     worker = voice.Worker(events.append)
     asr = Mock()
@@ -619,7 +632,7 @@ def test_worker_drains_queued_audio_before_reopen(monkeypatch):
 
     monkeypatch.setattr(voice, "load_recognizer", object)
     monkeypatch.setattr(voice, "open_microphone", open_mock)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: voice.Signal(True, 0.1))
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(True, 0.1))
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)

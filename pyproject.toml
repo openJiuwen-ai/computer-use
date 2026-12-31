@@ -35,7 +35,7 @@ desktop = [
     "onnxruntime>=1.22,<2; (sys_platform == 'win32' or sys_platform == 'darwin') and python_version < '3.14'",
     "numpy>=1.26,<3; (sys_platform == 'win32' or sys_platform == 'darwin') and python_version < '3.14'",
     "sounddevice>=0.5.2,<0.6; sys_platform == 'win32' and python_version < '3.14'",
-    "webrtcvad-wheels>=2.0.14,<3; sys_platform == 'win32' and python_version < '3.14'",
+    "webrtcvad-wheels>=2.0.14,<3; (sys_platform == 'win32' or sys_platform == 'darwin') and python_version < '3.14'",
 ]
 voice = [
     "sounddevice>=0.5,<1",

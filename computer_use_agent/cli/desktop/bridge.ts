@@ -254,7 +254,7 @@ export class Bridge {
 
   private testMicrophone(msg: Frame) {
     const { request, op } = msg;
-    if (!this.windows || typeof request !== "string" || !request) return;
+    if ((!this.windows && this.realtime) || typeof request !== "string" || !request) return;
     if (op === "start") {
       if (this.busy || this.switching || this.capture || this.recordings.size || this.micTest) {
         return this.ports.view({type: "mic_sample", capture: request, error: "请等待任务结束并关麦。"});
@@ -357,7 +357,7 @@ export class Bridge {
         this.stop();
         break;
       case "insert_quiet":
-        if (this.windows && !this.realtime && this.capture && this.capture === msg.capture && !this.speaking)
+        if (!this.realtime && this.capture && this.capture === msg.capture && !this.speaking)
           this.discardCurrentCapture();
         return;
       case "mic":
@@ -379,7 +379,7 @@ export class Bridge {
         this.preparing = this.windows;
         if (!this.realtime) {
           this.write({ type: "mic_open", capture: this.capture });
-          const recording = new LocalCapture(this.capture, this.dev, this.asyncAgent);
+          const recording = new LocalCapture(this.capture, this.dev);
           if (this.recordings.size || (this.busy && this.linked && !this.stopping)) {
             recording.guard(() => this.releaseGuard(recording));
             if (this.busy && !this.stopping) {
@@ -450,8 +450,7 @@ export class Bridge {
       if (msg.selectionFailed && msg.error) error = String(msg.error);
       else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
       else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
-      if (frame && (!this.asyncAgent || frame.event === "final") &&
-          !this.stopping && (this.busy || (this.token && this.linked))) {
+      if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
         this.busy = this.linked = true;
         const { text, capture, utterance } = frame;
         this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
@@ -472,7 +471,7 @@ export class Bridge {
       if (!this.busy && !this.recordings.size) this.linked = false;
     }
     if (active) {
-      this.text = this.dev || this.asyncAgent ? recording.draft : "";
+      this.text = this.dev ? recording.draft : this.asyncAgent ? recording.caption : "";
       this.speaking = recording.speaking;
       this.clearDeadline();
     }
@@ -483,6 +482,11 @@ export class Bridge {
 
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
+    // On Mac, losing the native helper also ends the test. Windows tests own a separate worker.
+    if (!this.windows && this.micTest && msg.type === "unavailable") {
+      this.ports.view({ type: "mic_sample", capture: this.micTest, error: "麦克风测试中断，请重试。" });
+      this.micTest = "";
+    }
     if (msg.type === "mic_sample") {
       if (!this.micTest || msg.capture !== this.micTest) return;
       if (msg.error) this.micTest = "";
@@ -651,6 +655,9 @@ export class Bridge {
         this.busy = false;
         if (this.realtime && this.capture) this.mute();
         else if (!this.stopping) {
+          // The host's physical stop shortcut bypasses command("stop"). Its late
+          // transcript must not restart the stopped instruction.
+          if (this.asyncAgent && !this.realtime && msg.outcome === "stopped") this.cancelLocal(true);
           this.linked = !!this.capture || !!this.recordings.size;
           this.followUp();
         }

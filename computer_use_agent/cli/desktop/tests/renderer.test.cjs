@@ -27,7 +27,7 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
       "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
       "modelAction, modelResult, capabilityText, bindModelForm, voiceAction, voiceResult, voiceSettingsView, voiceModelUpdate, " +
-      "setTask: t=>activeTask=t})",
+      "voiceUpdate, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -928,8 +928,42 @@ test("quiet dictation is escaped and requires a click to insert without sending"
   assert.ok(!p.sent.some(msg => msg.action === "submit"));
 });
 
-test("Windows settings expose a bounded microphone test with explicit replay and cleanup", () => {
-  const p = dictationPanel(undefined, "zh-CN", true);
+test("reopening a warm Mac mic clears a drained draft, while a normal onset clears the level hint", () => {
+  const p = dictationPanel();
+  p.voiceUpdate({ type: "voice", active: true });
+  p.voiceUpdate({ type: "voice", active: false });
+  p.voiceUpdate({ type: "quiet_draft", capture: "first", text: "关麦后定稿" });
+  assert.match(p.issueView(), /关麦后定稿/);
+  p.voiceUpdate({ type: "voice", active: true });
+  assert.doesNotMatch(p.issueView(), /关麦后定稿/);
+  p.voiceUpdate({ type: "low_input", reason: "level", level: -42, gate: -37 });
+  assert.match(p.issueView(), /声音偏小/);
+  p.voiceUpdate({ type: "voice", active: true, speaking: true });
+  assert.equal(p.issueView(), "");
+});
+
+test("a folded assistant distinguishes noise and inserts a quiet draft only on request", () => {
+  for (const executionMode of ["foreground", "background"]) {
+    const p = dictationPanel();
+    p.configure({ type: "status", configured: true, asyncAgent: true, executionMode });
+    p.ui.folded = true;
+    p.editor.value = "已输入";
+    p.voiceUpdate({ type: "voice", active: true });
+    p.voiceUpdate({ type: "low_input", reason: "noise", level: -45, gate: -37 });
+    assert.match(p.notices.at(-1), /背景声较强/);
+    p.voiceUpdate({ type: "quiet_draft", capture: "first", text: "保留这句" });
+    assert.match(p.notices.at(-1), /展开后可核对/);
+    assert.equal(p.ui.folded, true);
+    assert.equal(p.sent.length, 0);
+    p.voiceAction("insertQuiet");
+    assert.equal(p.editor.value, "已输入\n保留这句");
+    assert.equal(p.ui.folded, false);
+    assert.deepEqual(p.sent.map(msg => ({ ...msg })), [{action: "insert_quiet", capture: "first"}]);
+  }
+});
+
+for (const platform of ["macOS", "Windows"]) test(`${platform} mic test has explicit replay and cleanup`, () => {
+  const p = dictationPanel(undefined, "zh-CN", platform === "Windows");
   p.voiceAction("voiceSettings");
   p.reply();
   assert.match(p.voiceSettingsView(), /测试麦克风/);
@@ -943,15 +977,36 @@ test("Windows settings expose a bounded microphone test with explicit replay and
   p.voiceAction("replayMic");
   assert.equal(p.sent.at(-1).op, "replay");
   p.voiceAction("cancelVoice");
-  assert.equal(p.sent.at(-1).op, "stop");
+  assert.deepEqual({ ...p.sent.at(-1) }, { action: "mic_test", op: "stop", request });
+  p.voiceResult({ type: "mic_sample", capture: request, done: true, device: "stale" });
+  p.voiceAction("voiceSettings");
+  p.reply();
+  assert.doesNotMatch(p.voiceSettingsView(), /stale|回放<\/button>/);
+});
+
+test("Mac microphone test errors use the current language and hide replay", () => {
+  const p = dictationPanel(undefined, "en-US");
+  p.voiceAction("voiceSettings");
+  p.reply();
+  for (const error of ["无法回放录音，请检查声音输出设备。", "麦克风测试中断，请重试。"]) {
+    p.voiceAction("testMic");
+    const { request } = p.sent.at(-1);
+    p.voiceResult({ type: "mic_sample", capture: request, error });
+    assert.match(p.voiceSettingsView(), /output device|interrupted/);
+    assert.doesNotMatch(p.voiceSettingsView(), /\p{Script=Han}|data-act="(replayMic|stopMicTest)"/u);
+    assert.match(p.voiceSettingsView(), /data-act="testMic"[^>]*>Test microphone</);
+  }
+  p.voiceAction("cancelVoice");
+  assert.ok(!p.sent.some(msg => msg.op === "stop"));
 });
 
 function dictationPanel(chooseVoiceDirectory, language = "zh-CN", windows = false) {
-  const sent = [];
+  const sent = [], notices = [];
   const view = panel(false, true, false, {
     navigator: { platform: "MacIntel", language },
     crypto: require("node:crypto"),
-    window: { panel: { windows, voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    window: { clearInterval, panel: { windows, voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    tell: text => notices.push(text),
     render() {},
   });
   view.configure({ type: "status", asyncAgent: true, configured: true });
@@ -962,7 +1017,7 @@ function dictationPanel(chooseVoiceDirectory, language = "zh-CN", windows = fals
       state: "ready", text: "校验通过", success: true, ...fields,
     });
   }
-  return { ...view, sent, reply };
+  return { ...view, sent, notices, reply };
 }
 
 test("speech settings follow the panel language and preserve the chosen folder", async () => {
@@ -1139,6 +1194,7 @@ test("returning from voice settings discards the draft and ignores any late fold
   p.reply();
   p.configure({ mode: "realtime" });
   assert.match(p.voiceSettingsView(), /仅用于普通模式听写/);
+  assert.doesNotMatch(p.voiceSettingsView(), /data-act="testMic"/);
 });
 
 test("directory picker cancellation, rejection and failed imports preserve the current source", async () => {

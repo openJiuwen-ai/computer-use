@@ -10,6 +10,8 @@ from itertools import count
 
 from computer_use.realtime_interface import Observation
 
+from computer_use_agent.turn_updates import turn_updates
+
 from .archive import failure_details
 from .commands import decode
 from .targets import scroll_step
@@ -70,6 +72,20 @@ class Frame:
         if "display" in state.get("screen", {}):
             state["screen"] = {k: state["screen"][k] for k in ("width", "height", "area", "accessibility")}
         return self.windows.project(self.view, state) if self.windows else state
+
+
+class _DispatchGuard:
+    """Cancellation during focus handoff must survive until the SDK's final check."""
+
+    def __init__(self, cancelled, updates):
+        self.cancelled = cancelled
+        self.updates = updates
+        self.aborted = False
+
+    def is_set(self):
+        if self.cancelled.is_set() or self.updates.blocked:
+            self.aborted = True
+        return self.aborted
 
 
 class Device:
@@ -181,20 +197,29 @@ class Device:
 
     async def execute(self, actor, call, frame, lines):
         failed = False
-        for line in lines:
+        updates = turn_updates.get()
+
+        async def skip(line):
+            if updates is not None and updates.held:
+                await updates.wait_ready()
             if self.cancelled.is_set():
                 raise asyncio.CancelledError
-            if failed:
-                self.journal.add(
-                    actor,
-                    "receipt",
-                    frame=frame.seq,
-                    call=call,
-                    request=line,
-                    status="not sent",
-                    effect="none",
-                    reason="Earlier command in this batch failed",
-                )
+            if not failed and not (updates is not None and updates.changed):
+                return False
+            self.journal.add(
+                actor,
+                "receipt",
+                frame=frame.seq,
+                call=call,
+                request=line,
+                status="not sent",
+                effect="none",
+                reason="Earlier command in this batch failed" if failed else "用户指令已更新，请按最新版继续。",
+            )
+            return True
+
+        for line in lines:
+            if await skip(line):
                 continue
             command = None
             try:
@@ -208,6 +233,8 @@ class Device:
                     sdk_line = self.windows.resolve(command["handle"], frame.view, call)
                 if isinstance(command.get("ref"), str):
                     ref = await asyncio.to_thread(frame.view.resolve_label, command["ref"])
+                    if await skip(line):
+                        continue
                     sdk_line = f"{command['op']} {ref}"
                     if "button" in command:
                         sdk_line += f" {command['button']}"
@@ -234,10 +261,9 @@ class Device:
                 )
                 failed = True
                 continue
+            cancel = self.cancelled if updates is None else _DispatchGuard(self.cancelled, updates)
             self.journal.add(actor, "submitted", call=call, request=line, command=command, frame=frame.seq)
-            task = asyncio.create_task(
-                asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=self.cancelled)
-            )
+            task = asyncio.create_task(asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=cancel))
             try:
                 receipt = await asyncio.shield(task)
             except asyncio.CancelledError:

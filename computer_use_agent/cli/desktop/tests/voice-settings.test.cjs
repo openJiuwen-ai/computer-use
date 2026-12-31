@@ -21,8 +21,13 @@ function panel(realtime = false, windows = false) {
   return { host, view, native, bridge };
 }
 
-test("Windows microphone checks stay separate from tasks and stale samples", async () => {
-  const {bridge, native, host, view} = panel(false, true);
+function testOnDesktops(name, check) {
+  for (const platform of ["macOS", "Windows"]) {
+    test(`${platform} ${name}`, () => check(panel(false, platform === "Windows")));
+  }
+}
+
+testOnDesktops("microphone checks stay separate from tasks and stale samples", async ({ bridge, native, host, view }) => {
   bridge.command({action:"mic_test", op:"start", request:"test"});
   assert.deepEqual(native.at(-1), {action:"listen", testMic:true, capture:"test"});
   bridge.command({action:"mic"});
@@ -44,8 +49,7 @@ test("Windows microphone checks stay separate from tasks and stale samples", asy
   assert.ok(!native.at(-1).testMic);
 });
 
-test("quiet drafts never start or update tasks and old captures cannot replace them", async () => {
-  const {bridge, native, host, view} = panel(false, true);
+testOnDesktops("quiet drafts stay local and ignore old captures", async ({ bridge, native, host, view }) => {
   bridge.command({action:"mic"});
   const capture = native.at(-1).capture;
   await bridge.native({type:"ready", capture});
@@ -60,8 +64,7 @@ test("quiet drafts never start or update tasks and old captures cannot replace t
   assert.equal(view.filter(m => m.type === "quiet_draft").length, 1);
 });
 
-test("inserting a quiet draft closes only its own capture without draining more speech", async () => {
-  const {bridge, native, host} = panel(false, true);
+testOnDesktops("inserting a quiet draft mutes only its own capture", async ({ bridge, native, host }) => {
   bridge.command({action:"mic"});
   const capture = native.at(-1).capture;
   await bridge.native({type:"ready", capture});
@@ -71,6 +74,45 @@ test("inserting a quiet draft closes only its own capture without draining more 
   bridge.command({action:"insert_quiet", capture});
   assert.equal(native.length, 2);
   assert.deepEqual(host.map(m => m.type), ["mic_open"]);
+});
+
+test("Mac helper disconnect releases the microphone test and rejects late samples", async () => {
+  const { bridge, native, host, view } = panel();
+  bridge.command({ action: "mic_test", op: "start", request: "probe" });
+  await bridge.native({ type: "unavailable" });
+  assert.ok(view.some(msg => msg.type === "mic_sample" && msg.capture === "probe" && msg.error));
+  await bridge.native({ type: "mic_sample", capture: "probe", done: true });
+  assert.ok(!view.some(msg => msg.done));
+  assert.equal(host.length, 0);
+  bridge.command({ action: "mic" });
+  assert.equal(native.at(-1).realtime, false);
+});
+
+test("Mac realtime keeps its original streaming microphone", () => {
+  const { bridge, native } = panel(true);
+  bridge.command({ action: "mic_test", op: "start", request: "probe" });
+  assert.deepEqual(native, []);
+  bridge.command({ action: "mic" });
+  assert.equal(native.at(-1).realtime, true);
+});
+
+test("desktop assistant keeps quiet speech local during foreground and background tasks", async () => {
+  for (const windows of [false, true]) {
+    for (const executionMode of ["foreground", "background"]) {
+      const { bridge, native, host, view } = panel(false, windows);
+      bridge.host({ type: "status", asyncAgent: true, configured: true, executionMode });
+      bridge.command({ action: "submit", text: "执行中" });
+      bridge.command({ action: "mic" });
+      const { capture } = native.at(-1);
+      await bridge.native({ type: "ready", capture });
+      await bridge.native({ type: "low_input", capture, level: -45 });
+      await bridge.native({ type: "quiet_draft", capture, text: "只保留草稿" });
+      assert.deepEqual(view.slice(-2).map(msg => msg.type), ["low_input", "quiet_draft"]);
+      bridge.command({ action: "insert_quiet", capture });
+      assert.deepEqual(native.at(-1), { action: "mute", capture });
+      assert.deepEqual(host.map(msg => msg.type), ["text", "mic_open"]);
+    }
+  }
 });
 
 test("microphone testing bypasses ASR warmup and releases its own worker", async t => {
