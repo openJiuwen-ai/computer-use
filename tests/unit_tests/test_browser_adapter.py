@@ -128,7 +128,7 @@ def test_empty_budget_is_not_a_playwright_infinite_timeout():
     assert attempt.dispatch == "notDispatched"
 
 
-def test_snapshot_does_not_export_ax_input_values():
+def test_snapshot_does_not_export_unclassified_ax_input_values():
     session = AsyncMock()
     frame = {"frameTree": {"frame": {"loaderId": "one"}}}
     session.send.side_effect = [

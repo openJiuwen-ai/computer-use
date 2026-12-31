@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = ["jsonschema>=4.18,<5", "playwright>=1.60,<2"]
-cdp = ["jsonschema>=4.18,<5", "websockets>=15,<17"]
+cdp = ["jsonschema>=4.18,<5", "websockets>=15,<17", "tld>=0.13.2,<1"]
 mcp = ["jsonschema>=4.18,<5", "mcp>=1.30,<2"]
 realtime = ["websockets>=15,<17", "python-socks[asyncio]>=2.8,<3", "pyyaml>=6.0,<7", "keyring>=25,<26"]
 live = ["openjiuwen-computeruse[agent,desktop]"]
@@ -57,6 +57,7 @@ agent = [
 
 [dependency-groups]
 test = [
+    "tld>=0.13.2,<1",
     "pyyaml>=6.0,<7",
     "websockets>=15,<17",
     "python-socks[asyncio]>=2.8,<3",
@@ -80,6 +81,8 @@ build = [
 dev = [{ include-group = "test" }, { include-group = "lint" }, { include-group = "build" }]
 
 [project.scripts]
+computer-use-chrome-host = "computer_use_browser.extension.windows:chrome"
+computer-use-msedge-host = "computer_use_browser.extension.windows:msedge"
 computer-use-realtime = "computer_use_agent.cli.realtime:cli"
 openjiuwen-cua = "computer_use_agent.cli.live:main"
 computer-use-mcp = "computer_use_mcp.server:cli"
@@ -94,6 +97,7 @@ include-package-data = false
 license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 
 [tool.setuptools.package-data]
+"computer_use_browser.extension" = ["assets/*.js", "assets/*.json", "assets/*.html", "assets/*.css"]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use.skills" = ["compile-app/SKILL.md"]

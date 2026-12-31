@@ -29,6 +29,8 @@ These extras connect to a separately installed browser. The SDK does not redistr
 |---|---|---|---|---|
 | browser | playwright | >=1.60,<2 | Apache-2.0 | PyPI package `playwright` (`https://github.com/microsoft/playwright-python`) |
 | cdp | websockets | >=15,<17 | BSD-3-Clause | PyPI package `websockets` (`https://github.com/python-websockets/websockets`) |
+| cdp | tld | >=0.13.2,<1 | MPL-1.1 OR GPL-2.0-only OR LGPL-2.1-or-later | PyPI package `tld` (`https://github.com/barseghyanartur/tld`) |
+| cdp | Public Suffix List data | shipped by tld | MPL-2.0 | `tld/res/effective_tld_names.dat.txt` (`https://publicsuffix.org/`) |
 
 ### Optional agent host dependencies
 

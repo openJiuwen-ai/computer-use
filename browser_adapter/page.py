@@ -146,7 +146,7 @@ class BoundPage:
             self.observing = False
 
     async def snapshot(self, *, cursor=None, after=None, focus=None, watch=None, query=None) -> dict:
-        """Return accessible names and roles without exporting password/form values."""
+        """Return accessible controls and verified ordinary field values, excluding protected inputs."""
         info = _target((await self.session.send("Target.getTargetInfo"))["targetInfo"])
         if self.prefetch:
             different_focus = watch != "read" and tuple(focus or ()) != self.prefetch.keys

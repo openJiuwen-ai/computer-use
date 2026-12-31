@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Jiuwen CUA · 浏览器助手",
+  "version": "0.1.0",
+  "minimum_chrome_version": "125",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq+7Gc9lkwGlj6wb69aFlMWv4u+tWKiUq4ajK9MQGwt8E4lP6no5CCvrB9vSdffF+N5KSdMstXGnro/Sow/bnGfvHlHJMoV1H+Zf2jxKYLSdkfr5bsVdNLffKRbPfPadtsreigFhy7R2qZV6u7pv0TfacJuE0XU3jnNVAT9tjb6hHMUEpJJVJuh+UUB3w2Gn0MghWzBgcPvE51y/elk3cVsRQzcEBlDVe5CpvMmQAgtFjxyX9XkA9pIjrq7YATEY5exB3NJcP4Iqk0/qfFXEJFqqTrPl1qt76jpJDiI1NqJGC8qpYS04Viz9yWEy5UVyn7F9iptzxZTQHI/YAHNks7QIDAQAB",
+  "description": "将获准的网站交给本机 computer-use SDK，沿用当前浏览器资料。点击图标管理网站授权或停止操作。",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "nativeMessaging",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "manage.html",
+    "default_title": "Jiuwen CUA 网站权限"
+  }
+}

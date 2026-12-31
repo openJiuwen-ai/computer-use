@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...controls import IS_PROTECTED_FIELD
+from ...controls import IS_PROTECTED_FIELD, matched_value
 from ...protocols import Attempt, Rejected, check_document
 from ...refs import is_canvas_ref
 from ..cdp.locator import interact as interact_cdp
@@ -43,6 +43,7 @@ async def interact(tab: BoundPage, action: dict, attempt: Attempt) -> dict | Non
             check_document(action, (await tab.frame())["loaderId"])
         return value
     await preflight(element, attempt)
+    already_set = False
     if kind == "drag":
         destination = await resolve(tab.page, action["to"], attempt)
         await preflight(destination, attempt)
@@ -52,15 +53,27 @@ async def interact(tab: BoundPage, action: dict, attempt: Attempt) -> dict | Non
     elif kind == "type":
         if not isinstance(action.get("text"), str):
             raise Rejected("invalid_text")
-        if await element.evaluate(IS_PROTECTED_FIELD, timeout=attempt.remaining()):
-            raise Rejected("requires_user_input")
         if not await element.is_editable(timeout=attempt.remaining()):
             raise Rejected("target_not_editable")
+        state = await element.evaluate(
+            """(el, text) => {
+                if ((isProtectedField)(el)) return "protected";
+                return (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)
+                    && text !== "" && el.value === text ? "matched" : "pending";
+            }""".replace("isProtectedField", IS_PROTECTED_FIELD),
+            action["text"],
+            timeout=attempt.remaining(),
+        )
+        if state == "protected":
+            raise Rejected("requires_user_input")
+        already_set = state == "matched"
     if original != (await tab.frame())["loaderId"]:
         raise Rejected("document_changed")
     if kind == "click":
         await element.click(timeout=attempt.begin_write())
     elif kind == "type":
+        if already_set:
+            return matched_value()
         await element.fill(action["text"], timeout=attempt.begin_write())
     else:
         await element.drag_to(destination, timeout=attempt.begin_write())

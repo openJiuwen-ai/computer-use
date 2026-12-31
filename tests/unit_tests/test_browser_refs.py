@@ -122,3 +122,47 @@ def test_color_scheme_only_returns_known_values_from_isolated_world(value, expec
     assert session.send.await_args_list[-2].args[1]["contextId"] == 19
     commands = [call.args[0] for call in session.send.await_args_list]
     assert commands.count("Accessibility.getFullAXTree") == int(not use_dom)
+
+
+def test_editor_uses_live_value_after_classification_not_raw_ax_or_its_descendants():
+    session = AsyncMock()
+    frame = {"frameTree": {"frame": {"id": "main", "loaderId": "doc"}}}
+    nodes = [
+        {**_node(1, "textbox", "Search", children=[3]), "value": {"value": "old"}},
+        {**_node(2, "textbox", "Code"), "value": {"value": "secret"}},
+        _node(3, "StaticText", "protected child", parent=1),
+        {**_node(4, "textbox", "Replaced"), "value": {"value": "private"}},
+    ]
+    session.send.side_effect = [
+        {"targetInfo": {"targetId": "A", "title": "Page", "url": "about:blank"}},
+        frame, {"nodes": nodes}, {"executionContextId": 12},
+        {"object": {"objectId": "h1"}}, {"result": {"value": "冰岛"}}, {},
+        {"object": {"objectId": "h2"}}, {"result": {"value": None}}, {},
+        RuntimeError("gone"), frame,
+    ]
+    result = asyncio.run(BoundPage(None, session, "A").snapshot())
+    assert result["text"].splitlines() == [
+        '[e1] textbox Search [value="冰岛"]', "[e2] textbox Code", "[e3] textbox Replaced",
+    ]
+    requests = [call.args for call in session.send.await_args_list]
+    assert [data["backendNodeId"] for method, *args in requests for data in args if method == "DOM.resolveNode"] == [
+        1, 2, 4,
+    ]
+    assert requests.count(("Runtime.releaseObject", {"objectId": "h1"})) == 1
+    assert requests.count(("Runtime.releaseObject", {"objectId": "h2"})) == 1
+
+
+def test_navigation_while_classifying_fields_invalidates_the_observation():
+    session = AsyncMock()
+    nodes = [{**_node(1, "textbox", "Where"), "value": {"value": "old"}}]
+    session.send.side_effect = [
+        {"targetInfo": {"targetId": "A", "title": "Page", "url": "about:blank"}},
+        {"frameTree": {"frame": {"id": "main", "loaderId": "before"}}},
+        {"nodes": nodes},
+        {"executionContextId": 12},
+        {"object": {"objectId": "form"}},
+        {"result": {"value": "old"}}, {},
+        {"frameTree": {"frame": {"id": "main", "loaderId": "after"}}},
+    ]
+    with pytest.raises(Rejected, match="document_changed"):
+        asyncio.run(BoundPage(None, session, "A").snapshot())
