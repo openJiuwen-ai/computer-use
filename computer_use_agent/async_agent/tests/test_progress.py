@@ -135,6 +135,36 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("首行以 fact HIGH 开头", prompts[2])
         self.assertNotIn("命令之后另写一行 HIGH", str(main))
 
+    async def test_rejected_wrapper_survives_only_in_the_error_receipt(self):
+        async def unexpected():
+            self.fail("no background work expected")
+
+        broken = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="click">\n</｜｜DSML｜｜ calls>'
+        _, main, _, sent = await self.play([broken, "done ok"], unexpected)
+        self.assertEqual(sent, [])
+        messages = main[1]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "user"])
+        self.assertEqual(sum(p.get("text", "").startswith("实际回执：") for p in messages[-1]["content"]), 1)
+        receipt = json.loads(messages[-1]["content"][0]["text"].removeprefix("实际回执："))
+        self.assertEqual(receipt["request"], broken)
+        self.assertEqual(receipt["code"], "syntax")
+        self.assertEqual(receipt["effect"], "none")
+        self.assertIn("plain text", receipt["reason"])
+
+    async def test_terminator_stays_on_the_wire_not_in_answer_instructions(self):
+        async def unexpected():
+            self.fail("no background work expected")
+
+        script = ["fact note\nkey tab\nEND", "think check", "done ok\nEND"]
+        levels, main, _, sent = await self.play(script, unexpected)
+        self.assertEqual(levels, [True, False, True])
+        self.assertEqual(sent, ["key tab"])
+        for request in main:
+            self.assertEqual(request["stop"], ["\nEND"])
+            self.assertNotIn("写 END", request["messages"][0]["content"])
+            state = json.loads(request["messages"][-1]["content"][-1]["text"])
+            self.assertNotIn("写 END", state["本轮"])
+
     async def test_bare_high_is_only_a_failed_receipt_and_does_not_change_effort(self):
         async def monitor():
             return stream("OK")
