@@ -28,18 +28,7 @@ from computer_use_agent.cli.config import MissingModel, build, load, read
 from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_session import _STOPPED, _UNCONFIRMED, Session
-
-_SPEECH = """Speech: each numbered utterance replaces earlier versions of that utterance only.
-Even 终稿 can contain homophones, misspellings, omissions or misplaced sentence breaks.
-Use context and the current UI to silently correct clear transcription errors in speech only. Preserve typed input.
-If ambiguity could change the action, target, amount or exact wording, ask before acting on it.
-Apply later instructions to earlier goals, including cancellations. Keep unaffected goals.
-While 未定稿, immediately do clear, authorized, reversible steps. Judge reversibility by actual effects.
-Separate them from hard-to-undo steps (send, publish, delete, etc.) which MUST wait for 终稿.
-End with WAIT alone only while awaiting 终稿. Never infer consent from finalization.
-After corrections inspect actual effects. Repair only verified reversible changes you made, preserving user edits.
-For irreversible or uncertain effects ask before remediation. Never repeat an effect.
-On 识别失败 preserve progress, never use the failed text as final, ask only for missing input."""
+from computer_use_agent.turn_updates import SPEECH as _SPEECH
 
 _COMMANDS = (
     _SPEECH
@@ -398,7 +387,7 @@ async def _switch(key, active, open_model, write, *, store=None, edit=None):
         return (key, ready, generation, stack.pop_all()), ""
 
 
-async def _model_action(store, event, selected, active, send):
+async def _model_action(store, event, selected, active, send, *, execution="background"):
     """Probing and catalogue edits leave the current generation and its conversation intact."""
     action, key = event["action"], event.get("modelId")
     result = {"type": "model_result", "request": event.get("request")}
@@ -410,14 +399,17 @@ async def _model_action(store, event, selected, active, send):
 
             text = await test_connection(await asyncio.to_thread(store.preview, event), desktop=store.desktop)
         else:
-            if action == "delete_model":
+            if action == "save_model":
+                await asyncio.to_thread(store.save, event)
+                text = "已保存实时模型，可在模型列表中选择。"
+            elif action == "delete_model":
                 await asyncio.to_thread(store.delete, key, selected)
                 text = "已删除模型。"
             else:
                 await asyncio.to_thread(store.set_default, key)
                 text = "已设为默认模型，下次启动时生效。"
             result.update(store.panel(selected))
-            if store.desktop and active and getattr(active, "execution_mode", None) != "background":
+            if store.desktop and execution == "foreground":
                 result.update(executionMode="foreground", globalInput=True)
     except SelectionError as error:
         send(dict(result, success=False, text=str(error)))
@@ -487,6 +479,13 @@ async def serve(
     ordinary_settings = None
     common = store.common if store else catalog.common if catalog else {}
 
+    def configure_realtime_input(stream):
+        if desktop:
+            stream.allow_global_input = execution == "foreground" and not restricted
+            stream.input_mode = "foreground" if stream.allow_global_input else "default"
+        else:
+            stream.allow_global_input = common.get("allow_global_input") is True and not restricted
+
     async def open_model(stack, key, send, *, draft=None, diagnostics=False, target=None):
         nonlocal ordinary_settings
         realtime = draft.get("protocol") == "realtime" if draft else modes.get(key) == "realtime"
@@ -532,7 +531,7 @@ async def serve(
                 entry = await asyncio.to_thread(catalog.realtime, key) if catalog else None
             bridge = Stream.prepare(send, realtime_config, entry=entry)
         bridge.dev = dev
-        bridge.allow_global_input = common.get("allow_global_input") is True and not restricted
+        configure_realtime_input(bridge)
         stack.push_async_callback(bridge.close)
         return bridge
 
@@ -636,7 +635,7 @@ async def serve(
                 continue
             if desktop and action == "frontend_event":
                 data = event.get("data")
-                if not active or not isinstance(event.get("kind"), str):
+                if mode == "realtime" or not active or not isinstance(event.get("kind"), str):
                     continue
                 if isinstance(data, dict) and not {"kind", "self"} & data.keys():
                     active.frontend_event(event)
@@ -651,6 +650,11 @@ async def serve(
                     execution = target
                 elif active.busy:
                     reason = "请等待当前任务和语音处理结束。"
+                elif target != execution and mode == "realtime":
+                    # Realtime turns open a fresh session and device for the selected mode.
+                    execution = target
+                    configure_realtime_input(active)
+                    fields = panel_fields()
                 elif target != execution:
                     if standby is None:
                         ready, reason = await _switch(selected, active, partial(open_model, target=target), write)
@@ -669,7 +673,7 @@ async def serve(
                         "success": not reason,
                         "asyncAgent": True,
                         "executionMode": execution,
-                        "globalInput": configured and execution == "foreground",
+                        "globalInput": configured and fields["globalInput"],
                         "conversation": fields.get("conversation"),
                         "diagnostics": getattr(active, "diagnostics", False),
                         "text": reason,
@@ -682,18 +686,25 @@ async def serve(
                     continue
                 if logs_task and not logs_task.done():
                     send({"type": "log_result", "op": op, "success": False, "text": "日志处理中，请稍后重试。"})
-                elif active:
+                elif active and mode == "normal":
                     logs_task = asyncio.create_task(active.activity_logs(op))
                 else:
                     from .async_session import manage_logs
 
                     logs_task = asyncio.create_task(manage_logs(send, op))
                 continue
-            if action in ("export_diagnostics", "open_diagnostics") and active and fields.get("asyncAgent"):
-                await active.diagnostic_action(action)
+            if desktop and action in ("export_diagnostics", "open_diagnostics"):
+                if mode == "normal" and active:
+                    await active.diagnostic_action(action)
                 continue
-            if store and action in ("test_model", "delete_model", "default_model"):
-                await _model_action(store, event, selected, active, send)
+            save_profile = (
+                desktop
+                and action == "save_model"
+                and event.get("protocol") == "realtime"
+                and (not selected or event.get("modelId") != selected)
+            )
+            if store and (save_profile or action in ("test_model", "delete_model", "default_model")):
+                await _model_action(store, event, selected, active, send, execution=execution)
                 if catalog is not store.catalog:
                     catalog = store.catalog
                     modes = {key: catalog.mode(key) for key in catalog.entries}
@@ -815,7 +826,10 @@ async def launch(args, settings):
         from .async_session import AsyncModels
 
         models = AsyncModels()
-        async with _panel_channel(**_panel_options(models, async_agent=True, **extra)) as (reader, write):
+        options = _panel_options(models, async_agent=True, **extra)
+        if models.catalog and models.catalog.mode(models.catalog.default) == "realtime":
+            options["realtime"] = True
+        async with _panel_channel(**options) as (reader, write):
             await serve(reader, write, store=models, normal=models.open, **extra)
         return None
 
@@ -971,12 +985,7 @@ def main(argv=None):
             entry = args.catalog.entries[args.model_id]
             client = entry.get("model_client_config")
             base = entry.get("api_base") or (client.get("api_base") if isinstance(client, dict) else None)
-            args.async_agent = (
-                args.catalog.protocol(args.model_id) != "realtime"
-                and isinstance(base, str)
-                and bool(base.strip())
-                and cli_config.desktop_by_default()
-            )
+            args.async_agent = isinstance(base, str) and bool(base.strip()) and cli_config.desktop_by_default()
         separate = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
         standalone_realtime = args.realtime and separate and not args.catalog
         if standalone_realtime and not args.voice:

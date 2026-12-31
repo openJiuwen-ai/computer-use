@@ -3,12 +3,15 @@
 import asyncio
 import base64
 import json
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import count
 
-from computer_use.realtime_interface import Observation
+from computer_use.realtime_interface import MENU_SETTLE_MS, Observation
+
+from computer_use_agent.turn_updates import turn_updates
 
 from .archive import failure_details
 from .commands import decode
@@ -51,6 +54,12 @@ def _input_evidence(impact, op):
     return evidence
 
 
+def has_menu(frame):
+    # A closing menu can keep its own window after its items disappear.
+    tree = frame.state().get("tree") or ""
+    return re.search(r"(?m)^(?:[ \t]*\d+ menu item\b|Menu for (?:W\d+|window=\d+):)", tree)
+
+
 def desktop_handles(port):
     return getattr(port, "scope", "desktop") == "desktop"
 
@@ -73,6 +82,20 @@ class Frame:
         if "display" in state.get("screen", {}):
             state["screen"] = {k: state["screen"][k] for k in ("width", "height", "area", "accessibility")}
         return self.windows.project(self.view, state) if self.windows else state
+
+
+class _DispatchGuard:
+    """Cancellation during focus handoff must survive until the SDK's final check."""
+
+    def __init__(self, cancelled, updates):
+        self.cancelled = cancelled
+        self.updates = updates
+        self.aborted = False
+
+    def is_set(self):
+        if self.cancelled.is_set() or self.updates.blocked:
+            self.aborted = True
+        return self.aborted
 
 
 class Device:
@@ -183,15 +206,38 @@ class Device:
                 data["image_xy_source"] = source + "，不代表实际命中。用最新截图核对目标与效果。"
         self.journal.add(actor, "receipt", **data)
 
+    async def _skip(self, actor, call, frame, line, failed=False):
+        updates = turn_updates.get()
+        if updates is not None and updates.held:
+            await updates.wait_ready()
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+        if not failed and not (updates is not None and updates.changed):
+            return False
+        self.journal.add(
+            actor,
+            "receipt",
+            frame=frame.seq,
+            call=call,
+            request=line,
+            status="not sent",
+            effect="none",
+            reason="Earlier command in this batch failed" if failed else "用户指令已更新，请按最新版继续。",
+        )
+        return True
+
     async def _web_step(self, actor, call, frame, raw):
         # Keep page text and arguments out of panel events. The decision frame holds the receipt.
+        if await self._skip(actor, call, frame, "browser_action"):
+            return
         command = {"op": "browser_action"}
         self.journal.add(actor, "submitted", call=call, frame=frame.seq, command=command, request="browser_action")
         acquire = getattr(self.port, "wait_for_input", None)
         if acquire is not None:
             await asyncio.to_thread(acquire, self.cancelled)
-        if self.cancelled.is_set():
-            raise asyncio.CancelledError
+        # Both the submission callback and input handoff can stop or supersede this action.
+        if await self._skip(actor, call, frame, "browser_action"):
+            return
         receipt, image = await self.web.call(raw)
         status = receipt["status"]
         effects = [attempt.get("dispatch") for attempt in receipt.get("attempts", [])]
@@ -220,20 +266,10 @@ class Device:
                 await self.refresh()
                 return
         failed = False
+        updates = turn_updates.get()
+
         for line in lines:
-            if self.cancelled.is_set():
-                raise asyncio.CancelledError
-            if failed:
-                self.journal.add(
-                    actor,
-                    "receipt",
-                    frame=frame.seq,
-                    call=call,
-                    request=line,
-                    status="not sent",
-                    effect="none",
-                    reason="Earlier command in this batch failed",
-                )
+            if await self._skip(actor, call, frame, line, failed):
                 continue
             command = None
             try:
@@ -247,6 +283,8 @@ class Device:
                     sdk_line = self.windows.resolve(command["handle"], frame.view, call)
                 if isinstance(command.get("ref"), str):
                     ref = await asyncio.to_thread(frame.view.resolve_label, command["ref"])
+                    if await self._skip(actor, call, frame, line):
+                        continue
                     sdk_line = f"{command['op']} {ref}"
                     if "button" in command:
                         sdk_line += f" {command['button']}"
@@ -273,10 +311,9 @@ class Device:
                 )
                 failed = True
                 continue
+            cancel = self.cancelled if updates is None else _DispatchGuard(self.cancelled, updates)
             self.journal.add(actor, "submitted", call=call, request=line, command=command, frame=frame.seq)
-            task = asyncio.create_task(
-                asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=self.cancelled)
-            )
+            task = asyncio.create_task(asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=cancel))
             try:
                 receipt = await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -287,6 +324,25 @@ class Device:
             self._record(actor, call, frame, line, command, receipt)
             failed = not receipt.ok
         await self.refresh()
+        return not failed
+
+    async def settle_menu(self, old):
+        new, trace = self.current, self.journal.trace
+        # A highlighted entry can outlive the input that accepted it. One
+        # extra sample only while both views show a menu, never a retry.
+        if not (has_menu(old) and has_menu(new)):
+            return
+        last = next(
+            (e["end"] for e in reversed(trace.log["events"]) if e["kind"] == "dispatch"),
+            None,
+        )
+        if last is None or last < old.observed_ms:
+            return
+        remaining = last + MENU_SETTLE_MS - trace.now()
+        if remaining > 0:
+            trace.event("menu_sample", frame=new.seq, delay_ms=remaining)
+            await asyncio.sleep(remaining / 1000)
+            await self.refresh()
 
     async def _wait(self, actor, call, frame, line, command):
         if "ms" in command:

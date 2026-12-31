@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import AVFoundation
+import CoreAudio
 
 /// The tap owns its source buffers only for the duration of its callback.
 /// Convert synchronously there, then let the main actor drain whole chunks.
@@ -147,11 +148,35 @@ final class MicrophonePCM {
     }
 }
 
+private extension AVAudioInputNode {
+    // Read the device bound to this engine. The system default may already point to another input.
+    var inputDevice: (id: AudioDeviceID, name: String)? {
+        guard let unit = audioUnit else { return nil }
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: id))
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, &size)
+            == noErr, id != kAudioObjectUnknown
+        else { return nil }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout.size(ofValue: name))
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name) == noErr, let name else {
+            return (id, "#\(id)")
+        }
+        return (id, name.takeRetainedValue() as String)
+    }
+}
+
 /// Owns one permission request or recording. No access is requested at panel launch.
 @MainActor final class Microphone {
     private let requestAccess: (@escaping @Sendable (Bool) -> Void) -> Void
     private var recording: Recording?
     var capturedAt: TimeInterval? { recording?.capture?.pcm.capturedAt }
+    var inputKey: String { recording?.capture?.inputKey ?? "" }
+    fileprivate var inputName: String { recording?.capture?.inputName ?? "" }
+    fileprivate var inUse: Bool { recording != nil }
 
     // One user gesture can outlive several short-lived hardware configurations.
     @MainActor private final class Recording {
@@ -282,6 +307,15 @@ final class MicrophonePCM {
         private let format: AVAudioFormat
         private let engine = AVAudioEngine()
         private var observer: NSObjectProtocol?
+        // Only local dictation and the microphone test need device metadata.
+        private lazy var device = engine.inputNode.inputDevice
+        var inputName: String { device?.name ?? "" }
+        private(set) lazy var inputKey: String = {
+            guard let device else { return UUID().uuidString }
+            let source = engine.inputNode.inputFormat(forBus: 0).streamDescription.pointee
+            return "\(device.id)/\(source.mSampleRate)/\(source.mChannelsPerFrame)/\(source.mFormatID)"
+                + "/\(source.mFormatFlags)/\(source.mBitsPerChannel)"
+        }()
 
         init?() {
             let input = engine.inputNode
@@ -328,5 +362,113 @@ final class MicrophonePCM {
         }
 
         deinit { stop() }
+    }
+}
+
+/// The probe shares microphone ownership with dictation, but never opens a recognition stream.
+@MainActor final class MicrophoneTest {
+    private static let byteCount = 5 * 16000 * MemoryLayout<Int16>.size
+    private let microphone: Microphone
+    private let gate: (Int, Float) -> Float
+    private let send: ([String: Any]) -> Void
+    private var capture = ""
+    private var audio = Data()
+    private var player: AVAudioPlayer?
+    var active: Bool { !capture.isEmpty }
+    private var recording: Bool { active && audio.count < Self.byteCount }
+
+    init(microphone: Microphone, gate: @escaping (Int, Float) -> Float, send: @escaping ([String: Any]) -> Void) {
+        self.microphone = microphone
+        self.gate = gate
+        self.send = send
+    }
+
+    func control(_ action: String, capture key: String) {
+        guard !key.isEmpty else { return }
+        switch action {
+        case "listen":
+            guard !active, !microphone.inUse else {
+                send(["type": "mic_sample", "capture": key, "error": "请等待任务结束并关麦。"])
+                return
+            }
+            capture = key
+            microphone.start(
+                onChunk: { [weak self] bytes, level in
+                    guard let self, self.capture == key, self.recording else { return }
+                    self.accept(bytes, level: level)
+                }, onError: { [weak self] message in
+                    guard let self, self.capture == key, self.recording else { return }
+                    self.fail(message)
+                }, onReady: { [weak self] in self?.watchProgress(key) })
+        case "replay" where key == capture && !recording: replay()
+        case "mute" where key == capture: stop()
+        default: break
+        }
+    }
+
+    // A device can stop delivering audio after startup without announcing a route change.
+    private func watchProgress(_ key: String) {
+        let received = audio.count
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.capture == key, self.recording else { return }
+            if self.audio.count == received {
+                self.fail("未收到麦克风音频，请检查声音输入设备。")
+            } else {
+                self.watchProgress(key)
+            }
+        }
+    }
+
+    private func accept(_ bytes: Data, level: Float) {
+        // MicrophonePCM emits whole 100 ms blocks until stop() flushes its tail synchronously.
+        audio.append(bytes)
+        let done = !recording
+        let device = microphone.inputName
+        if done { microphone.stop() }
+        send(["type": "mic_audio", "capture": capture, "device": device,
+              "level": level, "gate": gate(bytes.count / 2, level),
+              "pcm": bytes.base64EncodedString(), "done": done])
+    }
+
+    private func fail(_ message: String) {
+        let key = capture
+        stop()
+        send(["type": "mic_sample", "capture": key, "error": message])
+    }
+
+    private func replay() {
+        player?.stop()
+        player = try? AVAudioPlayer(data: wave())
+        if player?.play() != true { fail("无法回放录音，请检查声音输出设备。") }
+    }
+
+    // AVAudioPlayer can play a WAVE buffer directly, without creating a temporary file.
+    private func wave() -> Data {
+        var data = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(36 + audio.count))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))  // Linear PCM
+        append(UInt16(1))  // Mono
+        append(UInt32(16000))
+        append(UInt32(32000))
+        append(UInt16(2))
+        append(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        append(UInt32(audio.count))
+        data.append(audio)
+        return data
+    }
+
+    func stop() {
+        let wasRecording = recording
+        capture = ""
+        audio = Data()
+        player?.stop()
+        player = nil
+        if wasRecording { microphone.stop() }
     }
 }

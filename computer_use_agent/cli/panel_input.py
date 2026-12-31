@@ -29,16 +29,36 @@ class Phrase:
 
 
 class SpeechInput:
-    """Session owns this object. The rail consumes changes only at model boundaries."""
+    """The session owns one ordered instruction set. Decisions consume it at model boundaries."""
 
     def __init__(self, typed=""):
         self.typed = typed
+        self._supplements = {}
         self.phrases = {}
         self._opening = set()
         self._ready = asyncio.Event()
         self._ready.set()
+        self._updated = asyncio.Event()
         self.changed = False
         self.confirmed = False
+
+    @classmethod
+    def start(cls, event):
+        guards = event.get("guards", [])
+        if not isinstance(guards, list) or not all(isinstance(k, str) and k for k in guards):
+            return None
+        inputs = cls()
+        if event.get("event") not in ("update", "final") or not inputs.receive(event):
+            return None
+        for capture in guards:
+            inputs.gate(capture, True)
+        return inputs
+
+    def append(self, text):
+        # Keep typed supplements in their original position when a phrase is corrected.
+        self._supplements.setdefault(len(self.phrases), []).append(text)
+        self.changed = True
+        self._updated.set()
 
     @property
     def held(self):
@@ -57,8 +77,15 @@ class SpeechInput:
         while self.held:
             await self._ready.wait()
 
+    async def wait_settled(self):
+        """Keep a provisional answer open until confirmation or a replacement decision."""
+        while self.held or (self.unfinished and not self.changed):
+            self._updated.clear()
+            await self._updated.wait()
+
     def release(self):
         self._ready.set()
+        self._updated.set()
 
     def gate(self, capture, waiting):
         if waiting:
@@ -69,6 +96,7 @@ class SpeechInput:
             self._ready.clear()
         else:
             self._ready.set()
+        self._updated.set()
 
     def receive(self, event):
         """Return None for stale duplicates, False for malformed frames."""
@@ -121,8 +149,10 @@ class SpeechInput:
         if not (self.changed or self.confirmed):
             return ""
         lines = [self.typed] if self.typed else []
+        lines.extend(self._supplements.get(0, ()))
         for number, phrase in enumerate(self.phrases.values(), 1):
             lines.append(phrase.describe(number))
+            lines.extend(self._supplements.get(number, ()))
             phrase.seen = phrase.version
         self.changed = self.confirmed = False
         return "当前有效指令（同一句只采用最新版，先核对已有操作，不重复执行）\n" + "\n".join(lines)

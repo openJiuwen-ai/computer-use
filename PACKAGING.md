@@ -59,7 +59,7 @@ python3 scripts/macos_signing.py --team-id "${APPLE_TEAM_ID:?}" dist/macos-relea
 
 两端从本次构建的本机 wheel 安装 `[desktop,agent]`，编译 wheel 自带的 TypeScript，按 npm 锁定版本校验 Electron 发行包的 SHA-256。安装包自带 Python、驱动、语音解码库、`keyring`、原版 ComputerUseAgent、MCP 和界面运行时。用户无需安装 Python、Node 或编译器。桌面安装包默认内置 SenseVoice Small INT8 权重和词表（未压缩约 240 MB），首次听写可离线加载。SDK wheel 和源码发行包不含模型权重。
 
-启动器通过 `openjiuwen-cua --async-agent` 打开[桌面助手](computer_use_agent/async_agent/README.md#桌面助手)，默认使用前台模式。切换到后台操作时才加载原版 Agent 并使用禁止全局输入的本地 MCP。模型沿用配置文件顶层 `models` 和系统凭据库，可在悬浮窗中配置并测试连接。原生 Realtime 仍按[完整安装说明](README_CN.md#传统-agent-与原生实时模式)配置 `live` 并运行 `openjiuwen-cua --legacy`。
+启动器通过 `openjiuwen-cua --async-agent` 打开[桌面助手](computer_use_agent/async_agent/README.md#桌面助手)，默认使用后台模式。模型沿用配置文件顶层 `models` 和系统凭据库，可在悬浮窗中配置并测试连接。安装包包含 [Realtime 连接依赖](docs/realtime.md#在悬浮窗中配置模型)。实时模型沿用当前执行方式。前台使用全局键鼠，后台使用定向操作。
 
 构建脚本使用 [Python 发行依赖约束](scripts/desktop_constraints.txt)，只安装二进制 wheel。组装时用内置 Python 的 `-I -B` 模式检查默认入口未加载原版 Agent、后台 Agent 能创建并从 MCP 子进程列出桌面工具，再由执行进程回报解释器的隔离和字节码设置。此检查不调用模型或操作桌面。发布前另行实测两种模式和切换。
 

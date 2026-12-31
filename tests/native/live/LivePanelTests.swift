@@ -20,12 +20,12 @@ import Foundation
     var phrases = [FakePhrase]()
 
     func begin(_ report: @escaping (DictationEvent) -> Void) {
-        stream = DictationStream(report: report) { [unowned self] callback in
+        stream = DictationStream(report: report) { [unowned self] _, callback in
             let phrase = FakePhrase(callback)
             self.phrases.append(phrase)
             return phrase
         }
-        stream.ready()
+        stream.ready(inputKey: "test")
     }
 
     func feed(_ count: Int, _ value: UInt8 = 0) {
@@ -125,11 +125,11 @@ import Foundation
 
         var frames = [[String: Any]]()
         let decoder = DictationDecoder { frames.append($0) }
-        let old = decoder.open { _ in fatalError("Stale decoder result") }
+        let old = decoder.open("test") { _ in fatalError("Stale decoder result") }
         try old.append(Data([1, 2]), pause: false)
         old.cancel()
         var words = [String]()
-        let new = decoder.open { if case .transcript(let text, _, _, _) = $0 { words.append(text) } }
+        let new = decoder.open("test") { if case .transcript(let text, _, _, _) = $0 { words.append(text) } }
         try new.append(Data([3, 4]), pause: true)
         new.finish()
         precondition(frames.count == 4 && frames[1]["cancel"] as? Bool == true)
