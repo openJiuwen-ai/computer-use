@@ -4,13 +4,13 @@
 
 import asyncio
 import json
-import sys
 import threading
-from types import SimpleNamespace
 
 import pytest
 from computer_use_mcp import server
-from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker, description, input_schema, project
+from computer_use.browser.schema import INPUT_SCHEMA, input_schema
+from computer_use.browser.worker import BrowserWorker
+from computer_use_mcp.browser import description, project
 from mcp import types
 
 
@@ -20,7 +20,7 @@ async def _request(host, name, **arguments):
 
 
 def _install(monkeypatch, session):
-    monkeypatch.setitem(sys.modules, "computer_use.browser", SimpleNamespace(BrowserSession=session))
+    monkeypatch.setattr("computer_use.browser.BrowserSession", session)
 
 
 def test_browser_only_owns_session_and_preserves_grounding(monkeypatch):
@@ -77,7 +77,7 @@ def test_browser_only_owns_session_and_preserves_grounding(monkeypatch):
         finally:
             await host.close()
             await host.close()
-        assert (await host.browser.call(click)).structuredContent["reason"] == "session_closed"
+        assert (await host.browser.call(click))["reason"] == "session_closed"
 
     asyncio.run(run())
     assert [event[1:] for event in events] == [
@@ -118,7 +118,7 @@ def test_cancel_stops_input_before_accepting_another_action(monkeypatch):
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert await asyncio.to_thread(cancelled.wait, 3)
-            assert (await worker.call({"kind": "tabs"})).structuredContent["reason"] == "session_busy"
+            assert (await worker.call({"kind": "tabs"}))["reason"] == "session_busy"
         finally:
             release.set()
             await worker.close()
@@ -143,7 +143,7 @@ def test_browser_error_keeps_effect_unknown_without_exposing_details(monkeypatch
         worker = BrowserWorker()
         try:
             result = await worker.call({"kind": "snapshot"})
-            assert result.isError and result.structuredContent["status"] == "unknown"
+            assert result["status"] == "unknown"
             assert "private draft" not in str(result)
         finally:
             await worker.close()

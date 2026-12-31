@@ -13,6 +13,7 @@ from .history import SUMMARY
 from .progress import Progress
 from .replies import history_content, output_lines
 from .targets import evidence
+from .web import GUIDE
 from .wire import Trace, View
 
 SYSTEM = {
@@ -54,6 +55,7 @@ def system_prompt(*, desktop, selection):
         control,
     ]
     if desktop:
+        lines.append(GUIDE)
         lines.append('整栏改写用 replace 编号 "单行新值"，指定控件并替换全部内容。type 在当前焦点输入。')
         if sys.platform == "win32":
             lines.append('open "应用名" 使用开始菜单名称。无障碍信息不可用时只根据当前截图定位。')
@@ -79,7 +81,8 @@ def observation(frame, events, deep, previous=None):
             continue
         parts.append({"type": "text", "text": text})
     if frame.image:
-        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + frame.image}})
+        mime = "png" if getattr(frame, "web", None) is not None else "jpeg"
+        parts.append({"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + frame.image}})
     parts.append(
         {
             "type": "text",
@@ -105,7 +108,7 @@ def has_menu(frame):
 
 
 class Serial:
-    def __init__(self, port, http, journal, goal, cancelled, notify, *, history, provider, scope):
+    def __init__(self, port, http, journal, goal, cancelled, notify, *, history, provider, scope, web=None):
         self.t = Trace(http, provider)
         self.j, self.history, self.notify = journal, history, notify
         journal.begin(self.t)
@@ -118,8 +121,8 @@ class Serial:
             high_reasoning_replay=False,
         )
         journal.add("user", "user", text=goal)
-        self.device = Device(port, journal, cancelled, window_ids=history.window_ids)
-        desktop, selection = desktop_handles(port), operand.supported(port)
+        desktop, selection = scope == "desktop" and desktop_handles(port), operand.supported(port)
+        self.device = Device(port, journal, cancelled, window_ids=history.window_ids, web=web if desktop else None)
         self.native_tree = desktop and sys.platform == "darwin"
         self.system = system_prompt(desktop=desktop, selection=selection)
         self.previous = None
@@ -176,17 +179,24 @@ class Serial:
     async def next_view(self, deep):
         # Inputs and failures already refresh. First turn, handbacks and
         # expired waits may not. An identical view still has a new Frame.
-        if self.device.current is self.previous:
-            await self.device.refresh()
-        elif self.previous is not None:
-            await self.settle_menu(self.previous, self.device.current)
+        browser = self.device.current is not None and self.device.current.web is not None
+        # A reasoning handback keeps the last browser receipt without repeating the action.
+        if not browser:
+            if self.device.current is self.previous:
+                await self.device.refresh()
+            elif self.previous is not None and self.previous.web is None:
+                await self.settle_menu(self.previous, self.device.current)
         view = self.snapshot(deep)
         if await self.history.prepare(view.messages[-1], self.summarize, self.t.event):
-            await self.device.refresh()
+            if not browser:
+                await self.device.refresh()
             view = self.snapshot(deep, full=True)
         events = self.j.events(view.cut, self.history.through)
         # Geometry is diagnostic. A click outside an AX window can be intentional.
-        position = evidence(view.frame, self.previous, (e.value for e in events if e.kind == "receipt"))
+        position = None
+        if not browser:
+            previous = self.previous if self.previous and self.previous.web is None else None
+            position = evidence(view.frame, previous, (e.value for e in events if e.kind == "receipt"))
         if position:
             self.t.event("target_evidence", frame=view.frame.seq, evidence=position)
         await self.progress.route(view, events)

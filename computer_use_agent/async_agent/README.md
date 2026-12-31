@@ -2,6 +2,12 @@
 
 `computer_use_agent.async_agent` 支持 Windows 和 macOS 的桌面前台操作，使用 [realtime_interface](../../computer_use_engine/realtime_interface/README.md)。同一助手在一份连续对话中切换推理强度。前台独占设备，后台可复核进展和压缩旧历史。默认使用 DeepSeek Flash，也可选择阿里云百炼 Qwen4 35B A3B 或自定义视觉模型。
 
+## 在同一轮任务中使用网页
+
+全桌面模式支持单独一行 `browser_action {"kind":"navigate","url":"https://example.org/"}`。首次网页动作启动独立的 Chrome 会话。后续步骤使用 [Browser 模式](../../docs/browser-session.md) 的动作校验、执行和观察回执。使用 `browser_action {"kind":"snapshot"}` 观察网页。模型只收到当前网页回执和可选网页图像，网页步骤不额外采集桌面。每轮开始仍观察桌面。
+
+单独发送 `desktop` 重新观察桌面，下一批再用新编号操作。浏览器保留到对话重置或关闭。用户指定已有标签页或登录态时保留原桌面上下文。限定窗口的任务不开放独立浏览器。运行 `python tests/manual/async_browser.py` 可用脚本模型、模拟桌面和真实无头 Chrome 验证切换。
+
 ## Serial P 的维护入口
 
 本目录承接实时桌面助手的 Serial P 正式实现，以 2026 年 12 月 28 日 23 时运行的版本为迁移基准。悬浮窗、命令行和 Python 入口共用 [AsyncAgent](agent.py) 和同一个 [Serial 循环](react.py)。后续直接在本目录维护，运行和打包均无需研究仓或实验调度器。

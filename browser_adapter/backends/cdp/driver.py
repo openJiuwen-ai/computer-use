@@ -12,7 +12,7 @@ from PIL import Image
 
 from ...chrome import ManagedChrome, check_endpoint
 from ...page import BoundPage, _target
-from ...protocols import Attempt, Rejected, check_document, check_url
+from ...protocols import Attempt, Rejected, check_document
 from ..base import ChromiumDriver
 from .borrowed import PageGrant, check_grant
 from .locator import interact
@@ -93,9 +93,10 @@ class _Tab(BoundPage):
 class DirectDriver(ChromiumDriver):
     """Own a private Chrome or borrow one explicitly named local tab without taking ownership."""
 
+    _browser: Connection | None
+
     def __init__(self):
-        self._browser: Connection | None = None
-        self._managed: ManagedChrome | None = None
+        super().__init__()
         self._openers: dict[str, str] = {}
         self._context_id: str | None = None
 
@@ -144,19 +145,10 @@ class DirectDriver(ChromiumDriver):
             await self.close()
             raise
 
-    async def close(self):
-        self._tab = None
-        self._pid = None
+    async def _disconnect(self, browser):
         self._context_id = None
-        self._openers.clear()
-        browser, self._browser = self._browser, None
-        managed, self._managed = self._managed, None
-        try:
-            if browser is not None:
-                await browser.close()
-        finally:
-            if managed is not None:
-                await managed.close()
+        if browser is not None:
+            await browser.close()
 
     def _session_lost(self) -> bool:
         return not self._browser or self._browser.lost or self._tab is None
@@ -238,52 +230,29 @@ class DirectDriver(ChromiumDriver):
         if not closed:
             await previous.detach()
 
-    async def _execute(self, action: dict, attempt: Attempt):
-        tab = self._bound()
-        kind = action["kind"]
-        if tab.grant:
-            tab.grant.allow(action)
-            await tab.frame()
-        if kind == "switch":
-            if not any(page["targetId"] == action["targetId"] for page in await self._pages()):
-                raise Rejected("target_not_found")
-            await self._select(action["targetId"], attempt)
-            return await self.identity()
-        if action.get("targetId", tab.target_id) != tab.target_id:
-            raise Rejected("target_changed")
-        if kind == "tabs":
-            return await self._pages()
-        if action.get("documentId"):
-            check_document(action, (await tab.frame())["loaderId"])
-        if kind == "snapshot":
-            snapshot = await tab.snapshot(cursor=action.get("cursor"))
-            check_document(action, snapshot["documentId"])
-            return snapshot
-        if kind == "closePage":
-            opener = self._openers.get(tab.target_id)
-            if not opener or not any(page["targetId"] == opener for page in await self._pages()):
-                raise Rejected("no_owned_return_page")
-            attempt.begin_write()
-            await self._browser.send("Target.closeTarget", {"targetId": tab.target_id})
-            attempt.dispatch = "dispatched"
-            del self._openers[tab.target_id]
-            await self._select(opener, attempt, closed=True)
-            return await self.identity()
-        if kind in {"navigate", "newPage"}:
-            url = action.get("url")
-            if url is not None or kind == "navigate":
-                check_url(url)
-            if kind == "newPage":
-                params = {"url": "about:blank"}
-                if self._context_id:
-                    params["browserContextId"] = self._context_id
-                attempt.begin_write()
-                target = (await self._browser.send("Target.createTarget", params))["targetId"]
-                attempt.dispatch = "dispatched"
-                self._openers[target] = tab.target_id
-                await self._select(target, attempt)
-                tab = self._bound()
-            if url is not None:
-                await tab.navigate(url, attempt)
-            return await self.identity()
-        return await interact(tab, action, attempt)
+    _interact = staticmethod(interact)
+
+    async def _switch(self, tab, target_id, attempt):
+        if not any(page["targetId"] == target_id for page in await self._pages()):
+            raise Rejected("target_not_found")
+        await self._select(target_id, attempt)
+
+    async def _close_page(self, tab, attempt):
+        opener = self._openers.get(tab.target_id)
+        if not opener or not any(page["targetId"] == opener for page in await self._pages()):
+            raise Rejected("no_owned_return_page")
+        attempt.begin_write()
+        await self._browser.send("Target.closeTarget", {"targetId": tab.target_id})
+        attempt.dispatch = "dispatched"
+        del self._openers[tab.target_id]
+        await self._select(opener, attempt, closed=True)
+
+    async def _new_page(self, tab, attempt):
+        params = {"url": "about:blank"}
+        if self._context_id:
+            params["browserContextId"] = self._context_id
+        attempt.begin_write()
+        target = (await self._browser.send("Target.createTarget", params))["targetId"]
+        attempt.dispatch = "dispatched"
+        self._openers[target] = tab.target_id
+        await self._select(target, attempt)

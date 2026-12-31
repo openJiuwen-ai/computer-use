@@ -208,6 +208,7 @@ def build(value, *, workspace):
         allow_global_input=value.get("allow_global_input", True),
         input_mode=value.get("input_mode", "default"),
         browser=value.get("browser", False),
+        browser_auto=value.get("browser_auto", True),
         browser_headless=value.get("browser_headless", False),
         browser_executable=value.get("browser_executable"),
         browser_backend=value.get("browser_backend", "playwright"),

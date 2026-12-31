@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.browser import BrowserSession
-from computer_use_mcp.browser import BrowserWorker
+from computer_use.browser.worker import BrowserWorker
 
 _CLICK = {
     "kind": "click",
@@ -115,15 +115,15 @@ def test_mcp_retains_lock_even_when_alternating_reads_and_writes(session):
         worker._session = session
         try:
             receipt = await worker.call(_CLICK)
-            assert receipt.structuredContent["writesBlocked"]
+            assert receipt["writesBlocked"]
             session._adapter.perform.return_value = _SNAPSHOT
             for _ in range(3):
                 result = await worker.call({"kind": "snapshot"})
                 blocked = await worker.call({**_CLICK, "actionId": "again"})
-                assert blocked.structuredContent["reason"] == "unresolved_write"
-            assert result.structuredContent["reason"] == "no_progress"
-            assert result.structuredContent["writesBlocked"]
-            assert result.structuredContent["uncertainActionId"] == "first"
+                assert blocked["reason"] == "unresolved_write"
+            assert result["reason"] == "no_progress"
+            assert result["writesBlocked"]
+            assert result["uncertainActionId"] == "first"
             assert session._adapter.perform.await_count == 4
         finally:
             await worker.close()
@@ -155,8 +155,8 @@ def test_caller_cancellation_after_dispatch_retains_the_block(session):
                 await call
             await asyncio.wait_for(in_flight, 3)
             replay = await worker.call({**_CLICK, "actionId": "retry"})
-            assert replay.structuredContent["reason"] == "unresolved_write"
-            assert replay.structuredContent["uncertainActionId"] == "first"
+            assert replay["reason"] == "unresolved_write"
+            assert replay["uncertainActionId"] == "first"
             session._adapter.perform.assert_awaited_once()
         finally:
             await worker.close()

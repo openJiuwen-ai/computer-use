@@ -11,6 +11,7 @@ import signal
 import sys
 from uuid import UUID
 
+from computer_use.browser.worker import BrowserWorker
 from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import SDK_VERSION
 from computer_use.native.preview import latest_preview_sink
@@ -22,6 +23,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
+from . import browser as browser_protocol
 from .instructions import CODE_DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
@@ -55,7 +57,7 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, input_mode="default", browser=None):
+    def __init__(self, *, allow_global_input=True, input_mode="default", browser=None, with_browser=False):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input and browser is None
@@ -65,9 +67,15 @@ class ComputerUseServer:
         self.session = None
         self._closing = None
         self.browser = browser
+        self.web = None
+        if with_browser:
+            if browser is not None:
+                raise ValueError("Choose either a mixed or a browser-only host")
+            # The worker opens its private Chrome only on first use.
+            self.web = BrowserWorker(backend="cdp", headless=not self.allow_global_input)
         if browser is not None:
             # Install a different surface at startup. No REPL, reset, preview or experience callbacks.
-            browser.register(self.server)
+            browser_protocol.register(self.server, browser)
             return
         self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
         experiences = ExperienceLibrary() if os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1" else None
@@ -124,10 +132,13 @@ class ComputerUseServer:
                         readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
                     ),
                 ),
+                *([browser_protocol.tool(self.web)] if self.web else []),
             ]
 
         @self.server.call_tool(validate_input=False)
         async def call_tool(name, arguments):
+            if name == browser_protocol.TOOL_NAME and self.web:
+                return browser_protocol.project(await self.web.call(arguments))
             if name == "computer_use_reset":
                 _empty.parse(arguments)
                 recovery = None
@@ -136,6 +147,10 @@ class ComputerUseServer:
                     recovery = meta.model_dump().get("computer-use-recover-request") if meta else None
                     if recovery is not None and not is_exact_type(recovery, int):
                         raise ValueError("Invalid interrupted request ID")
+                if self.web and recovery is None:
+                    # A recovery reset must never throw away an unrelated browser task.
+                    await self.web.close()
+                    self.web = BrowserWorker(backend="cdp", headless=not self.allow_global_input)
                 result = (
                     await self.session.reset(recover_request=recovery)
                     if self.session is not None
@@ -238,7 +253,11 @@ class ComputerUseServer:
             if self.session is not None:
                 await self.session.close()
         finally:
-            await self.preview.close()
+            try:
+                if self.web:
+                    await self.web.close()
+            finally:
+                await self.preview.close()
 
     async def run(self):
         offered = (
@@ -258,8 +277,10 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True, input_mode="default", browser=None):
-    host = ComputerUseServer(allow_global_input=allow_global_input, input_mode=input_mode, browser=browser)
+async def main(*, allow_global_input=True, input_mode="default", browser=None, with_browser=False):
+    host = ComputerUseServer(
+        allow_global_input=allow_global_input, input_mode=input_mode, browser=browser, with_browser=with_browser,
+    )
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -283,6 +304,7 @@ def cli(argv=None):
     )
     parser.add_argument("--input-mode", choices=("default", "foreground"), default="default",
                         help="Use the foreground mouse and keyboard for macOS and Windows app input.")
+    parser.add_argument("--with-browser", action="store_true", help="Add managed CDP actions to the desktop session.")
     browser = parser.add_argument_group("browser-only session")
     browser.add_argument("--browser", action="store_true", help="Expose only browser_action in a managed window.")
     browser.add_argument(
@@ -322,12 +344,13 @@ def cli(argv=None):
         help="Seconds to wait for the isolated desktop (default: %(default)s).",
     )
     args = parser.parse_args(argv)
+    browser_only = args.browser or args.browser_headless
+    if args.with_browser and (browser_only or args.desktop != "main"):
+        parser.error("--with-browser requires the ordinary desktop host.")
     headed_cdp = args.browser and not args.browser_headless and args.browser_backend == "cdp"
     if args.browser_chooser_cancel and not headed_cdp:
         parser.error("--browser-chooser-cancel requires --browser --browser-backend cdp with a visible window.")
-    if args.browser or args.browser_headless:
-        from .browser import BrowserWorker
-
+    if browser_only:
         if args.input_mode != "default":
             parser.error("Browser mode does not support foreground desktop input.")
 
@@ -374,7 +397,8 @@ def cli(argv=None):
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input, input_mode=args.input_mode))
+    options = {"with_browser": True} if args.with_browser else {}
+    asyncio.run(main(allow_global_input=args.allow_global_input, input_mode=args.input_mode, **options))
 
 
 if __name__ == "__main__":

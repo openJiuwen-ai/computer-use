@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.browser import BrowserSession
-from computer_use_mcp.browser import BrowserWorker, input_schema
+from computer_use.browser.schema import input_schema
+from computer_use.browser.worker import BrowserWorker
 
 ACTION = {"kind": "checkFileChooser", "target": {"by": "text", "query": "Choose image"}}
 ORIGIN = {"pid": 6, "contextId": "C", "windowId": 3, "targetId": "T", "documentId": "D",

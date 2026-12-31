@@ -183,7 +183,7 @@ def test_desktop_import_does_not_load_playwright():
     {"kind": "snapshot", "mode": "vision", "cursor": "a" * 32},
 ])
 def test_page_cursor_only_on_structured_snapshot(session, action):
-    from computer_use_mcp.browser import _VALIDATOR
+    from computer_use.browser.schema import _VALIDATOR
 
     assert not _VALIDATOR.is_valid(action)
     assert session.perform(action)["reason"] == "invalid_action"
@@ -191,7 +191,7 @@ def test_page_cursor_only_on_structured_snapshot(session, action):
 
 
 def test_page_cursor_reaches_driver(session):
-    from computer_use_mcp.browser import _VALIDATOR
+    from computer_use.browser.schema import _VALIDATOR
 
     action = {"kind": "snapshot", "cursor": "a" * 32}
     assert _VALIDATOR.is_valid(action)
