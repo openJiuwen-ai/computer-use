@@ -241,7 +241,9 @@ def test_first_frame_receipt_fallback_and_detail_match_the_wire(monkeypatch, tmp
     images = [i for i, item in enumerate(peer.outgoing) if "image" in item]
     requests = [i for i, item in enumerate(peer.outgoing) if item["type"] == "response.create"]
     receipt = next(i for i, item in enumerate(peer.outgoing) if item.get("item", {}).get("call_id") == "open")
-    assert images[0] < requests[0] < receipt < images[1] < requests[1] < images[2] < requests[2] < requests[3]
+    assert len(peer.continuations) == 2
+    first, continuation, second, zoom, third, fourth = requests
+    assert images[0] < first < receipt < continuation < images[1] < second < zoom < images[2] < third < fourth
     for i, size, channel in zip(images, [(512, 384), (512, 384), (256, 192)], [2, 0, 0], strict=True):
         with Image.open(BytesIO(base64.b64decode(peer.outgoing[i]["image"]))) as image:
             assert image.size == size and image.getpixel((image.width // 2, image.height // 2))[channel] > 240
@@ -250,16 +252,18 @@ def test_first_frame_receipt_fallback_and_detail_match_the_wire(monkeypatch, tmp
     text = log.read_text()
     assert "Private" not in text and "Browser" not in text
     row = json.loads(text)
+    assert row["receipt_continuations"] == 1 and row["continuations_with_calls"] == 0 and row["responses"] == 5
     assert row["frames_by_source"] == {"live": 1, "fallback": 1, "detail": 1}
     assert row["detail_frames"] == row["tool_image_frames"] == 1
     assert row["capture_failures"] == [
         {"stage": "catalogue", "exception": "TimeoutError", "reason": "timeout", "count": 1}
     ]
-    assert row["vision_requests_total"] == row["requests_with_frame"] == 4
+    assert row["vision_requests_total"] == 5 and row["requests_with_frame"] == 4
     rows = row["vision_requests"]
-    assert [r["decision"] for r in rows] == [1, 2, 3, 4]
-    assert all(r["completed"] and r["has_frame"] for r in rows)
-    assert [r["video_tokens"] for r in rows] == [210, 420, 489, 489]
-    assert [r["frames_sent"] for r in rows] == [1, 2, 3, 3]
-    assert [r["new_frame"] for r in rows] == [True, True, True, False]
-    assert [r["frame_source"] for r in rows] == ["live", "fallback", "detail", "fallback"]
+    assert [r["decision"] for r in rows] == [1, 2, 3, 4, 5]
+    assert all(r["completed"] for r in rows)
+    assert [r["has_frame"] for r in rows] == [True, False, True, True, True]
+    assert [r["video_tokens"] for r in rows] == [210, None, 420, 489, 489]
+    assert [r["frames_sent"] for r in rows] == [1, 1, 2, 3, 3]
+    assert [r["new_frame"] for r in rows] == [True, False, True, True, False]
+    assert [r["frame_source"] for r in rows] == ["live", None, "fallback", "detail", "fallback"]

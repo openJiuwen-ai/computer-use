@@ -105,6 +105,10 @@ def test_panel_voice_through_harness_and_local_mcp(monkeypatch):
         item = (await receive("conversation.item.create"))["item"]
         assert item["call_id"] == "end"
         completed.append(json.loads(item["output"]))
+        # The same session and tools remain active. An empty completed reply suffices.
+        await receive("response.create")
+        await send("response.created", response={"id": "receipt"})
+        await send("response.done", response={"id": "receipt", "status": "completed", "output": []})
         assert (await receive("input_audio_buffer.append"))["audio"] == pcm
         await receive("input_audio_buffer.commit")
         await send("input_audio_buffer.committed")

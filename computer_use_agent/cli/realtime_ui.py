@@ -8,7 +8,7 @@ import sys
 from contextlib import suppress
 
 from ..realtime.control import MAX_UTTERANCE_BYTES, PendingSpeech
-from ..realtime.diagnostics import ServiceError, transport_status
+from ..realtime.diagnostics import DesktopReadError, ServiceError, transport_status
 from ..realtime.metrics import RealtimeMetrics
 from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
@@ -50,6 +50,19 @@ def failure(error):
         return str(error)
     if isinstance(error, ServiceError):
         return error.message
+    if isinstance(error, asyncio.QueueFull):
+        return "CUA 本地队列已满，会话已中断。"
+    if isinstance(error, DesktopReadError):
+        message = {
+            "missing_desktop_image": "未能获取有效的桌面截图，请检查屏幕录制权限。",
+            "missing_tree": "未能读取桌面无障碍信息，请检查辅助功能权限。",
+            "timeout": "读取桌面超时。",
+            "permission_required": "桌面访问权限不足，请检查系统授权。",
+            "desktop_unavailable": "桌面不可用，请确认桌面会话已解锁且可操作。",
+        }.get(error.reason, "读取桌面失败，请检查窗口状态和运行日志。")
+        if error.dispatch_count:
+            message += "已派发的操作可能生效，请核对窗口。"
+        return message
     status = transport_status(error)
     if status:
         return f"实时服务连接失败（{status}）。"
@@ -241,16 +254,16 @@ class Stream:
         elif self.busy and event.get("id") == self.token:
             if action == "cancel":
                 await self._cancel()
-            elif action in ("monitor_on", "end_listening"):
+            elif action in ("monitor_on", "end_listening") or action.startswith("speech_"):
                 try:
-                    self.speech.monitor(action == "monitor_on")
-                except asyncio.QueueFull:
-                    await self._cancel("音频发送积压，已停止任务。")
-            elif action.startswith("speech_"):
-                try:
-                    self.speech.receive(event)
-                except asyncio.QueueFull:
-                    await self._cancel("音频发送积压，已停止任务。")
+                    if action.startswith("speech_"):
+                        self.speech.receive(event)
+                    else:
+                        self.speech.monitor(action == "monitor_on")
+                except asyncio.QueueFull as error:
+                    # The running task sees only cancellation. Keep its cause without retaining any audio.
+                    self.metrics.local_queue_full = True
+                    await self._cancel(failure(error))
             elif self._voice is not None and action == "finish":
                 self._voice.finish()
                 self._voice = None

@@ -1,7 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Keep simulated realtime clients independent of the local deployment."""
 
-import json
 import sys
 from contextlib import nullcontext
 from importlib.util import find_spec
@@ -17,10 +16,10 @@ def _offline_profiles(isolated_realtime, tmp_path, monkeypatch):
     monkeypatch.setattr("computer_use_agent.cli.desktop_focus.foreground", lambda: None)
 
 
-@pytest.fixture
-def panel_protocol(monkeypatch):
-    """Exercise the real socket, speech and task controller without requiring the optional Agent in SDK CI."""
-    if find_spec("openjiuwen") is not None:
+@pytest.fixture(params=["sdk", "agent"] if find_spec("openjiuwen") is not None else ["sdk"])
+def panel_protocol(monkeypatch, request):
+    """Always cover the SDK-only CI path, even when the optional Agent is installed."""
+    if request.param == "agent":
         return
 
     from computer_use_agent.realtime.executor import DesktopExecutor
@@ -31,16 +30,19 @@ def panel_protocol(monkeypatch):
             self.agent = nullcontext()
             self.executor = DesktopExecutor(SimpleNamespace(tools=()), metrics=metrics)
             self.task = DesktopTask(self.executor, checking)
-            self.final_results = {}
+
+        @property
+        def final_results(self):
+            return self.task.final_results
 
         async def run(self, runtime, query):
-            while True:
-                decision = await runtime.next_decision()
-                handled = await self.task.review(runtime, decision.calls, remaining=None, final_frame=False)
-                assert handled, "Desktop dispatch requires the Agent integration fixture"
-                if self.task.outcome is not None:
-                    break
-            receipt = json.dumps({"success": self.task.outcome == "answered", "status": self.task.outcome})
-            self.final_results = {call.call_id: receipt for call in decision.calls}
+            self.runtime = runtime
+            calls = await self.task.next_calls(runtime, remaining=None)
+            assert not calls, "Desktop dispatch requires the Agent integration fixture"
+
+        async def resume(self):
+            self.task = DesktopTask(self.executor, self.task.on_check)
+            self.executor.start_follow_up()
+            await self.run(self.runtime, None)
 
     monkeypatch.setitem(sys.modules, "computer_use_agent.realtime.harness", SimpleNamespace(RealtimeTurn=ProtocolTurn))

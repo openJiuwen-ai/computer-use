@@ -11,6 +11,7 @@ import pytest
 from computer_use_agent.cli import live, realtime_ui
 
 
+@pytest.mark.usefixtures("isolated_realtime")
 def test_panel_policy_ignores_old_control_fields():
     event = {
         "kind": "text",

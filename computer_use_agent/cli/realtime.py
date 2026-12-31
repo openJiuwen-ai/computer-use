@@ -29,6 +29,10 @@ from computer_use_agent.realtime.session import ToolSpec
 
 
 def desktop_instructions(args):
+    if getattr(args, "input_mode", None) == "background":
+        from computer_use_agent.realtime.background import GUIDE
+
+        return f"Host: {sys.platform}. {GUIDE}\n{compact_desktop_prompt(allow_global_input=False)}"
     if args.app:
         observation = (
             "Use latest frame for layout and verification. "
@@ -50,7 +54,11 @@ def desktop_instructions(args):
     return f"Host: {sys.platform}. {observation}\n{contract}"
 
 
-def live_tool(tool):
+def live_tool(tool, *, background=False):
+    if background and tool.name == "computer_use":
+        from computer_use_agent.realtime.background import command_tool
+
+        return command_tool(tool)
     description = (
         "Run desktop SDK Python using existing computer. Give a short title naming the target and action."
         if tool.name == "computer_use"
@@ -233,7 +241,8 @@ async def run_turn(
         tools = ()
         check_target = None
         instructions = args.instructions
-        foreground = args.mode == "execute" and getattr(args, "input_mode", None) == "foreground"
+        input_mode = getattr(args, "input_mode", None)
+        foreground = args.mode == "execute" and input_mode == "foreground"
         automatic = getattr(args, "auto_window", False) and not foreground
         if not foreground and (args.app is not None or automatic):
             from computer_use import Computer
@@ -277,7 +286,7 @@ async def run_turn(
 
             turn = RealtimeTurn(args, metrics, vision, check_target, tool_started, checking)
             await stack.enter_async_context(turn.agent)
-            tools = (*map(live_tool, turn.executor.tools), FINISH)
+            tools = (*(live_tool(tool, background=input_mode == "background") for tool in turn.executor.tools), FINISH)
             if vision:
                 tools = (*tools, INSPECT)
             feedback = ""
@@ -338,6 +347,9 @@ def cli(argv=None):
     except (KeyboardInterrupt, UserStopped):
         report("Interrupted. Previously dispatched actions may have taken effect.", stream=sys.stderr)
         return 130
+    except asyncio.QueueFull:
+        report("Realtime failed. The local CUA queue is full.", stream=sys.stderr)
+        return 1
     except Exception as error:  # noqa: BLE001 - CLI boundary must redact provider and tool errors
         # Transport exceptions can include request headers and untrusted server text.
         message = str(error) if isinstance(error, (ProfileError, ServiceError)) else transport_status(error)

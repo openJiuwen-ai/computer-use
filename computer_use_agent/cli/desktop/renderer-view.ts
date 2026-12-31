@@ -370,10 +370,9 @@ function activityLabel(task: PanelTask) {
 function activity(task?: PanelTask) {
   if (!task && !ui.folded) return "";
   const busy = task?.running;
-  const label = !task ? "openJiuwen CUA" : busy ? ""
-    : task.outcome === "stopped" ? t("已停止") : task.warning ? t("未完成") : t("已完成");
+  const label = !task ? "openJiuwen CUA" : busy ? "" : task.activityResult;
   const signal = busy ? bars()
-    : !task || task.outcome === "stopped" ? '<span class="idle-dot" aria-hidden="true"></span>'
+    : !task || task.stopped ? '<span class="idle-dot" aria-hidden="true"></span>'
     : task.warning ? symbolPath("alert", 15, "warn") : symbolPath("check", 15, "success");
   const actions = busy
     ? button("resume_desktop", t("继续"), t("保留草稿，继续执行")) +

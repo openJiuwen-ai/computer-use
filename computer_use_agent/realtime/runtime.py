@@ -46,6 +46,8 @@ Window frames may arrive during actions. Use only a post-action observation to v
 """
 SKIPPED = json.dumps({"success": False, "dispatched": False, "error": "Superseded by revised intent."})
 LIMITED = json.dumps({"success": False, "dispatched": False, "error": "Action limit reached. Wait for sentence end."})
+_AWAIT_FRAME = json.dumps({"dispatched": False, "error": "Check the new screenshot first, then decide again."})
+_AWAIT_INPUT = json.dumps({"dispatched": False, "error": "Wait for the pending input before acting."})
 
 
 class SpeechCuts:
@@ -77,6 +79,8 @@ class Decision:
     frame: Frame | None
     starts: int
     revision: int
+    awaiting_frame: bool = False
+    refreshed: bool = False
 
 
 class RealtimeRuntime:
@@ -110,6 +114,13 @@ class RealtimeRuntime:
         self._phrase_end = None
         self._after_input = {}
         self._review_receipts = False
+        self._continue_receipts = getattr(session, "continue_receipts", None) if execute else None
+        self._next_frame = None
+        self._receipt_pending = False
+        self._receipt_inflight = False
+        self._decision_phase = None
+        self._waiting_input = False
+        self._response_read = asyncio.Event()
         self._awaiting_first = vision is not None
         self._tasks = set()
         self._group = self.reader = self.cuts = None
@@ -124,7 +135,7 @@ class RealtimeRuntime:
         try:
             async with asyncio.TaskGroup() as group:
                 self._group = group
-                self.reader = self.session.start_reader(group, lambda: self.metrics.mark("output_started"))
+                self.reader = self.session.start_reader(group, self._output_started)
                 self._tasks.add(self.reader)
                 self._spawn(self._sender())
                 self._spawn(self._input(audio, image))
@@ -198,7 +209,7 @@ class RealtimeRuntime:
             else:
                 frame = await self.vision.sampler.sample(force=force)
             if frame is None and force:
-                await self.commands.put(("no_frame", None))
+                await self.commands.put(("no_frame", after_tool))
             if frame is not None:
                 # A slow connection keeps at most one unsent periodic sample.
                 if after_tool:
@@ -214,14 +225,23 @@ class RealtimeRuntime:
     def _withdrawn(self, cut):
         return cut.partial and self.speech is not None and cut.starts in self.speech.withdrawn
 
+    def _output_started(self):
+        if not self._waiting_input:
+            self.metrics.mark("output_started")
+
     async def _receive(self, decision):
         fragments = []
 
         def output(delta):
-            fragments.append(delta)
-            self.text(delta)
+            if self.trace:
+                fragments.append(delta)
+            if not decision.awaiting_frame and not decision.refreshed:
+                self.text(delta)
 
-        reply = await read_response(self.session, output if self.trace else self.text, self.metrics.record, self.seen)
+        reply = await read_response(self.session, output, self.metrics.record, self.seen)
+        if decision.awaiting_frame:
+            self.metrics.receipt_continuations += 1
+            self.metrics.continuations_with_calls += int(bool(reply.calls))
         if self.trace:
             usage = {}
             if reply.input_tokens is not None and reply.output_tokens is not None:
@@ -247,6 +267,8 @@ class RealtimeRuntime:
             self.revision += 1
             fields = reply.calls[0].arguments
             self.changes.append((self.revision, {"decision": control, "change": fields.get("change", "")}))
+        # Release the sole response consumer before putting a reply into a possibly full sender queue.
+        self._response_read.set()
         await self.commands.put(("reply", (decision, reply)))
 
     @staticmethod
@@ -292,15 +314,43 @@ class RealtimeRuntime:
             self._frame_pending = False
             if self.vision and key not in self.dispatched:
                 restore = self.vision.reference
-        await self.session.send_tool_result(key, output)
+        await self._send_receipt(key, output)
         if restore is not None:
             await self._stream_frame(restore.jpeg, frame=restore)
 
+    async def _send_receipt(self, key, output):
+        await self.session.send_tool_result(key, output)
+        self._receipt_pending = self._continue_receipts is not None
+
+    async def _before_media(self):
+        if self._receipt_inflight or self._receipt_pending:
+            await self._response_read.wait()
+        if not self._receipt_pending:
+            return
+        # No desktop decision is due here (e.g. follow-up speech or an outstanding
+        # crop). Complete the old turn once. It cannot act on input it hasn't seen.
+        self._receipt_pending = False
+        self._waiting_input = True
+        try:
+            await self._continue_receipts()
+            reply = await read_response(self.session, lambda _: None, self.metrics.record_boundary, self.seen)
+            for call in reply.calls:
+                await self.session.send_tool_result(call.call_id, _AWAIT_INPUT)
+        finally:
+            self._waiting_input = False
+
     async def _flush_receipts(self):
         for key, output in self._after_input.items():
-            await self.session.send_tool_result(key, output)
+            await self._send_receipt(key, output)
         self._after_input.clear()
         self._review_receipts = False
+
+    def _forget_frame(self):
+        if self._next_frame is not None:
+            self.vision.discard(self._next_frame)
+            self._next_frame = None
+            self.vision.reference = None
+            self.vision.final_observed = False
 
     async def _stream_frame(self, jpeg, *, frame=None, final=False, detail=None):
         # Some adapters stage frames until the next decision. Staging a frame
@@ -320,6 +370,7 @@ class RealtimeRuntime:
                 self.metrics.mark("frame", frame=self.metrics.frames)
 
         try:
+            await self._before_media()
             await self.session.stream_frame(jpeg, on_sent=sent)
         except (Exception, asyncio.CancelledError):
             if frame is not None and detail is None:
@@ -350,6 +401,7 @@ class RealtimeRuntime:
                 if self.utterance > 1:
                     self.metrics.mark("speech_start")
             elif kind == "audio":
+                await self._before_media()
                 await self.session.push_audio(data)
                 self._pcm_pending = True
                 if self.session.supports_incremental and self.cuts.append(data):
@@ -380,20 +432,41 @@ class RealtimeRuntime:
                 self.hint = "Current unfinished phrase was withdrawn. Verify any prior effects before continuing."
             elif kind == "no_frame":
                 self._awaiting_first = False
+                if data:
+                    self._forget_frame()
             elif kind in ("frame", "final_frame"):
                 frame = data
                 if frame is None:
                     frame, self._latest = self._latest, None
                 if self.metrics.vision_mode == "auto" and not self.vision.current(frame):
                     continue
+                waiting_for_capture = self._receipt_pending and bool(self.pending)
+                if kind == "frame" and (self._next_frame is not None or waiting_for_capture):
+                    # A periodic sample cannot overtake the post-action observation.
+                    if (
+                        not self.pending
+                        and self._next_frame is not None
+                        and frame.captured_at > self._next_frame.captured_at
+                    ):
+                        self._next_frame = frame
+                    else:
+                        self.vision.discard(frame)
+                    continue
                 self._awaiting_first = False
                 if kind == "final_frame":
+                    self._next_frame = None
                     self.vision.final_observed = True
                     # Only reuse pixels already committed to a decision. A change
                     # uploaded during an action may still be in the input buffer.
                     prior = self._committed_frame
                     if prior is not None and self.vision.reference is prior and frame.same_image(prior):
                         self.vision.sent(prior)
+                        continue
+                    if self._receipt_pending and not self._pcm_pending:
+                        # Keep the newest observation for the whole batch. Let the
+                        # normal decision use the SDK readback before opening a media turn.
+                        self.vision.final_observed = False
+                        self._next_frame = frame
                         continue
                 await self._stream_frame(frame.jpeg, frame=frame, final=kind == "final_frame")
             elif kind == "image":
@@ -426,6 +499,7 @@ class RealtimeRuntime:
                 if ack is None:
                     self.dirty = True
                 elif not ack.done():
+                    self._forget_frame()
                     self.idle = self.last_answer == self.starts
                     if not self.idle and results and not self.speaking:
                         # An entire follow-up can arrive as Harness closes the
@@ -446,18 +520,27 @@ class RealtimeRuntime:
         self.retired.discard(key)
         self.dispatched.discard(key)
 
-    async def _decide(self):
+    async def _decide(self, *, refreshed=False):
         self.index += 1
         self.busy = True
         self.dirty = False
+        reviewing = bool(self.pending) or self._review_receipts
+        awaiting_frame = self._next_frame is not None and not reviewing
+        phase = (self.speaking, reviewing)
+        # A changed speech phase or a correction needs the normal phase-specific
+        # tools and instructions. Otherwise continue in the existing session as-is.
+        resume = awaiting_frame and phase == self._decision_phase and not self.hint and not self.review_skipped
+        self._decision_phase = phase
         cut = Decision(
             self.index,
             self.utterance,
             self.speaking,
-            bool(self.pending) or self._review_receipts,
-            self.vision.reference if self.vision else None,
+            reviewing,
+            self.vision.reference if self.vision and not awaiting_frame else None,
             self.starts,
             self.revision,
+            awaiting_frame,
+            refreshed,
         )
         guidance = "User is still speaking." if cut.partial else "User input complete."
         available = None
@@ -487,7 +570,7 @@ class RealtimeRuntime:
             self.hint = ""
         if available is not None and self._can_inspect(cut):
             available = (*available, INSPECT.name)
-        if self.metrics.vision_mode == "auto":
+        if self.metrics.vision_mode == "auto" and not cut.awaiting_frame:
             if cut.frame is None:
                 guidance += (
                     " No current frame. Resolve the intended window via computer.list_windows(app_name=...). "
@@ -508,7 +591,14 @@ class RealtimeRuntime:
             self.metrics.commit_started()
         if self.trace:
             self.trace.model_start(cut.index)
-        await self.session.decide(guidance, available=available)
+        # A decision without new media can return more calls. It doesn't close
+        # the receipt batch or permit media while its response is in flight.
+        self._response_read.clear()
+        self._receipt_inflight, self._receipt_pending = self._receipt_pending, False
+        if resume and self._receipt_inflight:
+            await self._continue_receipts()
+        else:
+            await self.session.decide(guidance, available=available)
         if self._phrase_end is not None:
             self._phrase_end.set()
             self._phrase_end = None
@@ -536,6 +626,25 @@ class RealtimeRuntime:
     def _can_inspect(self, cut):
         return self.execute and cut.frame is not None and not cut.reviewing and self._details < 2
 
+    def _needs_frame(self, call):
+        if call.name == INSPECT.name:
+            return True
+        if call.name == "finish_task":
+            evidence = call.arguments.get("evidence")
+            return isinstance(evidence, str) and evidence.lstrip().startswith("FRAME:")
+        commands = call.arguments.get("commands")
+        if self.metrics.vision_mode == "desktop" and isinstance(commands, str):
+            from ..async_agent.commands import read_action
+            from ..async_agent.replies import output_lines
+
+            for line in output_lines(commands):
+                try:
+                    if isinstance(read_action(line, None).get("ref"), dict):
+                        return True
+                except (ValueError, TypeError, IndexError, RecursionError):
+                    continue  # Let normal command validation report malformed input.
+        return False
+
     async def _inspect(self, cut, calls):
         self._details += 1
         jpeg = None
@@ -558,9 +667,32 @@ class RealtimeRuntime:
             for call in calls:
                 await self._deliver(call.call_id, SKIPPED)
             return
+        if cut.awaiting_frame and (not calls or any(self._needs_frame(call) for call in calls)):
+            # A request for pixels is not a failed decision. Don't dispatch
+            # coordinates or verify an effect against the pre-action frame.
+            frame, self._next_frame = self._next_frame, None
+            for call in calls:
+                await self._deliver(call.call_id, _AWAIT_FRAME)
+            # This is already the completed continuation. Don't recursively ask
+            # the provider to decide about the same, still unsent image.
+            self._receipt_pending = False
+            if frame is not None and self.vision.current(frame):
+                await self._stream_frame(frame.jpeg, frame=frame, final=True)
+                self.vision.final_observed = True
+                await self._decide(refreshed=True)
+            else:
+                self.dirty = True
+            return
         partial = cut.partial or self.speaking or cut.utterance != self.utterance or self.dirty
         if self.speech and self.speech.starts != cut.starts:
             partial = True
+        needs_decision = cut.refreshed and not calls
+        if needs_decision and not partial and not cut.reviewing:
+            # Qwen sometimes narrates the new image. Request a decision once
+            # on that same input, then defer to the usual correction budget.
+            self.hint = "Check the latest received image. Use computer_use for the next step or finish_task alone."
+            self.dirty = True
+            return
         if any(c.name == INSPECT.name for c in calls) and not cut.reviewing and self.execute:
             if self._can_inspect(cut):
                 await self._inspect(cut, calls)

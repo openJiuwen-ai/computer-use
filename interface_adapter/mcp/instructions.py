@@ -240,11 +240,12 @@ class App:
     # If the script prints the lines it needs, the tool delivers those printed lines instead of the full tree again.
     # Save the returned Observation when your script needs to use its data.
     # macOS reads in the background. If the running app has no window, use app.reopen().
-    # allow_foreground=True permits foreground preparation on Windows and is deprecated on macOS.
+    # allow_foreground=None follows the session mode. In default mode, True permits foreground preparation
+    # on Windows and is deprecated on macOS.
     # Title-bound Apps reject menu_path.
     def read(
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
-        allow_foreground: bool = False, window: int | None = None,
+        allow_foreground: bool | None = None, window: int | None = None,
         visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 
@@ -633,7 +634,8 @@ def input_description(mode):
     ) + DESCRIPTION.replace(
         _DEFAULT_INPUT,
         "On macOS and Windows, app.read() brings the target window forward before collecting the tree "
-        "or screenshot. Use window=ref for a specific window. App, Element and visual inputs use the "
+        "or screenshot. Pass allow_foreground=False to read without launching the app or raising the window. "
+        "Use window=ref for a specific window. App, Element and visual inputs use the "
         "system pointer and keyboard, including held drags. "
         "Computer screen points and keys still use the live desktop and focus.\n",
     ).replace(

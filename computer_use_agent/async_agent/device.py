@@ -98,7 +98,18 @@ class _DispatchGuard:
         return self.aborted
 
 
+class IncompleteCapture(RuntimeError):
+    """Keep the rejected sample as a cursor only, never as a decision frame."""
+
+    def __init__(self, view, reason):
+        super().__init__("Incomplete Hybrid capture")
+        self.view = view
+        self.reason = reason
+
+
 class Device:
+    image_only_platforms = ("win32",)
+
     def __init__(self, port, journal, cancelled, *, window_ids=None, web=None):
         self.web = web
         self.cfg = port
@@ -138,31 +149,35 @@ class Device:
             self.current = Frame(event.seq, frame.view, image, self.journal.trace.now(), web=receipt)
         self.journal.trace.event("scene_changed", previous=frame.seq, frame=self.current.seq)
 
-    async def refresh(self):
-        trace = self.journal.trace
-        start = trace.now()
-        previous = self.current.view if self.current else None
+    async def _observe(self, previous):
         try:
             view = await asyncio.to_thread(self.port.observe, after=previous)
         except Exception as exc:
             self.journal.add("observer", "observation_error", reason=str(exc))
             raise
-        now = trace.now()
         state = view.state()
         unavailable = state.get("accessibility") == "unavailable"
         for issue in view.issues:
             self.journal.add("observer", "observation_error", reason=issue)
-        # A real App.read report can describe a temporary gap. Do not
-        # silently turn a failed macOS read with no report into image mode.
-        image_only = unavailable and sys.platform == "win32"
+        # An empty tree alone does not establish that the SDK returned an image-only observation.
+        image_only = unavailable and sys.platform in self.image_only_platforms
         missing_tree = not state.get("tree", "").strip() and not image_only
-        if not view.image or not view.image.jpeg or missing_tree:
+        missing_image = not view.image or not view.image.jpeg
+        if missing_image or missing_tree:
             self.journal.add("observer", "observation_error", reason="Incomplete Hybrid capture")
-            raise RuntimeError("Incomplete Hybrid capture")
+            raise IncompleteCapture(view, "missing_desktop_image" if missing_image else "missing_tree")
         if unavailable:
             self.journal.add(
                 "observer", "observation_error", code="missing_ax", reason="当前观察缺少无障碍树，仅有截图。"
             )
+        return view, state
+
+    async def refresh(self):
+        trace = self.journal.trace
+        start = trace.now()
+        previous = self.current.view if self.current else None
+        view, state = await self._observe(previous)
+        now = trace.now()
         if self.windows:
             state = self.windows.project(view, state)
         event = self.journal.add("observer", "observation", **state)
@@ -175,7 +190,7 @@ class Device:
             observed_ms=now,
             read_ms=round(now - start, 3),
             sdk_frame=view.id,
-            hybrid=not unavailable,
+            hybrid=state.get("accessibility") != "unavailable",
             confirmed_at=pixels.confirmed_at if pixels else None,
         )
 
