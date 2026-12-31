@@ -10,6 +10,7 @@ import os
 import platform
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -119,6 +120,19 @@ def notice_path(extension):
     return Path(extension).parent / "_ax_read_licenses" / NOTICE_FILENAME
 
 
+def check_string_table(library):
+    """Refuse a Mach-O library that macOS 27.3 does not load, also on an earlier system that still loads it."""
+    data = Path(library).read_bytes()
+    position = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<2I", data, position)
+        if command == 0x2:  # LC_SYMTAB
+            offset = struct.unpack_from("<I", data, position + 16)[0]
+            if offset % 8:
+                raise RuntimeError(f"The string table of {Path(library).name} is at {offset}, not at a multiple of 8.")
+        position += size
+
+
 def _standard_dependency_notice(cache, package, checksum, filename):
     cached = cache / f"{package}.crate"
     if cached.is_file():
@@ -224,6 +238,9 @@ def build_read_engine(root, output=None):
     }
     if build.backend_target.startswith("macos-"):
         environment["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
+        # Rust 1.85.1's strip step can leave a string table at an offset that is not a multiple of 8. macOS 27.3 loads no
+        # such library: neither the engine nor the proc macros its build needs.
+        environment["CARGO_PROFILE_RELEASE_STRIP"] = "none"
         environment["RUSTFLAGS"] = (
             "-C link-arg=-undefined -C link-arg=dynamic_lookup "
             "-C link-arg=-Wl,-install_name,@rpath/lib_ax_read.dylib"
@@ -251,6 +268,8 @@ def build_read_engine(root, output=None):
         pending = Path(temporary) / output.name
         pending_notice = Path(temporary) / NOTICE_FILENAME
         shutil.copy2(target_dir / build.target / "release" / build.library, pending)
+        if build.backend_target.startswith("macos-"):
+            check_string_table(pending)
         pending_notice.write_text(notice, encoding="utf-8", newline="\n")
         pending_notice.replace(destination)
         pending.replace(output)

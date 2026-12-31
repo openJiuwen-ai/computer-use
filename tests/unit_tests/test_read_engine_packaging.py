@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import runpy
+import struct
 import subprocess
 from pathlib import Path
 from zipfile import ZipFile
@@ -123,3 +124,18 @@ def test_wheel_uses_archived_read_engine_abi(capture_wheel, monkeypatch, tmp_pat
     assert installed.name == build.filename
     assert installed.read_bytes() == extension.read_bytes()
     assert read_engine_build.notice_path(installed).read_bytes() == notice.read_bytes()
+
+
+@pytest.mark.parametrize(("offset", "loads"), [(56, True), (60, False)])
+def test_macos_library_needs_an_aligned_string_table(tmp_path, offset, loads):
+    # A 64-bit Mach-O header and its one load command, LC_SYMTAB. macOS 27.3 loads no library whose string table is not
+    # at a multiple of 8; the earlier systems a release may be built on do.
+    library = tmp_path / "_ax_read.abi3.so"
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 6, 1, 24, 0, 0)
+    library.write_bytes(header + struct.pack("<6I", 2, 24, 56, 0, offset, 8) + bytes(16))
+
+    if loads:
+        read_engine_build.check_string_table(library)
+    else:
+        with pytest.raises(RuntimeError, match="multiple of 8"):
+            read_engine_build.check_string_table(library)
