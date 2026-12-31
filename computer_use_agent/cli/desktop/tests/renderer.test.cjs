@@ -358,7 +358,7 @@ test("desktop pickers show choices without technical summaries or idle instructi
     assert.deepEqual(actions(popup()), ["back", "run-foreground", "run-background"]);
     assert.match(popup(), language === "en" ? /Responds in real time/ : /实时响应你的指令/);
     assert.match(popup(), language === "en" ? /Works independently/ : /尽可能在后台独立执行/);
-    assert.match(popup(), /data-act="run-background"[^>]*class="option execution-choice on"|class="option execution-choice on"[^>]*data-act="run-background"/);
+    assert.match(popup(), /data-act="run-foreground"[^>]*class="option execution-choice on"|class="option execution-choice on"[^>]*data-act="run-foreground"/);
     assert.equal(capabilityText(capabilities), "");
     assert.match(capabilityText({ ...capabilities, vision: "unsupported" }), /截图|screenshot/i);
     assert.match(capabilityText({ ...capabilities, images: "inline" }), /慢|slow/i);

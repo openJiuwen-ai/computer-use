@@ -64,7 +64,7 @@ const settings = {
   incompleteLog: false,
   catalog: false,
   manageModels: false,
-  execution: "background",
+  execution: "foreground",
   reasoning: { high: true, fast: false },
   logStats: {} as PanelEvent,
   logPending: "",
@@ -121,7 +121,7 @@ function readReasoning(value: unknown) {
 function configure(event: PanelEvent) {
   readReasoning(event.reasoning);
   settings.asyncAgent = event.asyncAgent === true;
-  settings.execution = settings.asyncAgent && event.executionMode !== "foreground" ? "background" : "foreground";
+  settings.execution = settings.asyncAgent && event.executionMode === "background" ? "background" : "foreground";
   settings.diagnostics = settings.asyncAgent && event.diagnostics === true;
   settings.incompleteLog = false;
   const mode = asText(event.mode) || (event.type === "config" ? "realtime" : "normal");

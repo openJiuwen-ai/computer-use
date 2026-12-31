@@ -183,11 +183,15 @@ def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypa
         return json.dumps(event).encode() + b"\n"
 
     async def lines():
+        assert sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
+        yield command(action="switch_execution", request="bg", executionMode="background")
+        assert sent[-1]["success"] and sent[-1]["executionMode"] == "background"
         yield command(**fields, action="test_model", request="test")
         assert sent[-1]["success"] and probe.await_args.args[0]["api_key"] == "voice-secret"
         yield command(**fields, action="save_model", request="save")
         result = sent[-1]
         assert result["type"] == "model_result" and result["success"] and result["modelId"] == selected
+        assert result["executionMode"] == "background" and not result["globalInput"]
         assert [item["id"] for item in result["models"][:-1]] == ([selected] if selected else [])
         profile = result["models"][-1]
         assert profile["editable"] and profile["hasKey"] and profile["baseUrl"] == "wss://api.openai.com/v1/realtime"
@@ -256,17 +260,18 @@ def test_realtime_profiles_can_be_managed_before_first_selection():
     assert AsyncModels().catalog.default == first
 
 
-def test_desktop_realtime_default_takes_effect_on_next_launch(monkeypatch):
+@pytest.mark.parametrize("execution", ["foreground", "background"])
+def test_desktop_realtime_default_takes_effect_on_next_launch(monkeypatch, execution):
     store = AsyncModels()
     chat = store.save(connection())
     voice = store.save(realtime_connection())
     assert store.catalog.default == chat
     sent = []
     event = {"action": "default_model", "modelId": voice, "request": "default"}
-    asyncio.run(live._model_action(store, event, chat, None, sent.append, execution="foreground"))
+    asyncio.run(live._model_action(store, event, chat, None, sent.append, execution=execution))
     result = sent.pop()
     assert result["success"] and result["modelId"] == chat and result["defaultModel"] == voice
-    assert result["executionMode"] == "foreground" and result["globalInput"]
+    assert result["executionMode"] == execution and result["globalInput"] == (execution == "foreground")
     assert config.read()["default_model"] == voice
 
     @asynccontextmanager
@@ -281,7 +286,7 @@ def test_desktop_realtime_default_takes_effect_on_next_launch(monkeypatch):
     initial = sent[0]
     assert initial["type"] == "config" and initial["configured"]
     assert initial["modelId"] == initial["defaultModel"] == voice
-    assert initial["executionMode"] == "background" and not initial["globalInput"]
+    assert initial["executionMode"] == "foreground" and initial["globalInput"]
     assert config.load()["model"] == connection()["model"]
     AsyncModels().set_default(chat)
     assert AsyncModels().catalog.default == chat
@@ -318,8 +323,7 @@ def test_desktop_realtime_turns_follow_the_selected_execution_mode(monkeypatch):
 
     async def lines():
         nonlocal generation
-        yield command("switch_execution", request="front", executionMode="foreground")
-        assert sent[-1]["success"]
+        assert sent[-1]["executionMode"] == "foreground"
         yield command(
             "save_model", request="profile", protocol="realtime", provider="openai", model="voice", apiKey="rt-key"
         )
@@ -360,8 +364,7 @@ def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
     async def commands():
         assert sent[-1]["asyncAgent"] and not sent[-1]["configured"]
         assert sent[-1]["manageModels"] and not sent[-1]["chatOnly"] and not sent[-1]["models"]
-        assert sent[-1]["executionMode"] == "background" and not sent[-1]["globalInput"]
-        yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
+        assert sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
         for invalid in ({"modelId": "another"}, {"apiKey": "invalid secret"}, {"protocol": "realtime"}):
             yield connection(request="a", **invalid)
             assert not sent[-1]["success"]
@@ -572,9 +575,7 @@ def test_diagnostics_are_opt_in_per_conversation_and_export_only_completed_turns
 
     async def commands():
         assert not root.exists()
-        # Configure the test model only after switching, so startup needs no background agent.
-        yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
-        assert sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
+        assert sent[-1]["executionMode"] == "foreground"
         yield connection(request="setup", apiKey="test-only")
         assert sent[-1]["success"] and sent[-1]["configured"]
         yield {
@@ -705,7 +706,7 @@ def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
     other = full.save(connection(model="other", apiKey="other-key"))
     original_ref = config.read()["models"][shared]["api_key_ref"]
     desktop = AsyncModels()
-    assert desktop.panel(shared)["globalInput"] is False
+    assert desktop.panel(shared)["globalInput"] is True
     assert desktop.catalog.ordinary(shared)["api_key"] == "first-key"
     assert desktop.save(connection(modelId=shared, label="改名", apiKey="")) == shared
     assert config.read()["models"][shared]["api_key_ref"] == original_ref
@@ -828,7 +829,6 @@ def test_failed_model_switch_does_not_save_an_unopened_connection(monkeypatch):
     store = AsyncModels()
 
     async def commands():
-        yield b'{"action":"switch_execution","request":"front","executionMode":"foreground"}\n'
         yield json.dumps(connection(request="1")).encode() + b"\n"
 
     asyncio.run(live.serve(commands(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))

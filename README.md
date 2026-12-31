@@ -141,7 +141,7 @@ The desktop assistant shows a pointer from the first desktop observation through
 
 ### openJiuwen CUA floating panel
 
-The [macOS and Windows installers](PACKAGING.md#桌面助手安装包) open the [desktop panel](computer_use_agent/async_agent/README.md). The panel starts in background mode with the original Agent and global input disabled. When idle with the microphone off, choose **Back → Foreground** to use Serial P with global input. The modes retain separate chats. Both may send screenshots, accessibility data and history to the chosen service. Drag empty panel edges to move it. Choose **More → Settings → Language** to switch between Chinese and English.
+The [macOS and Windows installers](PACKAGING.md#桌面助手安装包) open the [desktop panel](computer_use_agent/async_agent/README.md). Standard and Realtime models both start in foreground mode with global mouse and keyboard input enabled. When idle with the microphone off, choose **Front → Background** to disable global input and direct actions to specific apps. The modes retain separate chats. Both may send screenshots, accessibility data and history to the chosen service. Drag empty panel edges to move it. Choose **More → Settings → Language** to switch between Chinese and English.
 
 The installers include SenseVoice Small for offline dictation. Under **More → Settings → Speech Recognition**, you can [verify a local model](docs/realtime.md#本机听写模型), use it in place or import it into the default cache.
 

@@ -26,6 +26,7 @@ from computer_use_native_tools.console import report
 from computer_use_agent.cli import config as cli_config
 from computer_use_agent.cli.config import MissingModel, build, load, read
 from computer_use_agent.cli.desktop_build import DesktopBuildError, desktop_command
+from computer_use_agent.cli.model_store import DEFAULT_EXECUTION, ModelStore, execution_fields, inspect_profile
 from computer_use_agent.cli.models import ModelCatalog, SelectionError
 from computer_use_agent.cli.panel_session import _STOPPED, _UNCONFIRMED, Session
 from computer_use_agent.turn_updates import SPEECH as _SPEECH
@@ -387,7 +388,7 @@ async def _switch(key, active, open_model, write, *, store=None, edit=None):
         return (key, ready, generation, stack.pop_all()), ""
 
 
-async def _model_action(store, event, selected, active, send, *, execution="background"):
+async def _model_action(store, event, selected, active, send, *, execution=DEFAULT_EXECUTION):
     """Probing and catalogue edits leave the current generation and its conversation intact."""
     action, key = event["action"], event.get("modelId")
     result = {"type": "model_result", "request": event.get("request")}
@@ -409,8 +410,8 @@ async def _model_action(store, event, selected, active, send, *, execution="back
                 await asyncio.to_thread(store.set_default, key)
                 text = "已设为默认模型，下次启动时生效。"
             result.update(store.panel(selected))
-            if store.desktop and execution == "foreground":
-                result.update(executionMode="foreground", globalInput=True)
+            if store.desktop:
+                result.update(execution_fields(execution))
     except SelectionError as error:
         send(dict(result, success=False, text=str(error)))
     else:
@@ -475,7 +476,7 @@ async def serve(
 
     active = standby = None
     desktop = bool(store and store.desktop)
-    execution = "background" if desktop else "foreground"
+    execution = DEFAULT_EXECUTION
     ordinary_settings = None
     common = store.common if store else catalog.common if catalog else {}
 
@@ -539,7 +540,7 @@ async def serve(
         source = store or catalog
         fields = source.panel(selected) if source else {}
         if desktop:
-            fields.update(executionMode=execution, globalInput=execution == "foreground")
+            fields.update(execution_fields(execution))
         if (dev or desktop) and getattr(active, "conversation", None):
             fields["conversation"] = active.conversation
         if mode == "normal":
@@ -625,8 +626,6 @@ async def serve(
                 })
                 continue
             if desktop and action == "model_capabilities":
-                from .model_store import inspect_profile
-
                 try:
                     caps = inspect_profile(event)
                 except (ValueError, TypeError, KeyError):
@@ -915,8 +914,6 @@ def _select_model(args):
 
 
 def _desktop_store(args, settings):
-    from .model_store import ModelStore
-
     path = args.config or cli_config.config_path()
     profile = None
     if not args.catalog and not args.config:
@@ -939,7 +936,7 @@ def main(argv=None):
         allow_abbrev=False,
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面悬浮窗，默认后台操作，可切换至前台操作")
+    mode.add_argument("--async-agent", action="store_true", help="使用独立桌面悬浮窗，默认前台操作，可切换至后台操作")
     mode.add_argument("--legacy", action="store_true", help="使用原版 ComputerUseAgent 悬浮窗")
     parser.add_argument(
         "--realtime",
