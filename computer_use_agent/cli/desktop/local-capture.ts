@@ -11,7 +11,6 @@ export class LocalCapture {
   private completed = new Set<string>();
   private seq = 0;
   private timer?: NodeJS.Timeout;
-  private discarded = false;
   private recovering = false;
   private quietMs = 0;
   private pauseEnd = 0;
@@ -19,13 +18,18 @@ export class LocalCapture {
   private points: { at: number; kind: string; text: string; reason: string; quietMs: number; version: number }[] = [];
   speaking = false;
   guarded = false;
+  discarded = false;
   draft = "";
 
   constructor(
     readonly id: string,
     private dev = false,
-    private finalOnly = false,
   ) {}
+
+  // The assistant uses one caption for both the submitted clause and the unfinished tail.
+  get caption() {
+    return this.draft && !this.discarded ? this.phrase.transcript : "";
+  }
 
   private mark(kind: string, text = "", reason = "", version = 0) {
     if (!this.dev || this.discarded) return;
@@ -67,7 +71,7 @@ export class LocalCapture {
     this.draft = "";
   }
 
-  accept(msg: Frame): Frame | undefined {
+  accept(msg: Frame): { frame: Frame; changed: boolean } | undefined {
     const id = typeof msg.utterance === "string" ? msg.utterance : "";
     if (id && this.completed.has(id)) return;
     if (this.utterance && id && id !== this.utterance) {
@@ -111,13 +115,18 @@ export class LocalCapture {
       this.activity();
       this.mark("partial", text);
     }
-    if (this.finalOnly && !final) {
-      if (!boundary) this.draft = text;
-      return;
-    }
-    const change = boundary ? this.phrase.pause(quiet) : this.phrase.advance(text, final, quiet);
+    const previous = this.phrase.submittedVersion;
+    const interrupted = msg.type === "failure" || msg.limitReached === true;
+    const change = interrupted ? this.phrase.interrupt()
+      : boundary ? this.phrase.pause(quiet) : this.phrase.advance(text, final, quiet);
     if (!boundary || change.event) this.draft = change.draft;
     const event = change.event ?? (final && this.guarded && this.speaking ? "failed" : undefined);
+    // A drain after a failed recognition ends the capture, not another phrase.
+    if (this.recovering && event === "failed") return;
+    // A failure invalidates the submitted instructions. A transcript arriving
+    // after that failure can restore them even at the same version.
+    const changed = event === "failed" || change.version !== previous || (this.recovering && event === "final");
+    if (event === "update") this.recovering = false;
     let frame: Frame | undefined;
     if (event && !this.discarded) {
       this.mark(event, change.text ?? "", event === "update" ? this.phrase.reason : "", change.version);
@@ -132,13 +141,14 @@ export class LocalCapture {
       };
       this.release();
     }
+    const delivery = frame && { frame, changed };
     if (final) {
       this.quietMs = this.pauseEnd = this.decodedEnd = 0;
       this.speaking = this.discarded = false;
       if (frame?.event === "failed") {
         this.recovering = true;
         this.draft = "";
-        return frame;
+        return delivery;
       }
       if (id) this.completed.add(id);
       if (!frame) this.points = [];
@@ -147,6 +157,6 @@ export class LocalCapture {
       this.phrase = new Dictation();
       this.recovering = false;
     }
-    return frame;
+    return delivery;
   }
 }

@@ -34,7 +34,7 @@ const escapeText = (s: string) =>
 const valueOfMetric = (n?: number) => (n === undefined ? "—" : String(n));
 const running = () => !!activeTask?.running;
 const deferText = () =>
-  (!settings.asyncAgent && running() && (!dev || isRealtime())) || (isRealtime() && voiceState.remaining > 0);
+  (running() && (isRealtime() || (!settings.asyncAgent && !dev))) || (isRealtime() && voiceState.remaining > 0);
 const timeLabel = (elapsed: number) =>
   `${String(Math.floor(elapsed / 60)).padStart(2, "0")}:${((Math.floor(elapsed * 10) % 600) / 10).toFixed(1).padStart(4, "0")}`;
 function symbolPath(k: SymbolName, size = 16, style = "") {
@@ -140,7 +140,7 @@ function foldedMiniStatusView(task: PanelTask) {
 
 function inputHint() {
   if (livePanel()) {
-    if (voiceState.speaking) return t("正在听写…");
+    if (voiceState.speaking) return isRealtime() ? t("正在发送语音…") : t("正在听写…");
     if (voiceState.active) return t("正在听，请说话…");
     if (voiceState.preparing || voiceState.downloading) return t("正在准备听写…");
     if (running()) return t("补充要求，或继续提问…");
@@ -212,7 +212,7 @@ function permissionSummary() {
 function environment() {
   const { label, missing, unknown } = permissionSummary();
   const down = symbolPath("down", 12);
-  const model = modelName(settings.current);
+  const model = settings.current.id ? modelName(settings.current) : t("选择模型");
   const trigger = button(
     "model",
     symbolPath("model", 15, "muted") + `<span class="name">${escapeText(model)}</span>` + down,
@@ -245,6 +245,19 @@ function issueView() {
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
   let text = error || (settings.switching ? t("正在开启会话…") : warning);
   let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
+  if ((!text || voiceState.draftNotice) && voiceState.quietDraft) {
+    const label = voiceState.draftNotice || t("轻声草稿");
+    return `<div class="issue quietInput">${symbolPath("mic", 15)}
+      <span class="grow">${escapeText(label)} · ${escapeText(voiceState.quietDraft)}</span>
+      ${button("insertQuiet", t("填入"), voiceState.active ? t("填入输入框并关麦") : t("填入"))}${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
+  }
+  if (!text && voiceState.lowInput) {
+    const sample = voiceState.lowInput;
+    const hint = lowInputHint(sample);
+    const details = `${Number(sample.level)} dBFS · ${levelDetails(sample)}`;
+    return `<div class="issue" title="${escapeText(details)}">${symbolPath("mic", 15)}
+      <span class="grow">${hint}</span>${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
+  }
   if (!text && !isRealtime() && voiceEnabled() && !voiceState.modelNoticeDismissed) {
     text = voiceState.modelError || voiceState.modelNotice;
     action = "dismissModelNotice";
@@ -312,7 +325,8 @@ const panelClose = () => icon("close", "close", t("关闭悬浮窗并停止任�
 
 function footer() {
   const model = settings.current;
-  const name = model.id === "deepseek" && model.model === "deepseek-flash" ? "DeepSeek Flash"
+  const name = !model.id ? t("选择模型")
+    : model.id === "deepseek" && model.model === "deepseek-flash" ? "DeepSeek Flash"
     : model.id === "bailian" ? "Qwen4 35B" : model.model || modelName(model);
   return `<div class="brand">
     <svg width="17" height="17" viewBox="220 170 800 910" aria-hidden="true">
@@ -332,7 +346,7 @@ function footer() {
     button("execution", (settings.execution === "background" ? t("后台") : t("前台")) + symbolPath("down", 11),
       t("执行方式"), "execution", !!sessionRestriction() || !!settings.switching) +
     button("model", '<span class="ellipsis">' + escapeText(name) + "</span>" + symbolPath("down", 13),
-      modelName(model), "choose", !!sessionRestriction()) + divider +
+      model.id ? modelName(model) : name, "choose", !!sessionRestriction()) + divider +
     icon("commands", "more", t("更多操作")) + panelClose();
 }
 
@@ -460,8 +474,10 @@ function popup() {
           `<span>${escapeText(label)}<small>${escapeText(description)}</small></span>${selected ? symbolPath("check", 14) : ""}`,
           label, selected ? "option execution-choice on" : "option execution-choice", disabled);
       };
-      body = mode("foreground", t("前台操作"), t("实时响应你的指令，适合需要快速操作和即时协作的任务。")) +
-        mode("background", t("后台操作"), t("尽可能在后台独立执行，适合耗时较长的复杂任务。"));
+      body = mode("foreground", t("前台操作"), isRealtime() ? t("使用全局键鼠，向模型发送桌面截图和无障碍信息。")
+        : t("实时响应你的指令，适合需要快速操作和即时协作的任务。")) +
+        mode("background", t("后台操作"), isRealtime() ? t("定向操作应用，关闭全局键鼠。")
+          : t("尽可能在后台独立执行，适合耗时较长的复杂任务。"));
       break;
     }
     case "reasoning": {
@@ -487,7 +503,7 @@ function popup() {
     case "settings":
       title = t("设置");
       body = item("model", "model", t("模型与 API Key"), "›") +
-        (settings.asyncAgent ? item("reasoning", "term", t("推理强度"), "›") : "") +
+        (settings.asyncAgent && !isRealtime() ? item("reasoning", "term", t("推理强度"), "›") : "") +
         voiceItem("›") +
         item("perms", "shield", t("本机权限"), permissionSummary().missing.length ? t("需授权") : "") +
         item("prefs", "mic", t("语音与隐私"), mod + ",") +
@@ -568,6 +584,7 @@ function popup() {
       if (macOrWindows && !livePanel()) return "";
       title = t("隐私说明");
       body = pair(t("当前模型"), settings.current.model || modelName(settings.current), "mono") + "<hr>";
+      if (isRealtime()) body += note(t("开麦后，所选服务会收到原始语音与共享画面。"));
       body += note(t("指令、任务画面和工具结果可能发送给模型。Esc 停止任务。"));
       break;
     case "result":

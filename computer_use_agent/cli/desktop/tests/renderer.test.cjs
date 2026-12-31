@@ -27,7 +27,7 @@ function panel(dev = true, voice = false, windows = false, globals = {}) {
       "developerTask, timingShares, permissionItems, " +
       "audioStatus, issueView, popup, activityLabel, modelListView, modelEntryError, workspaceEndpoint, modelProvider, " +
       "modelAction, modelResult, capabilityText, bindModelForm, voiceAction, voiceResult, voiceSettingsView, voiceModelUpdate, " +
-      "setTask: t=>activeTask=t})",
+      "voiceUpdate, setTask: t=>activeTask=t})",
     context,
   );
 }
@@ -386,9 +386,125 @@ test("only the chat-only desktop host constrains the editor protocol", () => {
     modelAction("addModel");
     assert.equal(protocol.disabled, chatOnly);
     assert.equal(protocol.value, chatOnly ? "chat_completions" : "auto");
-    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, true]);
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
     assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
   }
+});
+
+test("desktop can configure and select realtime in foreground without changing execution mode", () => {
+  const element = modelControls(), sent = [];
+  const p = panel(false, true, true, {
+    element, document: { getElementById: element, querySelectorAll: () => [] }, fitWindow() {},
+    crypto: require("node:crypto"),
+    window: { clearTimeout, setTimeout, panel: {windows: true, send: frame => sent.push(frame)} },
+  });
+  const chat = {id:"chat", model:"普通", mode:"normal", editable:true, protocol:"responses"};
+  p.configure({asyncAgent:true, executionMode:"foreground", manageModels:true, models:[chat], modelId:"chat", defaultModel:"chat"});
+  p.bindModelForm();
+  p.modelAction("addModel");
+  const protocol = element("protocol"), provider = element("provider");
+  protocol.value = "realtime";
+  provider.value = "openai";
+  protocol.change({target:protocol});
+  assert.equal(element("baseUrl").value, "wss://api.openai.com/v1/realtime");
+  assert.equal(element("saveModel").textContent, "保存配置");
+  provider.value = "dashscope";
+  provider.change({target:provider});
+  assert.equal(protocol.value, "realtime");
+  assert.equal(element("workspaceFields").hidden, false);
+  element("workspaceId").value = "team";
+  element("modelForm").input({target:element("workspaceId")});
+  element("apiKey").value = "private";
+  p.modelAction("saveModel");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].baseUrl, "wss://team.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime");
+  const voice = {id:"rt", model:"live", protocol:"realtime", mode:"realtime", provider:"dashscope", editable:true};
+  p.modelResult({request:sent[0].request, success:true, models:[chat, voice]});
+  assert.equal(element("apiKey").value, "");
+  assert.equal(p.settings.current.id, "chat");
+  assert.match(p.modelListView(), /live.*Realtime.*edit-1/s);
+  assert.match(p.modelListView(), /default-1/);
+  assert.match(p.modelListView(), /delete-1/);
+  p.ui.menu = "model";
+  assert.match(p.popup(), /data-act="model-1"[^>]*>.*live/s);
+  assert.doesNotMatch(p.popup(), /data-act="model-1"[^>]*disabled|仅后台|<small>Realtime<\/small>/);
+  assert.equal(p.settings.execution, "foreground");
+  p.modelAction("edit-1");
+  assert.equal(element("modelName").value, "live");
+  assert.equal(protocol.value, "realtime");
+  assert.equal(sent.length, 1);
+  assert.equal(p.settings.current.id, "chat");
+});
+
+test("setting a realtime default updates the marker without switching the session or execution mode", () => {
+  for (const executionMode of ["foreground", "background"]) {
+    const element = modelControls(), sent = [];
+    const p = panel(false, true, false, {
+      element, document: { getElementById: element }, crypto: require("node:crypto"),
+      window: { panel: { send: frame => sent.push(frame) } },
+    });
+    const models = [
+      {id:"chat", model:"普通", mode:"normal", protocol:"responses"},
+      {id:"voice", model:"语音", mode:"realtime", protocol:"realtime"},
+    ];
+    p.configure({asyncAgent:true, manageModels:true, models, executionMode, modelId:"chat", defaultModel:"chat"});
+    p.modelAction("manageModels");
+    p.modelAction("default-1");
+    assert.deepEqual(sent.map(m => [m.action, m.modelId]), [["default_model", "voice"]]);
+    p.modelResult({request:sent[0].request, success:true, models, defaultModel:"voice"});
+    assert.equal(p.settings.current.id, "chat");
+    assert.equal(p.settings.execution, executionMode);
+    assert.deepEqual(actions(p.modelListView()), ["default-0", "delete-1"]);
+    p.ui.menu = "model";
+    assert.match(p.popup(), /model-1.*语音.*<small>默认<\/small>/s);
+  }
+});
+
+test("saving the first realtime configuration opens the model picker without activating it", () => {
+  const element = modelControls(), sent = [];
+  const p = panel(false, true, true, {
+    element, crypto: require("node:crypto"), fitWindow() {},
+    window: { clearTimeout, setTimeout, panel: { send: frame => sent.push(frame) } },
+    document: {getElementById:element, querySelectorAll:() => []},
+  });
+  p.configure({asyncAgent:true, manageModels:true, configured:false, modelId:"", models:[]});
+  p.bindModelForm();
+  p.modelAction("addModel");
+  const protocol = element("protocol");
+  protocol.value = "realtime";
+  element("provider").value = "openai";
+  protocol.change({target:protocol});
+  element("apiKey").value = "secret";
+  p.modelAction("saveModel");
+  const voice = {id:"rt", model:"live", protocol:"realtime", mode:"realtime", editable:true};
+  p.modelResult({request:sent[0].request, success:true, models:[voice]});
+  assert.equal(p.ui.menu, "model");
+  assert.match(p.footer(), /选择模型/);
+  assert.match(p.popup(), /model-0.*live/s);
+  assert.doesNotMatch(p.popup(), /<small>Realtime<\/small>/);
+  assert.equal(p.settings.current.id, "");
+  assert.equal(element("apiKey").value, "");
+  assert.equal(sent.length, 1);
+});
+
+test("the model picker keeps the default and selection markers without a realtime badge", () => {
+  const {configure, ui, popup} = panel(false, true, true);
+  configure({asyncAgent:true, manageModels:true, defaultModel:"main", modelId:"voice", models:[{id:"main", model:"通用"},
+    {id:"voice", protocol:"realtime", model:"Qwen Omni 实时", editable:true}]});
+  ui.menu = "model";
+  assert.match(popup(), /model-0.*通用.*<small>默认<\/small>/s);
+  assert.match(popup(), /class="option on" data-act="model-1"[^>]*>Qwen Omni 实时<span[^>]*><\/span><svg/);
+  assert.doesNotMatch(popup(), /data-act="model-1"[^>]*disabled|<small>Realtime<\/small>/);
+});
+
+test("an idle realtime model supports both execution modes and explains foreground input", () => {
+  const {configure, ui, popup} = panel(false, true, true);
+  configure({asyncAgent:true, manageModels:true, modelId:"voice",
+    models:[{id:"voice", mode:"realtime", protocol:"realtime", model:"live"}]});
+  ui.menu = "execution";
+  assert.match(popup(), /data-act="run-foreground".*全局键鼠/s);
+  assert.match(popup(), /data-act="run-background"/);
+  assert.doesNotMatch(popup(), /data-act="run-(foreground|background)"[^>]*disabled/);
 });
 
 test("model management keeps active, default and editable choices independent", () => {
@@ -914,12 +1030,122 @@ test("first-run download uses the release mic spinner and keeps details in More"
   assert.match(inputControls(), /data-act="mic"/);
 });
 
-function dictationPanel(chooseVoiceDirectory, language = "zh-CN") {
-  const sent = [];
+test("quiet dictation is escaped and requires a click to insert without sending", () => {
+  const p = dictationPanel(undefined, "zh-CN", true);
+  p.voiceState.active = true;
+  p.voiceState.lowInput = {level:-45, gate:-36, reason:"level"};
+  assert.match(p.issueView(), /声音偏小.*靠近/);
+  p.voiceState.quietDraft = "打开<网页>";
+  assert.match(p.issueView(), /打开&lt;网页&gt;.*填入/s);
+  p.editor.value = "原文";
+  p.voiceAction("insertQuiet");
+  assert.equal(p.editor.value, "原文\n打开<网页>");
+  assert.equal(p.voiceState.quietDraft, "");
+  assert.ok(!p.sent.some(msg => msg.action === "submit"));
+});
+
+test("a recording limit shows a reviewable draft without replacing or sending typed input", () => {
+  const p = dictationPanel();
+  p.editor.value = "已有内容";
+  p.voiceUpdate({ type: "voice", active: true });
+  p.voiceUpdate({ type: "voice", active: false, error: "录音已达一分钟，请核对转写后再发送。", draft: "打开<日历>" });
+  assert.match(p.issueView(), /录音已达一分钟.*打开&lt;日历&gt;.*填入/s);
+  assert.doesNotMatch(p.issueView(), /轻声/);
+  assert.equal(p.editor.value, "已有内容");
+  p.voiceAction("insertQuiet");
+  assert.equal(p.editor.value, "已有内容\n打开<日历>");
+  assert.equal(p.issueView(), "");
+  assert.deepEqual(p.sent, []);
+});
+
+test("queued text leaves the recording draft available, the next voice task clears it", () => {
+  const p = dictationPanel();
+  p.voiceUpdate({ type: "voice", active: false, error: "录音已达一分钟，请核对转写后再发送。", draft: "待核对" });
+  p.voiceUpdate({ type: "started", kind: "text" });
+  assert.match(p.issueView(), /待核对/);
+  p.voiceUpdate({ type: "started", kind: "voice" });
+  assert.doesNotMatch(p.issueView(), /待核对/);
+});
+
+test("reopening a warm Mac mic clears a drained draft, while a normal onset clears the level hint", () => {
+  const p = dictationPanel();
+  p.voiceUpdate({ type: "voice", active: true });
+  p.voiceUpdate({ type: "voice", active: false });
+  p.voiceUpdate({ type: "quiet_draft", capture: "first", text: "关麦后定稿" });
+  assert.match(p.issueView(), /关麦后定稿/);
+  p.voiceUpdate({ type: "voice", active: true });
+  assert.doesNotMatch(p.issueView(), /关麦后定稿/);
+  p.voiceUpdate({ type: "low_input", reason: "level", level: -42, gate: -37 });
+  assert.match(p.issueView(), /声音偏小/);
+  p.voiceUpdate({ type: "voice", active: true, speaking: true });
+  assert.equal(p.issueView(), "");
+});
+
+test("a folded assistant distinguishes noise and inserts a quiet draft only on request", () => {
+  for (const executionMode of ["foreground", "background"]) {
+    const p = dictationPanel();
+    p.configure({ type: "status", configured: true, asyncAgent: true, executionMode });
+    p.ui.folded = true;
+    p.editor.value = "已输入";
+    p.voiceUpdate({ type: "voice", active: true });
+    p.voiceUpdate({ type: "low_input", reason: "noise", level: -45, gate: -37 });
+    assert.match(p.notices.at(-1), /背景声较强/);
+    p.voiceUpdate({ type: "quiet_draft", capture: "first", text: "保留这句" });
+    assert.match(p.notices.at(-1), /展开后可核对/);
+    assert.equal(p.ui.folded, true);
+    assert.equal(p.sent.length, 0);
+    p.voiceAction("insertQuiet");
+    assert.equal(p.editor.value, "已输入\n保留这句");
+    assert.equal(p.ui.folded, false);
+    assert.deepEqual(p.sent.map(msg => ({ ...msg })), [{action: "insert_quiet", capture: "first"}]);
+  }
+});
+
+for (const platform of ["macOS", "Windows"]) test(`${platform} mic test has explicit replay and cleanup`, () => {
+  const p = dictationPanel(undefined, "zh-CN", platform === "Windows");
+  p.voiceAction("voiceSettings");
+  p.reply();
+  assert.match(p.voiceSettingsView(), /测试麦克风/);
+  p.voiceAction("testMic");
+  const {action, request, op} = p.sent.at(-1);
+  assert.equal(action, "mic_test");
+  assert.equal(op, "start");
+  p.voiceResult({type:"mic_sample", capture:request, done:true, device:"USB <1>", level:-45, gate:-36, vad:true});
+  assert.match(p.voiceSettingsView(), /USB &lt;1&gt;.*<meter.*声音偏小/s);
+  assert.match(p.voiceSettingsView(), /回放/);
+  p.voiceAction("replayMic");
+  assert.equal(p.sent.at(-1).op, "replay");
+  p.voiceAction("cancelVoice");
+  assert.deepEqual({ ...p.sent.at(-1) }, { action: "mic_test", op: "stop", request });
+  p.voiceResult({ type: "mic_sample", capture: request, done: true, device: "stale" });
+  p.voiceAction("voiceSettings");
+  p.reply();
+  assert.doesNotMatch(p.voiceSettingsView(), /stale|回放<\/button>/);
+});
+
+test("Mac microphone test errors use the current language and hide replay", () => {
+  const p = dictationPanel(undefined, "en-US");
+  p.voiceAction("voiceSettings");
+  p.reply();
+  for (const error of ["无法回放录音，请检查声音输出设备。", "麦克风测试中断，请重试。"]) {
+    p.voiceAction("testMic");
+    const { request } = p.sent.at(-1);
+    p.voiceResult({ type: "mic_sample", capture: request, error });
+    assert.match(p.voiceSettingsView(), /output device|interrupted/);
+    assert.doesNotMatch(p.voiceSettingsView(), /\p{Script=Han}|data-act="(replayMic|stopMicTest)"/u);
+    assert.match(p.voiceSettingsView(), /data-act="testMic"[^>]*>Test microphone</);
+  }
+  p.voiceAction("cancelVoice");
+  assert.ok(!p.sent.some(msg => msg.op === "stop"));
+});
+
+function dictationPanel(chooseVoiceDirectory, language = "zh-CN", windows = false) {
+  const sent = [], notices = [];
   const view = panel(false, true, false, {
     navigator: { platform: "MacIntel", language },
     crypto: require("node:crypto"),
-    window: { panel: { voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    window: { clearInterval, panel: { windows, voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    tell: text => notices.push(text),
     render() {},
   });
   view.configure({ type: "status", asyncAgent: true, configured: true });
@@ -930,7 +1156,7 @@ function dictationPanel(chooseVoiceDirectory, language = "zh-CN") {
       state: "ready", text: "校验通过", success: true, ...fields,
     });
   }
-  return { ...view, sent, reply };
+  return { ...view, sent, notices, reply };
 }
 
 test("speech settings follow the panel language and preserve the chosen folder", async () => {
@@ -1107,6 +1333,7 @@ test("returning from voice settings discards the draft and ignores any late fold
   p.reply();
   p.configure({ mode: "realtime" });
   assert.match(p.voiceSettingsView(), /仅用于普通模式听写/);
+  assert.doesNotMatch(p.voiceSettingsView(), /data-act="testMic"/);
 });
 
 test("directory picker cancellation, rejection and failed imports preserve the current source", async () => {

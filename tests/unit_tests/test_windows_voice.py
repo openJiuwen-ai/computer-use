@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from computer_use_agent.cli import desktop_build
+from computer_use_agent.cli.quiet_input import Signal
 
 
 @pytest.mark.parametrize("encoding", ["cp1252", "gbk"])
@@ -249,6 +250,134 @@ def test_quiet_room_requires_minus_36_dbfs_to_start_dictation(listening_worker):
     assert [event["type"] for event in events].count("activity") == 1
 
 
+def test_quiet_first_phrase_is_local_review_only_with_one_level_hint(listening_worker):
+    worker, events, feed = listening_worker
+    feed(16, 20, speech=False)
+    lead = feed(42, 4)
+    speech = feed(180, 70)
+    feed(16, 55, speech=False)
+    assert [e["type"] for e in events] == ["ready", "low_input", "quiet_draft"]
+    hint = events[1]
+    assert hint["vad"] and hint["level"] == -45 and hint["floor"] == -66 and hint["gate"] == -36
+    assert hint["reason"] == "level" and hint["snr"] == 21
+    assert events[-1]["text"] == "打开浏览器"
+    assert lead * 4 + speech * 70 in worker.voice.decoder.audio[0]
+    assert not worker.voice.frames and not worker.voice.phrase
+
+
+def test_quiet_draft_keeps_one_second_when_the_first_word_is_below_review_level(listening_worker):
+    worker, events, feed = listening_worker
+    feed(12, 40, speech=False)
+    start = feed(40, 40)
+    body = feed(180, 10)
+    decoder = worker.voice.decoder
+    worker.command({"action": "drain", "capture": "test"})
+    worker.step()
+    assert [e["type"] for e in events] == ["ready", "low_input", "quiet_draft", "drained"]
+    assert decoder.audio == [start * 40 + body * 10]
+
+
+def test_noise_and_brief_weak_speech_never_produce_drafts(listening_worker):
+    worker, events, feed = listening_worker
+    feed(16, 50, speech=False)
+    feed(220, 7)
+    feed(150, 55, speech=False)
+    feed(190, 45)
+    feed(150, 55, speech=False)
+    assert [e["type"] for e in events] == ["ready", "low_input"]
+    assert events[-1]["reason"] == "noise"
+    assert not worker.voice.decoder.audio
+
+
+def test_weak_syllables_keep_first_word_across_brief_level_dips(listening_worker):
+    worker, events, feed = listening_worker
+    feed(16, 20, speech=False)
+    onset = feed(220, 6)
+    for _ in range(4):
+        feed(28, 4)
+        feed(150, 6)
+    feed(16, 55, speech=False)
+    assert events[-1]["type"] == "quiet_draft"
+    assert onset * 6 in worker.voice.decoder.audio[0]
+    feed(120, 50)
+    feed(16, 55, speech=False)
+    assert len(worker.voice.decoder.audio) == 1
+
+
+def test_normal_onset_supersedes_pending_draft_without_replaying_it(listening_worker):
+    _, events, feed = listening_worker
+    feed(190, 24)
+    feed(800, 12)
+    feed(16, 55, speech=False)
+    assert sum(bool(e.get("final")) for e in events) == 1
+    assert not any(e["type"] == "quiet_draft" for e in events)
+
+
+def test_test_meter_retains_speech_between_ui_updates(listening_worker, monkeypatch):
+    worker, events, feed = listening_worker
+    audio = Mock()
+    audio.query_devices.return_value = {"name": "Headset"}
+    monkeypatch.setitem(sys.modules, "sounddevice", audio)
+    worker.stream.device = 3
+    worker.command({"action": "listen", "capture": "test", "testMic": True})
+    worker.step()
+    feed(640, 3)
+    feed(16, 2, speech=False)
+    assert events[-1]["vad"] and events[-1]["level"] == -34
+
+
+def test_successful_speech_adapts_review_gate_only_for_the_same_input(listening_worker):
+    worker, events, feed = listening_worker
+    feed(1800, 35)
+    feed(12, 55, speech=False)
+    feed(185, 45)
+    feed(12, 55, speech=False)
+    assert [e["type"] for e in events].count("activity") == 1
+    assert not any(e["type"] in ("low_input", "quiet_draft") for e in events)
+    worker.command({"action": "listen", "capture": "test"})
+    worker.step()
+    feed(12, 25, speech=False)
+    feed(185, 45)
+    feed(12, 55, speech=False)
+    assert events[-1]["reviewGate"] > -45
+    assert not any(e["type"] == "quiet_draft" for e in events)
+    worker.stream.device = 4
+    worker.command({"action": "listen", "capture": "test"})
+    worker.step()
+    feed(12, 25, speech=False)
+    feed(185, 45)
+    feed(12, 55, speech=False)
+    assert events[-1]["type"] == "quiet_draft"
+
+
+def test_mic_test_has_meter_and_local_replay_without_opening_dictation(listening_worker, monkeypatch):
+    worker, events, feed = listening_worker
+    audio = Mock()
+    audio.query_devices.return_value = {"name": "USB 输入"}
+    monkeypatch.setitem(sys.modules, "sounddevice", audio)
+    worker.stream.device = 3
+    worker.recognizer = None
+    monkeypatch.setattr(worker, "warm", Mock(side_effect=AssertionError("test must not load ASR")))
+    worker.command({"action": "listen", "capture": "test", "testMic": True})
+    worker.step()
+    feed(16, 50, speech=False)
+    feed(180, 200)
+    assert worker.stream is None
+    assert not worker.voice
+    assert events[-1]["type"] == "mic_sample" and events[-1]["done"]
+    assert events[-1]["device"] == "USB 输入" and events[-1]["level"] == -45
+    assert events[-1]["vad"] and events[-1]["gate"] == -36
+    assert len([e for e in events if e["type"] == "mic_sample"]) == 50
+    assert not any(e["type"] in ("activity", "transcript", "quiet_draft") for e in events)
+    audio.play.assert_not_called()
+    worker.command({"action": "replay", "capture": "test"})
+    worker.step()
+    assert len(audio.play.call_args.args[0]) == 16000 * 5
+    worker.command({"action": "mute", "capture": "test"})
+    worker.step()
+    audio.stop.assert_called_once()
+
+
 def test_room_noise_raises_onset_only_and_soft_syllables_survive(listening_worker):
     worker, events, feed = listening_worker
     feed(300, 50, speech=False)
@@ -303,7 +432,7 @@ def test_worker_closes_on_mute_and_drops_old_audio(monkeypatch):
 
     monkeypatch.setattr(voice, "open_microphone", open_device)
     monkeypatch.setattr(voice, "load_recognizer", object)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: True)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(True, 0.1))
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)
@@ -391,7 +520,7 @@ def test_speaker_change_finishes_each_utterance_once_on_the_same_audio_clock(mon
 
     device = SimpleNamespace(channels=1, samplerate=16000, close=Mock())
     monkeypatch.setattr(voice, "open_microphone", lambda callback: device)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: any(audio))
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(any(audio), 0.1))
     events = []
     worker = voice.Worker(events.append)
     asr = Mock()
@@ -503,7 +632,7 @@ def test_worker_drains_queued_audio_before_reopen(monkeypatch):
 
     monkeypatch.setattr(voice, "load_recognizer", object)
     monkeypatch.setattr(voice, "open_microphone", open_mock)
-    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: True)
+    monkeypatch.setattr(voice, "detector", lambda rate: lambda audio, *, check_level: Signal(True, 0.1))
     monkeypatch.setattr(voice, "Decoder", lambda model, rate: Decoder())
     events = []
     worker = voice.Worker(events.append)

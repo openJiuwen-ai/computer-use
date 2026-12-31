@@ -19,6 +19,9 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import CallToolResult, TextContent
 
 from .config import McpConfig
+from .turn_updates import turn_updates
+
+__all__ = ["HostActivityTurn", "McpConnection", "interruption", "turn_updates"]
 
 logger = logging.getLogger(__name__)
 _ACTIVITY_SCOPE = "computer-use-activity-scope"
@@ -130,8 +133,6 @@ class _Recoveries:
 
 # Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
 interruption = ContextVar("computer_use_interruption", default=None)
-# Final utterances submitted to this turn. The next Agent decision consumes them together.
-turn_updates = ContextVar("computer_use_turn_updates", default=None)
 
 
 class HostActivityTurn:

@@ -175,6 +175,13 @@ class DesktopExecutor:
                 return self.policy.check(code)
         return None
 
+    def review_batch(self, calls):
+        # Only a script that could reach MCP counts against the remaining budget.
+        refusals = [self.refusal(call) for call in calls]
+        first = next((i for i, item in enumerate(refusals) if item is None), len(calls))
+        requested = sum(item is None or item.kind != "script_policy" for item in refusals[first:])
+        return requested, refusals[0] if first == len(calls) else None
+
     def would_replay(self, call):
         code = call.arguments.get("code")
         return (

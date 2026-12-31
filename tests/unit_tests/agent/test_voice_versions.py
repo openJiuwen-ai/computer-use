@@ -190,7 +190,8 @@ def test_first_text_only_arrives_after_user_reopened_mic():
     asyncio.run(run())
 
 
-def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server, tmp_path, monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server, tmp_path, monkeypatch, background):
     from mcp.types import CallToolResult, TextContent
 
     from computer_use_agent import AgentConfig
@@ -202,6 +203,8 @@ def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server
     batch = tool_call("open_app()")
     batch["tool_calls"].append({**tool_call("old_recipient()")["tool_calls"][0], "id": "old"})
     server = model_server([batch, model_answer("WAIT"), tool_call("send_to_corrected()"), model_answer("DONE")])
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("COMPUTER_USE_MACOS_PASSIVE_WINDOW", raising=False)
     monkeypatch.setattr(live, "build", lambda *a, **k: (server.model(), AgentConfig(workspace=str(tmp_path))))
     started, release = asyncio.Event(), asyncio.Event()
     actions, events = [], []
@@ -215,9 +218,11 @@ def test_actual_harness_corrects_during_tool_and_preserves_receipts(model_server
         return CallToolResult(content=[TextContent(type="text", text="已打开窗口 #37")])
 
     async def run():
-        async with live._ordinary({}, events.append) as panel:
+        settings = {"model": "test-model", "api_base": server.api_base, "api_key": "test-key"}
+        async with live._ordinary(settings, events.append, background=background) as panel:
             panel.agent.toolkit.connection.call = call
             await speech(panel, "update", 1, 1, "发给小王，", start=True)
+            assert panel.worker is not None
             await asyncio.wait_for(started.wait(), 8)
             await speech(panel, "hold", 2, 1)
             release.set()
