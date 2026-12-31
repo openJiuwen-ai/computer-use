@@ -2,6 +2,7 @@
 
 import asyncio
 import itertools
+import json
 from bisect import bisect_left
 
 from .common import pack
@@ -50,6 +51,79 @@ def valid_wait_tokens(limit):
     return isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
 
 
+def web_state(message):
+    parts = message.get("content")
+    if not isinstance(parts, list) or not parts:
+        return None
+    raw = parts[-1].get("text", "")
+    if '"browser_action"' not in raw:
+        return None
+    try:
+        state = json.loads(raw)
+        receipt = state["界面"]["browser_action"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    scene = receipt.get("scene") or receipt
+    value = scene.get("value")
+    if isinstance(value, list) and scene.get("status") == "ok":
+        # Tab inventories supersede the source view but have no snapshot ID.
+        return state, {}
+    if isinstance(value, dict) and value.get("snapshotId"):
+        return state, value
+    return None
+
+
+def brief_web(message, parsed, *, review=False):
+    state, value = parsed
+    text = value.get("text", "")
+    if len(text) <= 1800 and (not review or len(value.get("records", [])) <= 4):
+        return message
+    # Only mutate the freshly decoded copy. Keep user instructions, dispatch
+    # evidence, title, URL, assistant notes and the original transcript intact.
+    if len(text) > 1800:
+        if review:
+            value["text"] = text[:680] + " … " + text[-320:]
+        else:
+            del value["text"]
+        value.pop("nextCursor", None)
+    if review and len(value.get("records", [])) > 4:
+        value["records"] = value["records"][:4]
+        value.pop("order", None)
+    value["excerpt"] = True
+    parts = message["content"]
+    return dict(message, content=[*parts[:-1], dict(parts[-1], text=pack(state))])
+
+
+def web_history(messages, observation):
+    current = web_state(observation)
+    if not current:
+        return messages
+    _, value = current
+    # A delta needs its exact baseline. Never fold explicit pagination
+    # or a record stream that can depend on earlier rows.
+    if value.get("delivery") in ("patch", "unchanged") or value.get("patch"):
+        return messages
+    result = messages.copy()
+    needs_base = False
+    for i in reversed(range(0, len(messages), 2)):
+        parsed = web_state(messages[i])
+        if not parsed:
+            continue
+        _, old = parsed
+        if not old or old.get("scope") == "records":
+            continue
+        if old.get("delivery") in ("patch", "unchanged"):
+            needs_base = True
+            continue
+        if needs_base:
+            needs_base = False
+            continue
+        if i + 1 < len(messages) and '"cursor"' in str(messages[i+1]["content"]):
+            continue
+        result[i] = brief_web(messages[i], parsed)
+    return result
+
+
 class History:
     def __init__(self, limit=DEFAULT_COMPACT_WAIT_TOKENS, *, files=None):
         if not valid_wait_tokens(limit):
@@ -67,7 +141,7 @@ class History:
         self.pending = None
 
     def request(self, system, observation):
-        return [system, *self.memo, *self.messages, observation]
+        return [system, *self.memo, *web_history(self.messages, observation), observation]
 
     def commit(self, view, output, prompt_tokens):
         # The actual provider count supersedes estimates. Hidden reasoning is

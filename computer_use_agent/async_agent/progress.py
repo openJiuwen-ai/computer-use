@@ -4,6 +4,7 @@ import asyncio
 import json
 
 from .common import pack
+from .history import brief_web, web_state
 from .wire import View
 
 PROOF = (
@@ -43,7 +44,10 @@ def handback(actor, cid):
 def stable(view):
     """Use one monitor instruction for each observation, including when it becomes history."""
     messages = [{"role": "system", "content": PROOF}]
+    browser = getattr(view.frame, "web", None) is not None
     for msg in view.messages[1:]:
+        if browser and (parsed := web_state(msg)):
+            msg = brief_web(msg, parsed, review=True)
         parts = msg["content"]
         if msg["role"] == "assistant":
             messages.append({"role": "user", "content": "助手的公开输出记录：" + parts})
