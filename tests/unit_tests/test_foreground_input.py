@@ -145,6 +145,7 @@ def test_agent_mode_reaches_mcp():
     instructions = input_description("foreground")
     assert "Foreground mode is enabled" in instructions
     assert "app.read() brings" in instructions
+    assert "allow_foreground=False" in instructions
     assert "Reads do not select a window" not in instructions
     assert "macOS reads in the background" not in instructions
     assert "Foundation" in instructions and "field.type_text(value, replace=True)" in instructions
