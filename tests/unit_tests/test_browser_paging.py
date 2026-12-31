@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+
 from computer_use_browser import refs
 from computer_use_browser.page import BoundPage
 from computer_use_browser.protocols import Rejected
@@ -130,3 +131,22 @@ def test_a_long_text_block_does_not_hide_the_end_of_the_description(monkeypatch)
         view = asyncio.run(tab.snapshot(cursor=view["nextCursor"]))
     assert "".join(chunks) == text
     assert "[e1] button Details" in view["text"]
+
+
+def test_delta_only_with_same_document_and_numbered_nodes():
+    nodes = [_row(i, f"Choice {i}") for i in range(1, 21)]
+    tab, frame = _tab(nodes)
+
+    async def run():
+        first = await tab.snapshot()
+        second = await tab.snapshot(after=first["snapshotId"])
+        assert second["_verifiedBase"] == first["snapshotId"]
+        assert second["snapshotId"] != first["snapshotId"]
+        nodes[0]["backendDOMNodeId"] = 100
+        third = await tab.snapshot(after=second["snapshotId"])
+        assert "_verifiedBase" not in third
+        frame["loaderId"] = "new"
+        fourth = await tab.snapshot(after=third["snapshotId"])
+        assert "_verifiedBase" not in fourth
+
+    asyncio.run(run())

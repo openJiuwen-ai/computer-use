@@ -4,11 +4,10 @@
 
 import asyncio
 import json
-import sys
-from types import SimpleNamespace
 
 import pytest
-from computer_use_mcp.browser import BrowserWorker
+from computer_use.browser.worker import BrowserWorker
+from computer_use_mcp.browser import project
 
 
 def _observe(monkeypatch, steps):
@@ -24,12 +23,12 @@ def _observe(monkeypatch, steps):
         def close(self):
             pass
 
-    monkeypatch.setitem(sys.modules, "computer_use.browser", SimpleNamespace(BrowserSession=Session))
+    monkeypatch.setattr("computer_use.browser.BrowserSession", Session)
 
     async def run():
         worker = BrowserWorker()
         try:
-            return [await worker.call(action) for action, _ in steps]
+            return [project(await worker.call(action)) for action, _ in steps]
         finally:
             await worker.close()
 

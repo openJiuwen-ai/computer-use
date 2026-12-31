@@ -3,6 +3,60 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge } = require("../dist/bridge.js");
 
+test("a desktop realtime save is a catalog update even when admission fails", () => {
+  const view = [], host = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  }, false);
+  bridge.host({type:"status", asyncAgent:true, configured:true});
+  const save = {action:"save_model", protocol:"realtime", request:"a", provider:"openai", model:"voice"};
+  bridge.command(save);
+  assert.equal(host.at(-1).action, "save_model");
+  bridge.command({...save, request:"b"});
+  assert.equal(view.at(-1).type, "model_result");
+  bridge.host({type:"model_result", request:"a", success:true});
+  bridge.command({action:"submit", text:"继续"});
+  assert.equal(host.at(-1).type, "text");
+  assert.equal(native.length, 0);
+});
+
+test("realtime-only startup keeps the desktop bridge in background mode", async () => {
+  const host = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view() {}, native() {}, foreground: async () => ({}),
+    releaseFocus() { assert.fail("background mode should keep focus"); },
+  }, false, true);
+  bridge.host({type:"config", asyncAgent:true, configured:true, executionMode:"background"});
+  bridge.command({action:"submit", text:"继续"});
+  await Promise.resolve();
+  assert.equal(host.at(-1).action, "start");
+});
+
+test("realtime desktop releases focus and passes input through only in foreground", async () => {
+  const host = [], passive = [], view = [];
+  let releases = 0, lookups = 0;
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native() {}, passive: value => passive.push(value),
+    releaseFocus() { releases++; }, foreground: async () => { lookups++; return {frontApp:"Editor"}; },
+  }, false, true);
+  bridge.host({type:"config", asyncAgent:true, configured:true, executionMode:"background"});
+  for (const executionMode of ["foreground", "background"]) {
+    bridge.command({action:"switch_execution", request:executionMode, executionMode});
+    assert.equal(host.at(-1).executionMode, executionMode);
+    bridge.host({type:"execution", request:executionMode, executionMode, success:true});
+    bridge.command({action:"submit", text:"test"});
+    await Promise.resolve();
+    assert.equal(host.at(-1).action, "start");
+    assert.equal(host.at(-1).frontApp, executionMode === "foreground" ? undefined : "Editor");
+    bridge.command({action:"switch_execution", request:"busy", executionMode:"background"});
+    assert.equal(view.at(-1).success, false);
+    bridge.host({type:"done", id:host.at(-1).id});
+  }
+  assert.equal(releases, 1);
+  assert.equal(lookups, 1);
+  assert.deepEqual(passive, [true, false]);
+});
+
 test("a failed model startup releases early input and allows repair", () => {
   const host = [], view = [];
   const bridge = new Bridge({
@@ -383,7 +437,6 @@ test("no duplicate on final, and follow-up starts even when the model finished b
   await audio("transcript", { text: "继续！", final: false });
   bridge.host({ type: "status", id: "1", busy: false });
   await audio("transcript", { text: "继续。", final: true });
-  bridge.host({ type: "status", id: "1", busy: false });
   assert.equal(native.at(-1).action, "deadline");
   assert.deepEqual(
     host.map((m) => m.event),
@@ -430,6 +483,85 @@ test("empty previews never pause submitted work on either platform, and a missin
   }
 });
 
+test("losing audio during a rewrite never confirms the disputed instruction", async () => {
+  for (const executionMode of ["ordinary", "foreground", "background"]) {
+    for (const type of ["skipped", "failure", "drained", "transcript"]) {
+      const { bridge, host, audio, view } = setup();
+      bridge.host({ type: "status", configured: true, asyncAgent: executionMode !== "ordinary", executionMode });
+      const say = (text, final = false) => audio("transcript", { utterance: "u", text, final });
+      await say("找小王，");
+      await say("找小王，然后");
+      await say("找小李，然后");
+      await audio(type, { utterance: "u", final: true });
+      assert.deepEqual(host.map(m => [m.event, m.version, m.text]), [
+        ["update", 1, "找小王，"], ["hold", 1, undefined], ["failed", 1, undefined],
+      ]);
+      assert.match(view.findLast(m => m.type === "voice").error, /听写未完成/);
+      if (type === "skipped") {
+        await say("找小李。", true);
+        const { event, text, seq, version } = host.at(-1);
+        assert.deepEqual([event, text, seq, version], ["final", "找小李。", 4, 2]);
+      } else {
+        await audio("drained");
+        assert.equal(host.length, 3);
+      }
+    }
+  }
+});
+
+test("a clipped Mac recording preserves a review draft and cannot confirm a partial", async () => {
+  for (const submitted of [false, true]) {
+    const { bridge, host, audio, view } = setup();
+    bridge.host({ type: "status", configured: true, asyncAgent: true, executionMode: "foreground" });
+    if (submitted) {
+      await audio("transcript", { utterance: "u", text: "打开日历。" });
+      await audio("transcript", { utterance: "u", text: "打开日历，然后" });
+    }
+    const draft = "打开日历，然后新建";
+    const error = "录音已达一分钟，请核对转写后再发送。";
+    await audio("failure", { utterance: "u", limitReached: true, error, draft });
+    assert.deepEqual(host.map(m => m.event), submitted ? ["update", "failed"] : []);
+    assert.ok(!JSON.stringify(host).includes("新建"));
+    const voice = view.findLast(m => m.type === "voice");
+    assert.equal(voice.active, false);
+    assert.equal(voice.error, error);
+    assert.equal(voice.draft, draft);
+  }
+});
+
+test("stopping discards only the current recording's review draft", async () => {
+  const { bridge, audio, cmd, native, view } = setup();
+  bridge.host({ type: "status", configured: true, asyncAgent: true, executionMode: "foreground" });
+  await audio("transcript", { utterance: "u", text: "打开日历。" });
+  await audio("transcript", { utterance: "u", text: "打开日历。" });
+  cmd("stop");
+  bridge.host({ type: "status", id: "2", busy: false, outcome: "stopped" });
+  const limit = { type: "failure", limitReached: true, error: "录音已达一分钟，请核对转写后再发送。" };
+  await audio("failure", { ...limit, utterance: "u", draft: "旧句" });
+  assert.ok(!view.some(m => m.draft === "旧句"));
+  assert.ok(!view.some(m => m.error === limit.error));
+  cmd("mic");
+  await bridge.native({ ...limit, capture: native.at(-1).capture, draft: "新句" });
+  assert.equal(view.findLast(m => m.type === "voice").draft, "新句");
+});
+
+test("a recording limit or interruption after voice reselection never confirms the previous speaker", async () => {
+  for (const fields of [
+    { type: "drained", limitReached: true },
+    { type: "failure", limitReached: true, error: "有多人同时说话，请重说未听清的部分。" },
+    { type: "failure", error: "本机听写中断，请检查麦克风和语音组件后重新开麦。" },
+  ]) {
+    const { audio, host, view } = setup();
+    const send = fields => audio("transcript", { utterance: "u", text: "打开日历。", ...fields });
+    await send();
+    await send();
+    await send({ text: "", resetHypothesis: true });
+    await audio(fields.type, { utterance: "u", ...fields });
+    assert.deepEqual(host.map(m => m.event), ["update", "failed"]);
+    if (fields.error) assert.equal(view.findLast(m => m.type === "voice").error, fields.error);
+  }
+});
+
 test("a later transcript of the same sentence replaces a recognition failure", async () => {
   const { bridge, host, view, native, cmd, audio } = setup();
   await audio("transcript", { text: "打开日历", final: true, utterance: "1" });
@@ -454,6 +586,25 @@ test("a later transcript of the same sentence replaces a recognition failure", a
   await send("transcript", { text: "下一步", utterance: "2", final: true });
   assert.equal(host.at(-1).utterance, "2");
   assert.equal(host.at(-1).text, "下一步");
+});
+
+test("desktop keyboard stop discards the final of the in-flight clause but keeps listening", async () => {
+  const host = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), native: m => native.push(m), view() {}, releaseFocus() {},
+    foreground: async () => ({}),
+  }, false);
+  bridge.host({type:"status", asyncAgent:true, configured:true});
+  bridge.command({action:"mic"});
+  const capture = native.at(-1).capture;
+  const speak = (utterance, text, final = false) =>
+    bridge.native({type:"transcript", capture, utterance, text, final});
+  await speak("1", "打开日历，");
+  await speak("1", "打开日历，");
+  bridge.host({type:"status", id:"1", busy:false, outcome:"stopped"});
+  await speak("1", "打开日历，新建日程。", true);
+  await speak("2", "打开网页。", true);
+  assert.deepEqual(host.filter(m => m.type === "speech").map(m => m.text), ["打开日历，", "打开网页。"]);
 });
 
 test("a provisional change holds the previous version and final takes precedence", async () => {
@@ -700,7 +851,7 @@ test("a pause waits for the matching decoded prefix, including progress after du
   assert.ok(!("endSample" in host[0]) && !("progress" in host[0]));
 });
 
-test("the desktop agent retains its draft across delayed progress and submits only the final", async () => {
+test("the desktop agent submits a stable pause once and replaces it with the final", async () => {
   const host = [], native = [], view = [];
   const bridge = new Bridge({
     host: m => host.push(m), native: m => native.push(m), view: m => view.push(m), releaseFocus() {},
@@ -715,10 +866,44 @@ test("the desktop agent retains its draft across delayed progress and submits on
   await send("pause", 19200, { quietMs: 200 });
   await send("progress", 19200);
   await send("pause", 20800, { quietMs: 0 });
-  assert.equal(view.at(-1).text, "取消");
-  assert.ok(!host.some(m => m.type === "speech"));
+  assert.equal(view.at(-1).text, "");
+  assert.deepEqual(host.filter(m => m.type === "speech").map(m => [m.event, m.text]), [["update", "取消"]]);
   await send("transcript", 25600, { text: "取消预约", final: true });
-  assert.deepEqual(host.filter(m => m.type === "speech").map(m => [m.event, m.text]), [["final", "取消预约"]]);
+  assert.deepEqual(host.filter(m => m.type === "speech").map(m => [m.event, m.version, m.text]),
+    [["update", 1, "取消"], ["final", 2, "取消预约"]]);
+});
+
+test("desktop foreground and background keep rewrites, holds and confirmation on the same turn", async () => {
+  for (const executionMode of ["foreground", "background"]) {
+    for (const windows of [true, false]) {
+      const host = [], native = [];
+      const bridge = new Bridge({
+        host: m => host.push(m), view() {}, native: m => native.push(m), releaseFocus() {},
+        foreground: async () => ({}),
+      }, false, false, windows);
+      bridge.host({ type: "status", asyncAgent: true, executionMode, configured: true });
+      bridge.command({ action: "mic" });
+      const capture = native.at(-1).capture;
+      const speak = (text, final = false) =>
+        bridge.native({type: "transcript", capture, utterance: "u", text, final});
+      await bridge.native({type: "ready", capture});
+      await bridge.native({type: "quiet_draft", capture, text: "草稿"});
+      await speak("找小王，");
+      assert.ok(!host.some(m => m.type === "speech"));
+      await speak("找小王，");
+      assert.equal(host.at(-1).start, true);
+      await speak("找小李，");
+      await speak("找小王，");
+      await speak("找小李，");
+      await speak("找小李，");
+      await speak("找小李。", true);
+      const frames = host.filter(m => m.type === "speech");
+      assert.deepEqual(frames.map(m => [m.event, m.version]), [
+        ["update", 1], ["hold", 1], ["resume", 1], ["hold", 1], ["update", 2], ["final", 2],
+      ]);
+      assert.ok(frames.every((m, i) => m.id === "1" && m.utterance === "u" && m.seq === i + 1));
+    }
+  }
 });
 
 test("a delayed pause and progress cannot count as two recognition results", async () => {
@@ -1030,18 +1215,19 @@ test("the desktop agent keeps the API key out of commands, UI events and native 
   await speech("输入旧文字。", false);
   await speech("输入旧文字。", false);
   await bridge.native({ type: "pause", capture, quietMs: 380 });
-  assert.equal(host.filter(f => f.type === "speech").length, 0);
-  await speech("输入新文字。", true);
-  await speech("输入新文字。", true);
-  assert.deepEqual(host.filter(f => f.type === "speech").map(f => f.text), ["输入新文字。"]);
+  assert.equal(host.at(-1).event, "update");
   assert.equal(host.at(-1).start, true);
+  await speech("输入新文字。", true);
+  await speech("输入新文字。", true);
+  assert.deepEqual(host.filter(f => f.type === "speech").map(f => f.text), ["输入旧文字。", "输入新文字。"]);
+  assert.equal(host.at(-1).event, "final");
   assert.equal(host.at(-1).generation, "new");
   bridge.command({ action: "submit", text: "继续" });
   assert.equal(host.at(-1).type, "text");
   assert.doesNotMatch(JSON.stringify([host.slice(1), view, native]), /only-host/);
 });
 
-test("live dictation previews drafts but sends only final phrases to the agent", async () => {
+test("live dictation previews unstable drafts and drains final phrases once", async () => {
   for (const windows of [false, true]) {
     const host = [], view = [], native = [];
     const bridge = new Bridge({

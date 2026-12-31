@@ -233,12 +233,19 @@ async def run_turn(
         tools = ()
         check_target = None
         instructions = args.instructions
-        automatic = getattr(args, "auto_window", False)
-        if args.app is not None or automatic:
+        foreground = args.mode == "execute" and getattr(args, "input_mode", None) == "foreground"
+        automatic = getattr(args, "auto_window", False) and not foreground
+        if not foreground and (args.app is not None or automatic):
             from computer_use import Computer
 
             computer = stack.enter_context(Computer(allow_global_input=False))
-        if automatic:
+        if foreground:
+            from computer_use_agent.realtime.foreground import foreground_turn
+
+            metrics.vision_mode = "desktop"
+            turn = await stack.enter_async_context(foreground_turn(args, metrics, tool_started, checking))
+            vision, tools, instructions = turn.vision, turn.tools, turn.instructions
+        elif automatic:
             metrics.vision_mode = "auto"
             vision = FollowingVision(
                 computer,
@@ -264,7 +271,7 @@ async def run_turn(
             async def check_target():
                 await source.check_target(runtime.reference)
 
-        if args.mode == "execute":
+        if args.mode == "execute" and not foreground:
             from computer_use_agent.realtime.harness import RealtimeTurn
             from computer_use_agent.realtime.task import FINISH, INSTRUCTIONS
 

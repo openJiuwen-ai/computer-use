@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
 import sys
@@ -102,4 +103,12 @@ class ManagedChrome:
             except ProcessLookupError:
                 await proc.wait()
         if self._profile is not None:
-            await asyncio.to_thread(self._profile.cleanup)
+            # Chrome helpers may finish writing Default just after the main process exits.
+            for retry in range(3):
+                try:
+                    await asyncio.to_thread(self._profile.cleanup)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENOTEMPTY or retry == 2:
+                        raise
+                    await asyncio.sleep(0.05 * (retry + 1))

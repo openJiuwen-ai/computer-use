@@ -154,6 +154,201 @@ def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monke
     assert request.headers.get("authorization") == (f"Bearer {expected}" if expected else None)
 
 
+@pytest.mark.parametrize("first_run", [False, True])
+def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypatch, first_run):
+    from computer_use_agent.cli import model_probe
+
+    store = AsyncModels()
+    selected = "" if first_run else store.save(connection())
+    active = SimpleNamespace(busy=False, scope_hint="后台操作", conversation="existing")
+    opened, sent = [], []
+    probe = AsyncMock(return_value="连接成功，实时服务已确认会话配置。")
+    monkeypatch.setattr(model_probe, "_realtime", probe)
+
+    @asynccontextmanager
+    async def ordinary(*args, **kwargs):
+        opened.append(active)
+        yield active
+
+    monkeypatch.setattr(live, "_ordinary", ordinary)
+    fields = {
+        "protocol": "realtime",
+        "provider": "openai",
+        "baseUrl": "",
+        "model": "gpt-realtime",
+        "apiKey": "voice-secret",
+    }
+
+    def command(**event):
+        return json.dumps(event).encode() + b"\n"
+
+    async def lines():
+        yield command(**fields, action="test_model", request="test")
+        assert sent[-1]["success"] and probe.await_args.args[0]["api_key"] == "voice-secret"
+        yield command(**fields, action="save_model", request="save")
+        result = sent[-1]
+        assert result["type"] == "model_result" and result["success"] and result["modelId"] == selected
+        assert [item["id"] for item in result["models"][:-1]] == ([selected] if selected else [])
+        profile = result["models"][-1]
+        assert profile["editable"] and profile["hasKey"] and profile["baseUrl"] == "wss://api.openai.com/v1/realtime"
+        key = profile["id"]
+        yield command(**dict(fields, apiKey=""), action="save_model", request="edit", modelId=key, label="语音")
+        assert sent[-1]["success"] and sent[-1]["models"][-1]["label"] == "语音"
+        yield command(action="switch_model", request="switch", modelId=key)
+        switched = sent[-1]
+        assert switched["success"] and switched["mode"] == "realtime" and switched["modelId"] == key
+        assert switched["executionMode"] == "background" and not switched["globalInput"]
+        yield command(
+            action="switch_execution", request="front", executionMode="foreground", generation=switched["generation"]
+        )
+        assert sent[-1]["success"] and sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
+        yield command(
+            **dict(fields, apiKey="", model="updated"),
+            action="save_model",
+            request="active",
+            modelId=key,
+            generation=switched["generation"],
+        )
+        assert sent[-1]["type"] == "mode" and sent[-1]["success"] and sent[-1]["modelId"] == key
+        assert sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
+        yield command(
+            action="switch_execution", request="bg", executionMode="background", generation=sent[-1]["generation"]
+        )
+        assert sent[-1]["success"] and not sent[-1]["globalInput"]
+        if selected:
+            yield command(action="switch_model", request="back", modelId=selected, generation=sent[-1]["generation"])
+            assert sent[-1]["success"] and sent[-1]["mode"] == "normal" and sent[-1]["executionMode"] == "background"
+        assert "voice-secret" not in str(sent)
+
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+    assert opened == ([] if first_run else [active, active])
+    restored = AsyncModels()
+    profile = restored.panel(selected)["models"][-1]
+    assert profile["model"] == "updated"
+    full = ModelCatalog.parse(config.read())
+    assert full.realtime(profile["id"])["api_key"] == "voice-secret"
+    assert "voice-secret" not in config.config_path().read_text(encoding="utf-8")
+    if first_run:
+        assert restored.catalog.default == profile["id"]
+        launch = AsyncMock(return_value=None)
+        monkeypatch.setattr(live, "launch", launch)
+        assert live.main([]) == 0
+        assert launch.await_args.args[0].async_agent
+    else:
+        assert restored.catalog.default == full.default == selected
+        assert restored.catalog.ordinary(selected)["api_key"] == "secret"
+        with pytest.raises(SelectionError):
+            restored.save(dict(fields, modelId=selected))
+
+
+def realtime_connection():
+    return {"protocol": "realtime", "provider": "openai", "baseUrl": "", "model": "gpt-realtime", "apiKey": "rt-key"}
+
+
+def test_realtime_profiles_can_be_managed_before_first_selection():
+    store = AsyncModels()
+    voice = realtime_connection()
+    first = store.save(voice)
+    second = store.save(dict(voice, model="voice-2"))
+    store.set_default(second)
+    assert AsyncModels().catalog.default == second
+    store.delete(second, "")
+    assert AsyncModels().catalog.default == first
+
+
+def test_desktop_realtime_default_takes_effect_on_next_launch(monkeypatch):
+    store = AsyncModels()
+    chat = store.save(connection())
+    voice = store.save(realtime_connection())
+    assert store.catalog.default == chat
+    sent = []
+    event = {"action": "default_model", "modelId": voice, "request": "default"}
+    asyncio.run(live._model_action(store, event, chat, None, sent.append, execution="foreground"))
+    result = sent.pop()
+    assert result["success"] and result["modelId"] == chat and result["defaultModel"] == voice
+    assert result["executionMode"] == "foreground" and result["globalInput"]
+    assert config.read()["default_model"] == voice
+
+    @asynccontextmanager
+    async def channel(**options):
+        assert options["async_agent"] and options["realtime"]
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        yield reader, lambda data: sent.append(json.loads(data))
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    assert live.main(["--async-agent"]) == 0
+    initial = sent[0]
+    assert initial["type"] == "config" and initial["configured"]
+    assert initial["modelId"] == initial["defaultModel"] == voice
+    assert initial["executionMode"] == "background" and not initial["globalInput"]
+    assert config.load()["model"] == connection()["model"]
+    AsyncModels().set_default(chat)
+    assert AsyncModels().catalog.default == chat
+
+
+def test_desktop_keeps_realtime_as_default_when_adding_an_ordinary_model():
+    store = AsyncModels()
+    voice = store.save(realtime_connection())
+    chat = store.save(connection())
+    assert AsyncModels().catalog.default == voice
+    store.delete(voice, chat)
+    assert AsyncModels().catalog.default == chat
+
+
+def test_desktop_realtime_turns_follow_the_selected_execution_mode(monkeypatch):
+    from computer_use_agent.cli import realtime
+
+    store = AsyncModels()
+    sent, scopes = [], []
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def run_turn(args, metrics, **kwargs):
+        scopes.append((args.allow_global_input, args.input_mode, args.audio))
+        started.set()
+        await finish.wait()
+        metrics.outcome = "answered"
+        return "done"
+
+    monkeypatch.setattr(realtime, "run_turn", run_turn)
+    generation = None
+
+    def command(action, **fields):
+        return json.dumps(dict(action=action, generation=generation, **fields)).encode() + b"\n"
+
+    async def lines():
+        nonlocal generation
+        yield command("switch_execution", request="front", executionMode="foreground")
+        assert sent[-1]["success"]
+        yield command(
+            "save_model", request="profile", protocol="realtime", provider="openai", model="voice", apiKey="rt-key"
+        )
+        assert sent[-1]["executionMode"] == "foreground"
+        (profile,) = sent[-1]["models"]
+        yield command("switch_model", request="rt", modelId=profile["id"])
+        assert sent[-1]["success"] and sent[-1]["mode"] == "realtime" and sent[-1]["globalInput"]
+        generation = sent[-1]["generation"]
+        yield command("start", id="voice", kind="voice", frontApp="Editor")
+        await asyncio.wait_for(started.wait(), 2)
+        yield command("switch_execution", request="busy", executionMode="background")
+        assert not sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
+        yield command("finish", id="voice")
+        finish.set()
+        await asyncio.sleep(0)
+        assert sent[-1]["type"] == "done"
+
+        for target in ("background", "foreground"):
+            yield command("switch_execution", request=target, executionMode=target)
+            assert sent[-1]["success"] and sent[-1]["executionMode"] == target
+            assert sent[-1]["globalInput"] == (target == "foreground")
+            yield command("start", id=target, kind="text", text="test", frontApp="Editor", globalInput=True)
+            await asyncio.sleep(0)
+            assert sent[-1]["type"] == "done" and sent[-1]["id"] == target
+
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+    assert scopes == [(True, "foreground", "-"), (False, "default", None), (True, "foreground", None)]
+
+
 def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
     agent = Mock(
         accepting=False, run=AsyncMock(return_value={"status": "reported", "answer": "完成"}), aclose=AsyncMock()
@@ -211,8 +406,12 @@ def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
 
 
 def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
+    from computer_use_agent.turn_updates import turn_updates
+
     async def run():
         started = asyncio.Event()
+        read_speech = asyncio.Event()
+        received = asyncio.Event()
         stopped = asyncio.Event()
         events = []
         agent = Mock(accepting=False, aclose=AsyncMock(), stop=stopped.set)
@@ -225,6 +424,10 @@ def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
             assert goal == "开始"
             agent.accepting = True
             started.set()
+            await read_speech.wait()
+            updates = turn_updates.get()
+            agent.snapshot = updates.take()
+            received.set()
             await stopped.wait()
             agent.accepting = False
             return {"status": "stopped"}
@@ -234,11 +437,14 @@ def test_supplements_dictation_stop_and_followup_share_one_agent(monkeypatch):
         session.submit("开始")
         await started.wait()
         session.submit("补充文字")
-        phrase = {"id": "2", "type": "speech", "capture": "x", "utterance": "1", "seq": 2, "version": 1}
-        await session.receive(dict(phrase, event="update", text="未确认"))
+        phrase = {"id": "2", "type": "speech", "capture": "x", "utterance": "1"}
+        await session.receive(dict(phrase, event="update", seq=1, version=1, text="未确认"))
         for _ in range(2):
-            await session.receive(dict(phrase, event="final", text="语音补充"))
-        assert [c.args[0] for c in agent.send.call_args_list] == ["补充文字", "语音补充"]
+            await session.receive(dict(phrase, event="final", seq=2, version=2, text="语音补充"))
+        read_speech.set()
+        await asyncio.wait_for(received.wait(), 2)
+        agent.send.assert_called_once_with("补充文字")
+        assert agent.snapshot.count("语音补充") == 1 and "未确认" not in agent.snapshot
         callback = create.call_args.kwargs["on_event"]
         callback("observation_error", code="missing_ax", actor="observer")
         callback("submitted", request="type 秘密")
@@ -518,11 +724,10 @@ def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
     assert config.load()["mcp"] == permissions["mcp"] and not config.load()["allow_global_input"]
 
 
-@pytest.mark.parametrize("default", ["responses", "voice"])
-def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
+def test_desktop_keeps_a_separate_default_when_the_shared_model_is_hidden():
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    hidden = {
+    entries = {
         "responses": {"protocol": "responses", "model": "vision", "api_key_env": "UNSET_RESPONSES_TEST_KEY"},
         "voice": {
             "protocol": "realtime",
@@ -531,29 +736,56 @@ def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
             "api_key_env": "UNSET_VOICE_TEST_KEY",
         },
     }
-    path.write_text(json.dumps({"models": hidden, "default_model": default}))
+    path.write_text(json.dumps({"models": entries, "default_model": "responses"}))
     desktop = AsyncModels()
-    assert not desktop.panel("")["models"]
+    assert [item["id"] for item in desktop.panel("")["models"]] == ["voice"]
     first = desktop.save(connection(model="first", apiKey="first-key"))
     second = desktop.save(connection(model="second", apiKey="second-key"))
+    desktop.set_default("voice")
+    assert AsyncModels().catalog.default == "voice"
+    assert config.read()["default_model"] == "responses"
     desktop.set_default(second)
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["default_model"] == default and document["async_agent"]["default_model"] == second
+    assert document["default_model"] == "responses" and document["async_agent"]["default_model"] == second
     assert "models" not in document["async_agent"]
-    assert all(document["models"][name] == item for name, item in hidden.items())
+    assert all(document["models"][name] == item for name, item in entries.items())
     assert config.load(model_id=second)["api_key"] == "second-key"
     desktop = AsyncModels()
-    assert desktop.catalog.default == second and set(desktop.catalog.entries) == {first, second}
-    assert {m["id"] for m in desktop.panel(second)["models"]} == {first, second}
-    for name in hidden:
-        with pytest.raises(SelectionError):
-            desktop.delete(name, second)
+    assert desktop.catalog.default == second
+    assert {m["id"] for m in desktop.panel(second)["models"]} == {first, second, "voice"}
+    with pytest.raises(SelectionError):
+        desktop.delete("responses", second)
     desktop.delete(second, first)
     assert AsyncModels().catalog.default == first
     full = ModelStore(path, ModelCatalog.parse(config.read(path)))
-    assert full.catalog.default == default
-    assert set(full.catalog.entries) == {first, *hidden}
-    assert all(full.catalog.entries[name] == item for name, item in hidden.items())
+    assert full.catalog.default == "responses"
+    assert set(full.catalog.entries) == {first, *entries}
+    assert all(full.catalog.entries[name] == item for name, item in entries.items())
+    desktop.delete("voice", first)
+    assert "voice" not in config.read()["models"]
+    assert AsyncModels().catalog.default == first
+
+
+def test_desktop_preserves_an_existing_override_when_realtime_becomes_available():
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = {
+        "voice": {"protocol": "realtime", "provider": "openai", "model": "voice"},
+        "chat": {"protocol": "chat_completions", "model": "chat", "api_base": "https://example.org/v1"},
+    }
+    path.write_text(json.dumps({"models": entries, "default_model": "voice", "async_agent": {"default_model": "chat"}}))
+    desktop = AsyncModels()
+    assert desktop.catalog.default == "chat"
+    other = desktop.save(realtime_connection())
+    assert config.read()["default_model"] == "voice"
+    desktop.set_default(other)
+    assert AsyncModels().catalog.default == other
+    assert config.read()["default_model"] == "voice"
+    full = ModelStore(path, ModelCatalog.parse(config.read()))
+    full.save(connection(modelId="chat", label="普通"))
+    assert AsyncModels().catalog.default == other
+    AsyncModels().set_default("voice")
+    assert AsyncModels().catalog.default == "voice"
 
 
 def test_imports_existing_desktop_presets_and_custom_urls(monkeypatch):
@@ -703,6 +935,21 @@ def test_no_preview_from_old_revision_or_monitor():
     panel.event("fact", actor="think", text="secret")
     assert [e["text"] for e in events if e["type"] == "answer_delta"] == ["public"]
     assert "secret" not in str(events)
+
+
+def test_confirmation_mid_response_never_previews_only_the_suffix():
+    events = []
+    panel = AsyncSession(events.append, "deepseek", "")
+    phrase = {"capture": "c", "utterance": "u", "version": 1, "text": "查地址"}
+    panel.inputs.receive(dict(phrase, event="update", seq=1))
+    panel.inputs.take()
+    panel.event("request", actor="think", call=1)
+    panel.event("answer_delta", actor="think", call=1, text="地址是")
+    panel.inputs.receive(dict(phrase, event="final", seq=2))
+    panel.event("answer_delta", actor="think", call=1, text="北京")
+    panel.event("request", actor="think", call=2)
+    panel.event("answer_delta", actor="think", call=2, text="新回复")
+    assert [e["text"] for e in events if e["type"] == "answer_delta"] == ["新回复"]
 
 
 def test_only_one_input_grant_per_batch_and_no_stale_resume():

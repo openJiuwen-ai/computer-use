@@ -87,6 +87,10 @@ const voiceState = {
   modelError: "",
   modelNotice: "",
   modelNoticeDismissed: false,
+  lowInput: undefined as PanelEvent | undefined,
+  quietDraft: "",
+  quietCapture: "",
+  draftNotice: "",
   active: false,
   preparing: false,
   preparationText: "",
@@ -104,6 +108,8 @@ const phases = new Map([
 ]);
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
+const desktopRealtime = (model: ModelChoice) =>
+  settings.asyncAgent && (model.mode === "realtime" || model.protocol === "realtime");
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";
 

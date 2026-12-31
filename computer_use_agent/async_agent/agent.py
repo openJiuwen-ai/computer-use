@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from dataclasses import replace
 from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,6 +22,35 @@ from .pictures import ScreenFiles
 from .providers import capabilities
 from .react import Serial
 from .stability import SIZE
+from .web import WebSession
+
+
+def create_runtime(scope, *, app=None, title="", factory=None, **options):
+    if scope == "desktop" and sys.platform in {"darwin", "win32"}:
+        options.update(allow_image_fallback=True, task_pointer=True)
+    return (factory or Runtime)(
+        "hybrid",
+        app=app,
+        title=title,
+        interval=None,
+        action_gap=0.02,
+        prefer_diff=True,
+        thumbnail_size=SIZE,
+        activate_controls=True,
+        **options,
+    )
+
+
+@asynccontextmanager
+async def opened_runtime(port, cancelled):
+    opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
+    try:
+        await asyncio.shield(opening)
+        yield port
+    finally:
+        cancelled.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await asyncio.to_thread(port.close)
 
 
 async def _run_until_stopped(session, stop):
@@ -72,10 +102,7 @@ class AsyncAgent:
         self._provider = resolve_provider(provider, base_url=base_url, model=model, protocol=protocol)
         self._archive_factory = archive_factory
         self._scope = scope
-        self._device = {"app": app, "title": title, "interval": None, "action_gap": 0.02, "prefer_diff": True}
-        if scope == "desktop" and sys.platform in {"darwin", "win32"}:
-            self._device["allow_image_fallback"] = True
-            self._device["task_pointer"] = True
+        self._app, self._title = app, title
         self._cancelled = threading.Event()
         self._api_key = api_key
         self._compact_wait_tokens = compact_wait_tokens
@@ -84,6 +111,7 @@ class AsyncAgent:
         self._runtime = runtime_factory or Runtime
         self._stop = None
         self._session = None
+        self.web = WebSession() if scope == "desktop" else None
         self.files = ScreenFiles(self._provider, api_key)
         self.reset()
 
@@ -95,6 +123,8 @@ class AsyncAgent:
         """Start a new conversation without deleting any previous archives."""
         if self._stop is not None:
             raise RuntimeError("Finish the current turn before resetting.")
+        if self.web:
+            self.web.reset()
         self.files.reset()
         self.journal = Journal(self._notify)
         self.history = History(self._compact_wait_tokens, files=self.files)
@@ -104,7 +134,11 @@ class AsyncAgent:
         """After the last turn, drain best-effort cleanup of this conversation's remote screenshots."""
         if self._stop is not None:
             raise RuntimeError("Stop and await the current turn before closing.")
-        await self.files.close()
+        try:
+            if self.web:
+                await self.web.close()
+        finally:
+            await self.files.close()
 
     @property
     def accepting(self) -> bool:
@@ -147,7 +181,7 @@ class AsyncAgent:
             self._session = self._stop = self.journal.trace = None
 
     async def _turn(self, http, goal):
-        port = self._runtime("hybrid", thumbnail_size=SIZE, activate_controls=True, **self._device)
+        port = create_runtime(self._scope, app=self._app, title=self._title, factory=self._runtime)
         session = self._session = Serial(
             port,
             http,
@@ -156,6 +190,7 @@ class AsyncAgent:
             self._cancelled,
             self._notify,
             history=self.history,
+            web=self.web,
             scope=self._scope,
             provider=self._provider,
         )
@@ -177,23 +212,14 @@ class AsyncAgent:
             except Exception as exc:  # noqa: BLE001 - an unavailable diagnostic sink cannot invalidate a turn.
                 self._notify("diagnostic_error", error=type(exc).__name__)
         try:
-            opening = asyncio.create_task(asyncio.to_thread(port.__enter__))
-            try:
-                await asyncio.shield(opening)
-                result = await _run_until_stopped(session, self._stop)
-                if result["status"] == "stopped":
-                    self.journal.add("user", "stopped", issued=session.issued)
-                return result
-            finally:
-                self._cancelled.set()
-                self._session = None
-                await asyncio.gather(opening, return_exceptions=True)
-                await asyncio.to_thread(port.close)
-                if hasattr(trace.archive, "runtime") and hasattr(port, "events_since"):
-                    try:
-                        trace.archive.runtime(port.events_since(), trace.zero)
-                    except Exception as exc:  # noqa: BLE001 - preserve the original result on a logging failure
-                        self._notify("diagnostic_error", error=type(exc).__name__)
+            async with opened_runtime(port, self._cancelled):
+                try:
+                    result = await _run_until_stopped(session, self._stop)
+                    if result["status"] == "stopped":
+                        self.journal.add("user", "stopped", issued=session.issued)
+                    return result
+                finally:
+                    self._session = None
         except BaseException as exc:
             result = {"status": "error", "reason": error(exc), "issued": session.issued, "elapsed": trace.now()}
             if trace.archive:
@@ -201,6 +227,11 @@ class AsyncAgent:
             self.journal.add("runtime", "error", **result)
             raise
         finally:
+            if hasattr(trace.archive, "runtime") and hasattr(port, "events_since"):
+                try:
+                    trace.archive.runtime(port.events_since(), trace.zero)
+                except Exception as exc:  # noqa: BLE001 - preserve the original result on a logging failure
+                    self._notify("diagnostic_error", error=type(exc).__name__)
             if trace.archive:
                 try:
                     await trace.archive.close(result)

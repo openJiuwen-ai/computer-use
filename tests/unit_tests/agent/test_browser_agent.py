@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from computer_use_mcp.browser import INPUT_SCHEMA, project
+from computer_use.browser.schema import INPUT_SCHEMA
+from computer_use_mcp.browser import project
 from openjiuwen.core.single_agent import create_agent_session
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
@@ -120,9 +121,8 @@ def test_stdio_cancel_reaches_original_sdk_session_without_replay(tmp_path):
     from computer_use_agent.connection import McpConnection
 
     script = """
-import sys
 from pathlib import Path
-from types import SimpleNamespace
+import computer_use.browser
 
 class Session:
     def __init__(self, **kwargs):
@@ -140,7 +140,7 @@ class Session:
     def close(self):
         Path("closed").touch()
 
-sys.modules["computer_use.browser"] = SimpleNamespace(BrowserSession=Session)
+computer_use.browser.BrowserSession = Session
 from computer_use_mcp.server import cli
 cli(["--browser-headless"])
 """

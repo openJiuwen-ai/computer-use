@@ -70,7 +70,7 @@ def read_existing_page(endpoint, target_id, loader_id, origin):
         return session.perform({"kind": "snapshot"})
 ```
 
-同一会话可继续操作原文档。如果标签、文档或来源变化，宿主应停止并重新确认。退出会话会断开连接，保留原标签。需要通过 MCP 提供这项能力时，由宿主在进程内配置 `BrowserWorker`，使用相同的四个连接参数。
+同一会话可继续操作原文档。如果标签、文档或来源变化，宿主应停止并重新确认。退出会话会断开连接，保留原标签。需要通过 MCP 提供这项能力时，由宿主在进程内配置 `computer_use.browser.worker.BrowserWorker`，使用相同的四个连接参数。
 
 ## 收到什么结果必须停
 

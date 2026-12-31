@@ -3,6 +3,7 @@
 
 import hashlib
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,16 +14,25 @@ from computer_use.native import driver_exec
 from computer_use_agent import AgentConfig, McpConfig
 
 
+def test_desktop_includes_realtime_transport():
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = project["project"]["optional-dependencies"]
+    assert "openjiuwen-computeruse[realtime]" in extras["desktop"]
+
+
 @pytest.mark.parametrize("isolated", [False, True])
 def test_bundled_mcp_preserves_interpreter_isolation_without_changing_custom_servers(monkeypatch, isolated):
     flags = SimpleNamespace(isolated=isolated, dont_write_bytecode=True)
     monkeypatch.setattr(driver_exec, "sys", SimpleNamespace(flags=flags))
-    for browser in (False, True):
-        config = AgentConfig(browser=browser, allow_global_input=False)
-        mcp = config.mcp_config()
+    prefix = ("-I", "-B") if isolated else ()
+    for options, args in (
+        ({}, ("--with-browser", "--no-allow-global-input")),
+        ({"browser_auto": False}, ("--no-allow-global-input",)),
+        ({"browser": True}, ("--browser", "--browser-timeout-ms", "15000")),
+    ):
+        mcp = AgentConfig(allow_global_input=False, **options).mcp_config()
         assert mcp.command == sys.executable
-        prefix = ("-I", "-B") if isolated else ()
-        args = ("--browser", "--browser-timeout-ms", "15000") if browser else ("--no-allow-global-input",)
         assert mcp.args == (*prefix, "-m", "computer_use_mcp", *args)
     custom = McpConfig(command="another-runtime", args=("serve",))
     assert AgentConfig(mcp=custom).mcp_config() is custom

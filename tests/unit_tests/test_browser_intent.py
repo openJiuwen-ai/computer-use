@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.browser import BrowserSession
-from computer_use_mcp.browser import _VALIDATOR
+from computer_use.browser.schema import _VALIDATOR
 
 
 def test_scoped_click_is_a_business_intent():

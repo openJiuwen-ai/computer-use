@@ -75,7 +75,7 @@ import Foundation
     let mic = TestMicrophone()
     var phrases = [TestPhrase]()
     var messages = [[String: Any]]()
-    lazy var local = LocalDictation(microphone: mic) { [unowned self] callback in
+    lazy var local = LocalDictation(microphone: mic) { [unowned self] _, callback in
         let phrase = TestPhrase(callback)
         self.phrases.append(phrase)
         return phrase
@@ -94,10 +94,14 @@ import Foundation
 
 @main struct PanelTests {
     @MainActor static func main() async {
+        checkQuietReview()
         checkDecoderFailure()
         checkLocalPositions()
         await checkBackgroundAtBoundaries()
         await checkLocalBackground()
+        await checkDictationLimit()
+        await checkTruncatedDraft()
+        await checkSpeakerAtLimit()
         await checkShortPause()
         await checkDrainAndReopen()
         await checkScopedCancel()
@@ -134,6 +138,41 @@ import Foundation
         let previous = messages.count
         late?(Data(repeating: 1, count: 3200), 0.1)
         precondition(messages.count == previous && mic.chunk == nil)
+    }
+
+    @MainActor static func checkQuietReview() {
+        let mic = TestMicrophone()
+        var frames = [[String: Any]]()
+        let voice = VoiceCapture(microphone: mic) { frames.append($0) }
+        let quiet = Data(repeating: 1, count: 3200)
+        voice.start("first", realtime: false)
+        for _ in 0..<6 { mic.chunk?(quiet, 0.006) }
+        let blocks = frames.filter { $0["review"] as? String == "first" }
+        precondition(blocks.count == 6 && blocks.first?["pcm"] as? String == quiet.base64EncodedString(),
+                     "Weak input never reached local draft detection")
+        precondition(!frames.contains { $0["type"] as? String == "activity" })
+        voice.control("drain", capture: "first")
+        precondition(frames.last?["final"] as? Bool == true)
+        let result = ["type": "quiet_draft", "text": "打开设置"]
+        voice.decoded(["review": "first", "event": result])
+        precondition(frames.last?["type"] as? String == "quiet_draft" && frames.last?["capture"] as? String == "first")
+        voice.decoded(["review": "first", "done": true])
+        precondition(frames.last?["type"] as? String == "drained")
+
+        voice.start("next", realtime: false)
+        mic.chunk?(quiet, 0.006)
+        mic.feed(1, count: 2)
+        precondition(frames.contains { $0["review"] as? String == "next" && $0["cancel"] as? Bool == true })
+        let count = frames.count
+        for key in ["first", "next"] { voice.decoded(["review": key, "event": result]) }
+        precondition(frames.count == count, "Normal onset must supersede pending drafts")
+        voice.stop()
+
+        voice.start("follow", realtime: false)
+        voice.followUp()
+        mic.chunk?(quiet, 0.006)
+        precondition(!frames.contains { $0["review"] as? String == "follow" })
+        voice.stop()
     }
 
     @MainActor static func checkLocalPositions() {
@@ -194,7 +233,7 @@ import Foundation
         voice.control("drain", capture: "a")
         voice.start("b", realtime: false)
         mic.feed(2, count: 2)
-        let id = frames.first { $0["type"] as? String == "decode" }!["phrase"]!
+        let id = frames.first { $0["phrase"] != nil }!["phrase"]!
         voice.decoded(["error": "解码器中断"])
         precondition(mic.chunk == nil)
         precondition(frames.filter { $0["type"] as? String == "failure" }.count == 2)
@@ -255,6 +294,99 @@ import Foundation
         for _ in 0..<6 { test.mic.chunk?(room, 0.0125) }
         test.control("drain", "room")
         precondition(test.phrases.count == 1 && test.events("room").last == "drained")
+    }
+
+    @MainActor static func checkDictationLimit() async {
+        // A loud room can start the level detector without producing a single word.
+        let noise = TestDictation()
+        await noise.listen("room")
+        noise.mic.feed(0, count: 700)
+        precondition(noise.phrases.isEmpty && noise.events("room") == ["ready"])
+        noise.mic.feed(1, count: 597) // Includes 300 ms of pre-roll.
+        let empty = noise.phrases[0]
+        precondition(empty.finishes == 1 && empty.pcm.count == 60 * 32000,
+                     "At the limit, flush the last audio before deciding if anyone spoke")
+        empty.report(.transcript(" 。", final: true))
+        precondition(noise.events("room").last == "drained" && noise.mic.chunk == nil)
+        precondition(noise.messages.last?["limitReached"] as? Bool == true)
+        precondition(noise.messages.allSatisfy { $0["error"] == nil && $0["text"] == nil })
+
+        // If the 1.2 s end pause completes at the limit, the sentence is intact.
+        let sentence = TestDictation()
+        await sentence.listen("sentence")
+        sentence.mic.feed(1, count: 588)
+        sentence.mic.feed(0, count: 12)
+        let normal = sentence.phrases[0]
+        precondition(normal.finishes == 1 && normal.pcm.count == 60 * 32000)
+        normal.report(.transcript("放在桌面。", final: true))
+        precondition(sentence.messages.last?["text"] as? String == "放在桌面。")
+        precondition(sentence.messages.last?["final"] as? Bool == true)
+        sentence.capture.stop()
+    }
+
+    @MainActor static func checkTruncatedDraft() async {
+        // A final-only recognition at the cap is still a real, possibly cut-off instruction.
+        let long = TestDictation()
+        await long.listen("limit")
+        long.mic.feed(1, count: 599)
+        let full = long.phrases[0]
+        precondition(full.finishes == 0)
+        long.mic.feed(2)
+        precondition(full.finishes == 1 && full.pcm.last == 2)
+        full.report(.transcript("把新文件放在", final: true))
+        precondition(long.events("limit").last == "failure" && long.mic.chunk == nil)
+        precondition(long.messages.last?["limitReached"] as? Bool == true)
+        precondition(long.messages.last?["draft"] as? String == "把新文件放在")
+        precondition(!long.events("limit").contains("transcript"))
+
+        // A pending pause must not release a partial when the decoder catches up after cutoff.
+        let delayed = TestDictation()
+        await delayed.listen("late")
+        delayed.mic.feed(1, count: 600)
+        let blocked = delayed.phrases[0]
+        blocked.report(.transcript("打开日历", final: false))
+        blocked.report(.progress(endSample: 960000, resetHypothesis: false))
+        precondition(delayed.events("late") == ["ready", "activity"])
+        delayed.mic.feed(0, count: 40)
+        precondition(delayed.events("late").last == "failure" && delayed.mic.chunk == nil)
+        precondition(delayed.messages.last?["draft"] as? String == "打开日历")
+        precondition((delayed.messages.last?["error"] as? String)?.contains("未收到最终转写") == true)
+        blocked.report(.transcript("打开日历。", final: true))
+        precondition(!delayed.events("late").contains("transcript"))
+    }
+
+    @MainActor static func checkSpeakerAtLimit() async {
+        // Speaker turns share a decoder clock and have independent drafts.
+        let turns = TestDictation()
+        await turns.listen("turn")
+        turns.mic.feed(1, count: 10)
+        let first = turns.phrases[0]
+        first.report(.transcript("已完成", final: false))
+        first.report(.turnEnd("已完成。", endSample: 16000))
+        turns.mic.feed(1, count: 590)
+        first.report(.transcript("", final: true))
+        precondition(turns.events("turn").last == "drained")
+        precondition(turns.messages.compactMap { $0["text"] as? String } == ["已完成", "已完成。"])
+        let ids = turns.messages.compactMap { $0["utterance"] as? String }
+        precondition(ids.count == 3 && ids[0] == ids[1] && ids[1] != ids[2])
+
+        let reset = TestDictation()
+        await reset.listen("reset")
+        reset.mic.feed(1, count: 10)
+        reset.phrases[0].report(.transcript("开会", final: false))
+        reset.phrases[0].report(.progress(endSample: 16000, resetHypothesis: true))
+        reset.mic.feed(1, count: 590)
+        reset.phrases[0].report(.transcript("", final: true))
+        precondition(reset.events("reset").last == "drained" && reset.messages.last?["draft"] == nil)
+
+        let selection = TestDictation()
+        await selection.listen("selection")
+        selection.mic.feed(1, count: 600)
+        selection.phrases[0].report(.skipped("选声失败", selectionFailed: true))
+        precondition(selection.events("selection") == ["ready", "activity", "failure"])
+        precondition(selection.messages.last?["limitReached"] as? Bool == true && selection.mic.chunk == nil)
+        precondition(selection.messages.last?["error"] as? String == "选声失败")
+        precondition(selection.messages.last?["draft"] == nil)
     }
 
     @MainActor static func checkShortPause() async {

@@ -128,29 +128,34 @@ async def file_rejection(response):
         return None
 
 
-class Trace:
-    """One turn. Only keep full request bodies when the user opts in to recording."""
-
-    def __init__(self, http, provider):
-        self.http, self.provider = http, provider
+class DeviceTrace:
+    def __init__(self, name, model):
         self.zero = time.perf_counter_ns()
         self.log = {
-            "provider": provider.name,
-            "model": provider.model,
+            "provider": name,
+            "model": model,
             "events": [],
             "calls": [],
             "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        self.fast_sent = asyncio.Event()
-        self.fast_sent.set()
-        self.archive = None
-        self.screen_files = None
 
     def now(self):
         return round((time.perf_counter_ns() - self.zero) / 1e6, 3)
 
     def event(self, kind, **kw):
         self.log["events"].append(dict(at=self.now(), kind=kind, **kw))
+
+
+class Trace(DeviceTrace):
+    """One turn. Only keep full request bodies when the user opts in to recording."""
+
+    def __init__(self, http, provider):
+        super().__init__(provider.name, provider.model)
+        self.http, self.provider = http, provider
+        self.fast_sent = asyncio.Event()
+        self.fast_sent.set()
+        self.archive = None
+        self.screen_files = None
 
     async def _headers(self, request, meta):
         fast = meta["actor"] == "fast"
@@ -191,7 +196,7 @@ class Trace:
         return request, wire
 
     async def call(self, journal, view):
-        if view.actor != "summary":
+        if view.actor != "summary" and getattr(view.frame, "web", None) is None:
             frames = self.log.setdefault("frame_images", {})
             key = str(view.frame.seq)
             if key not in frames:

@@ -1,10 +1,9 @@
 """Serial P. High and Fast operate on one chronological public transcript."""
 
 import asyncio
-import re
 import sys
 
-from computer_use.realtime_interface import MENU_SETTLE_MS
+from computer_use_agent.turn_updates import SPEECH, turn_updates
 
 from . import operand, windows
 from .common import pack
@@ -13,26 +12,30 @@ from .history import SUMMARY
 from .progress import Progress
 from .replies import history_content, output_lines
 from .targets import evidence
+from .web import GUIDE
 from .wire import Trace, View
+
+COMMANDS = """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
+每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
+click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
+scroll_xy x y down，方向也可用 up left right。
+key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样{type_verb}。{path_hint}
+{open_command}
+wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
+当前无障碍树里有明确目标时，优先用 click 编号 激活控件，也可用 double 编号、scroll 编号 down。只在当前有截图时使用坐标。
+右键用 right_click 编号 或 right_click_xy x y。
+scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
+禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。"""
 
 SYSTEM = {
     "role": "system",
-    "content": """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
-操作时直接输出纯文本命令，每行一条，不要调用工具，不要用任何工具调用标记。需要看结果时结束本批。
-click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
-scroll_xy x y down，方向也可用 up left right。
-key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样输入。{path_hint}
-{open_command}
-wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
-当前无障碍树里有明确目标时，优先用 click 编号 激活控件，也可用 double 编号、scroll 编号 down。其余目标按当前截图定位。
-右键用 right_click 编号 或 right_click_xy x y。
-scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
+    "content": COMMANDS
+    + """
 你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展，转录时保留原文、数字和单位。
-每轮只选一种格式，首词后用空格。末行单独写 END。不要代写回执或观察。
+操作时直接输出纯文本命令，每行一条，不要调用工具。每轮只选一种格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。
 快速档操作时可在首行写 fact 加简短笔记，随后每行一条命令。
 操作后默认快速档。快速档若需深入判断，单独写 think 加具体问题，暂不操作，以深度档继续。
-答复时只写 done 加给用户的准确回答。
-禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。""",
+答复时只写 done 加给用户的准确回答。""",
 }
 
 PLATFORM = {
@@ -42,11 +45,14 @@ PLATFORM = {
 }
 
 
-def system_prompt(*, desktop, selection):
+def command_instructions(*, desktop, selection, template=COMMANDS):
     mac_desktop = desktop and sys.platform == "darwin"
-    control = SYSTEM["content"].format(
+    control = template.format(
         open_command=windows.CONTROL if desktop else "",
-        path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。" if sys.platform == "win32" else "",
+        type_verb="粘贴" if mac_desktop else "输入",
+        path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。"
+        if sys.platform == "win32"
+        else "",
     )
     lines = [
         PLATFORM.get(sys.platform, ""),
@@ -60,7 +66,12 @@ def system_prompt(*, desktop, selection):
     lines.append(guide + "已选原文就是当前选区。要替换它直接 type，重新点击会改变选区。")
     if selection:
         lines.append(operand.CONTROL)
-    return {"role": "system", "content": "\n".join(filter(None, lines))}
+    return "\n".join(filter(None, lines))
+
+
+def system_prompt(*, desktop, selection):
+    content = command_instructions(desktop=desktop, selection=selection, template=SYSTEM["content"])
+    return {"role": "system", "content": content}
 
 
 def observation(frame, events, deep, previous=None):
@@ -78,7 +89,8 @@ def observation(frame, events, deep, previous=None):
             continue
         parts.append({"type": "text", "text": text})
     if frame.image:
-        parts.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + frame.image}})
+        mime = "png" if getattr(frame, "web", None) is not None else "jpeg"
+        parts.append({"type": "image_url", "image_url": {"url": f"data:image/{mime};base64," + frame.image}})
     parts.append(
         {
             "type": "text",
@@ -97,14 +109,8 @@ def observation(frame, events, deep, previous=None):
     return {"role": "user", "content": parts}
 
 
-def has_menu(frame):
-    # A closing menu can keep its own window after its items disappear.
-    tree = frame.state().get("tree") or ""
-    return re.search(r"(?m)^(?:[ \t]*\d+ menu item\b|Menu for (?:W\d+|window=\d+):)", tree)
-
-
 class Serial:
-    def __init__(self, port, http, journal, goal, cancelled, notify, *, history, provider, scope):
+    def __init__(self, port, http, journal, goal, cancelled, notify, *, history, provider, scope, web=None):
         self.t = Trace(http, provider)
         self.j, self.history, self.notify = journal, history, notify
         journal.begin(self.t)
@@ -117,10 +123,15 @@ class Serial:
             high_reasoning_replay=False,
         )
         journal.add("user", "user", text=goal)
-        self.device = Device(port, journal, cancelled, window_ids=history.window_ids)
-        desktop, selection = desktop_handles(port), operand.supported(port)
+        desktop, selection = scope == "desktop" and desktop_handles(port), operand.supported(port)
+        self.device = Device(port, journal, cancelled, window_ids=history.window_ids, web=web if desktop else None)
         self.native_tree = desktop and sys.platform == "darwin"
         self.system = system_prompt(desktop=desktop, selection=selection)
+        if self.device.web is not None:
+            self.system["content"] += GUIDE
+        self.updates = turn_updates.get()
+        if self.updates is not None:
+            self.system["content"] += "\n" + SPEECH + "\n等待语音定稿时单独输出大写 WAIT，区别于等待界面稳定的 wait。"
         self.previous = None
         self.progress = Progress(self.t, journal, desktop=desktop, selection=selection)
 
@@ -155,37 +166,32 @@ class Serial:
             self.history.request(self.system, current),
         )
 
-    async def settle_menu(self, old, new):
-        # A highlighted entry can outlive the input that accepted it. One
-        # extra sample only while both views show a menu, never a retry.
-        if not (has_menu(old) and has_menu(new)):
-            return
-        last = next(
-            (e["end"] for e in reversed(self.t.log["events"]) if e["kind"] == "dispatch"),
-            None,
-        )
-        if last is None or last < old.observed_ms:
-            return
-        remaining = last + MENU_SETTLE_MS - self.t.now()
-        if remaining > 0:
-            self.t.event("menu_sample", frame=new.seq, delay_ms=remaining)
-            await asyncio.sleep(remaining / 1000)
-            await self.device.refresh()
-
     async def next_view(self, deep):
         # Inputs and failures already refresh. First turn, handbacks and
         # expired waits may not. An identical view still has a new Frame.
-        if self.device.current is self.previous:
-            await self.device.refresh()
-        elif self.previous is not None:
-            await self.settle_menu(self.previous, self.device.current)
+        browser = self.device.current is not None and self.device.current.web is not None
+        # A reasoning handback keeps the last browser receipt without repeating the action.
+        if not browser:
+            if self.device.current is self.previous:
+                await self.device.refresh()
+            elif self.previous is not None and self.previous.web is None:
+                await self.device.settle_menu(self.previous)
+        if self.updates is not None:
+            await self.updates.wait_ready()
+            latest = self.updates.take()
+            if latest:
+                self.user(latest)
         view = self.snapshot(deep)
         if await self.history.prepare(view.messages[-1], self.summarize, self.t.event):
-            await self.device.refresh()
+            if not browser:
+                await self.device.refresh()
             view = self.snapshot(deep, full=True)
         events = self.j.events(view.cut, self.history.through)
         # Geometry is diagnostic. A click outside an AX window can be intentional.
-        position = evidence(view.frame, self.previous, (e.value for e in events if e.kind == "receipt"))
+        position = None
+        if not browser:
+            previous = self.previous if self.previous and self.previous.web is None else None
+            position = evidence(view.frame, previous, (e.value for e in events if e.kind == "receipt"))
         if position:
             self.t.event("target_evidence", frame=view.frame.seq, evidence=position)
         await self.progress.route(view, events)
@@ -221,6 +227,11 @@ class Serial:
         deep = True
         while True:
             view = await self.next_view(deep)
+            if self.updates is not None:
+                # Observation, compaction and progress review can all yield to the microphone.
+                await self.updates.wait_ready()
+                if self.updates.changed:
+                    continue
             call = await self.decide(view)
             output = call["text"]
             cid = call["id"]
@@ -253,6 +264,12 @@ class Serial:
         if lines and lines[0].startswith("fact "):
             self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
         verb = lines[0].split()[0] if lines else ""
+        if self.updates is not None and (verb == "done" or lines == ["WAIT"]):
+            await self.updates.wait_settled()
+            if self.updates.changed or (verb == "WAIT" and self.updates.confirmed):
+                return True, None
+            if verb == "WAIT":
+                return False, "请补充下一步需要执行的操作。"
         if verb == "done" and (len(lines[0]) > 4 or len(lines) > 1):
             if any(e.kind in {"user", "question"} for e in self.j.events(self.j.cut, view.cut)):
                 return True, None

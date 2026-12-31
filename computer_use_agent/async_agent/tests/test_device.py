@@ -1,21 +1,21 @@
 """Offline model output, decision-frame binding and screenshot-only waits."""
 
+import asyncio
 import json
 import threading
 import time
 import unittest
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fixtures_async import Screen
 from PIL import Image
 
 from computer_use_agent.async_agent.commands import read_action
 from computer_use_agent.async_agent.common import PROVIDERS
-from computer_use_agent.async_agent.device import Device
+from computer_use_agent.async_agent.device import Device, has_menu
 from computer_use_agent.async_agent.journal import Journal
-from computer_use_agent.async_agent.react import has_menu
 from computer_use_agent.async_agent.replies import AnswerPreview, history_content, output_lines
 from computer_use_agent.async_agent.stability import HISTORY, LIMIT, QUIET, SIZE, TRANSITION, UNCHANGED, Stability
 from computer_use_agent.async_agent.targets import bounds, scroll_step
@@ -417,6 +417,18 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
         self.log.begin(self.trace)
         self.device = Device(self.port, self.log, threading.Event())
         await self.device.refresh()
+
+    async def test_stop_on_browser_submission_prevents_dispatch_without_handoff(self):
+        def stop(kind, **data):
+            if kind == "submitted":
+                self.device.cancelled.set()
+
+        self.device.journal = Journal(stop)
+        self.device.journal.begin(self.trace)
+        self.device.web = SimpleNamespace(call=AsyncMock(return_value=({"status": "ok"}, "")))
+        with self.assertRaises(asyncio.CancelledError):
+            await self.device.execute("high", 1, self.device.current, ['browser_action {"kind":"snapshot"}'])
+        self.device.web.call.assert_not_awaited()
 
     def receipts(self):
         return [event.value for event in self.log.events(self.log.cut) if event.kind == "receipt"]

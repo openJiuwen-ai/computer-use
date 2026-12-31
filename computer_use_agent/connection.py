@@ -19,6 +19,9 @@ from mcp.client.stdio import get_default_environment, stdio_client
 from mcp.types import CallToolResult, TextContent
 
 from .config import McpConfig
+from .turn_updates import turn_updates
+
+__all__ = ["HostActivityTurn", "McpConnection", "interruption", "turn_updates"]
 
 logger = logging.getLogger(__name__)
 _ACTIVITY_SCOPE = "computer-use-activity-scope"
@@ -130,8 +133,6 @@ class _Recoveries:
 
 # Child tasks inherit the caller's cancellation signal even when a provider catches CancelledError.
 interruption = ContextVar("computer_use_interruption", default=None)
-# Final utterances submitted to this turn. The next Agent decision consumes them together.
-turn_updates = ContextVar("computer_use_turn_updates", default=None)
 
 
 class HostActivityTurn:
@@ -374,12 +375,13 @@ class McpConnection:
 
     async def _invoke(self, name, arguments, *, turn=None, meta=None, before_dispatch=None):
         script = name == "computer_use" and "code" in arguments
+        web = self._browser or name == "browser_action"
         capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
             if turn.inactive:
                 return turn.rejected_call()
-            if script and turn.stopped:
+            if (script or web) and turn.stopped:
                 return turn.rejected_call(stopped=True)
             if name == "computer_use" and capabilities.get(_ACTIVITY_SCOPE) == {"version": 1}:
                 meta = {_ACTIVITY_SCOPE: {"id": turn.id}}
@@ -392,7 +394,7 @@ class McpConnection:
         if clear:
             metadata.setdefault("meta", {})["computer-use-clear-baselines"] = True
         session = self.session
-        requests = self._requests if script or self._browser else None
+        requests = self._requests if script or web else None
 
         async def send():
             # A lock, startup, recovery reset or task switch can outlive the model decision.
@@ -428,7 +430,7 @@ class McpConnection:
                 raise
             # ClientSession drops its response waiter on timeout. Notify the
             # original request now, even when the user never calls us again.
-            if self._browser:
+            if web:
                 # Do not reset desktop state or lose a page after an uncertain browser write.
                 if requests is not None and requests.request_id is not None:
                     await self._notify_cancel(session, requests.request_id)

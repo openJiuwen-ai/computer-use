@@ -13,11 +13,9 @@ from computer_use_agent.voice.model import LocalModelError
 from computer_use_agent.voice.pcm import source_to_samples
 
 from .dictation import MODEL_ERROR, SELECTION_ERROR, Decoder, load_recognizer, send_event
+from .quiet_input import FRAME_MS, QUIET_FRAMES, MicrophoneMeter, QuietInput, detector
 
-FRAME_MS = 20
 FOLLOW_UP = 5
-# WebRTC VAD retains roughly 0.1 s of speech at the end of a phrase.
-QUIET_FRAMES = 1100 // FRAME_MS
 MAX_FRAMES = 60_000 // FRAME_MS
 
 
@@ -139,40 +137,34 @@ class Dictation:
             )
 
 
-def detector(rate):
-    """Require speech above the room floor to start a phrase. Keep soft continuations."""
-    import numpy as np
-    import webrtcvad
+class MicrophoneTest:
+    """One five-second sample. PCM stays in this process until the user leaves the test."""
 
-    vad = webrtcvad.Vad(2)
-    vad_rate = rate if rate in (8000, 16000, 32000, 48000) else 16000
-    if vad_rate != rate:
-        # The shared decoder separately resamples the continuous phrase for ASR.
-        source = np.arange(round(rate * FRAME_MS / 1000))
-        target = np.arange(320) * (rate / vad_rate)
+    def __init__(self, stream):
+        import sounddevice as sd
 
-    background = deque(maxlen=1000 // FRAME_MS)
-    minimum = 10 ** (-36 / 20)  # -36 dBFS, measured on each 20 ms frame without DC offset.
+        self.device = sd.query_devices(stream.device, "input")["name"]
+        self.rate = int(stream.samplerate)
+        self.audio = bytearray()
+        self.meter = MicrophoneMeter(self.device)
+        self.playing = False
 
-    def detect(audio, *, check_level):
-        if vad_rate != rate:
-            samples = np.interp(target, source, np.frombuffer(audio, dtype=np.int16))
-            audio = samples.astype(np.int16).tobytes()
-        speech = vad.is_speech(audio, vad_rate)
-        if not check_level:
-            return speech
+    def accept(self, audio, signal):
+        self.audio.extend(audio)
+        return self.meter.accept(signal)
 
-        level = float(np.std(np.frombuffer(audio, dtype=np.int16))) / 32768
-        if not speech:
-            background.append(level)
-            return False
-        if len(background) < 200 // FRAME_MS:
-            return level >= minimum
-        # The lower fifth ignores brief spikes. Cap the adjustment for noisy rooms.
-        floor = sorted(background)[len(background) // 5]
-        return level >= max(minimum, min(0.03, floor * 2.5))
+    def replay(self):
+        import numpy as np
+        import sounddevice as sd
 
-    return detect
+        sd.play(np.frombuffer(self.audio, dtype=np.int16), self.rate)
+        self.playing = True
+
+    def close(self):
+        if self.playing:
+            import sounddevice as sd
+
+            sd.stop()
 
 
 def open_microphone(callback):
@@ -219,7 +211,9 @@ class Worker:
         self.requested = self.capture = ""
         self.draining = set()
         self.stream = self.recognizer = self.voice = None
-        self.detect = None
+        self.detect = self.test = self.input = None
+        self.device = None
+        self.history = deque(maxlen=8)
         self.stopped = Event()
         self.overflow = Event()
         self.ready = False
@@ -240,6 +234,10 @@ class Worker:
 
     def emit(self, event):
         if self.capture and (self.requested == self.capture or self.capture in self.draining):
+            if event["type"] == "transcript" and event["final"]:
+                self.input.learn()
+            elif event["type"] == "skipped":
+                self.input.levels.clear()
             self.send({**event, "capture": self.capture})
 
     def command(self, msg):
@@ -263,10 +261,10 @@ class Worker:
         except Full:
             self.overflow.set()
 
-    def listen(self, capture):
+    def listen(self, capture, *, test=False):
         self.close()
         self.capture = capture
-        error = self.warm()
+        error = None if test else self.warm()
         if error:
             self.fail(error)
             return
@@ -286,7 +284,15 @@ class Worker:
         self.stream = open_microphone(callback)
         rate = int(self.stream.samplerate)
         self.detect = detector(rate)
-        self.voice = Dictation(Decoder(self.recognizer, rate), self.emit)
+        if test:
+            self.test = MicrophoneTest(self.stream)
+        else:
+            device = (getattr(self.stream, "device", None), rate, self.stream.channels)
+            if self.device != device:
+                self.history.clear()
+                self.device = device
+            self.voice = Dictation(Decoder(self.recognizer, rate), self.emit)
+            self.input = QuietInput(self.history, self.voice.decoder, self.emit)
         if self.requested == capture:
             self.last_input = time.monotonic()
         else:
@@ -298,6 +304,8 @@ class Worker:
         if capture == self.capture and self.voice:
             stream, self.stream = self.stream, None
             stream.close()
+            if self._can_review():
+                self.input.finish()
             self.voice.finish()
             self.close()
         if capture in self.draining:
@@ -312,10 +320,17 @@ class Worker:
     def close(self):
         self.capture = ""
         self.ready = False
-        self.voice = None
+        self.voice = self.input = self.detect = None
+        if self.test:
+            test, self.test = self.test, None
+            test.close()
         if self.stream is not None:
             stream, self.stream = self.stream, None
             stream.close()
+
+    def _can_review(self):
+        voice = self.voice
+        return not (voice.frames or voice.phrase or voice.deadline is not None or voice.expired)
 
     def step(self):
         waiting = self.voice.decoder.timeout if self.voice and self.capture == self.requested else None
@@ -338,12 +353,18 @@ class Worker:
         try:
             if isinstance(msg, dict) and msg["action"] == "listen":
                 if capture == self.requested:
-                    self.listen(capture)
+                    self.listen(capture, test=msg.get("testMic") is True)
                 return
             if isinstance(msg, dict) and msg["action"] == "drain":
                 self.drain(capture)
                 return
-            if capture != self.capture or self.voice is None:
+            if capture != self.capture:
+                return
+            if self.test and self.stream is None:
+                if isinstance(msg, dict) and msg["action"] == "replay":
+                    self.test.replay()
+                return
+            if self.voice is None and self.test is None:
                 return
             if isinstance(msg, bytes):
                 if self.overflow.is_set():
@@ -358,8 +379,22 @@ class Worker:
 
                     samples = np.frombuffer(msg, dtype=np.int16).reshape(-1, 2)
                     msg = samples.mean(axis=1).astype(np.int16).tobytes()
-                speech = self.detect(msg, check_level=self.voice.check_level)
+                check = self.test is not None or self.voice.check_level
+                signal = self.detect(msg, check_level=check)
+                if self.test:
+                    sample = self.test.accept(msg, signal)
+                    if sample:
+                        if sample["done"]:
+                            stream, self.stream = self.stream, None
+                            stream.close()
+                        self.emit(sample)
+                    return
+                speech = signal.speech and (not check or signal.level >= signal.gate)
                 self.voice.accept(msg, speech, at)
+                if self.voice.frames:
+                    self.input.record(signal)
+                elif self._can_review():
+                    self.input.observe(signal, msg)
             elif msg["action"] == "finish":
                 self.voice.finish()
             elif msg["action"] == "deadline" and not self.voice.frames:
@@ -374,9 +409,10 @@ class Worker:
         except (ValueError, RuntimeError):
             self.fail("本机听写中断，请检查麦克风和语音组件后重新开麦。")
 
-    def run(self):
+    def run(self, *, test_only=False):
         try:
-            self.warm()
+            if not test_only:
+                self.warm()
             while not self.stopped.is_set():
                 self.step()
         finally:
@@ -409,7 +445,7 @@ def main():
                 return
         return
     Thread(target=commands, daemon=True).start()
-    worker.run()
+    worker.run(test_only="--mic-test" in sys.argv[1:])
 
 
 if __name__ == "__main__":

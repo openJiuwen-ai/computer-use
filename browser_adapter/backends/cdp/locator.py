@@ -5,6 +5,7 @@
 import asyncio
 
 from ...controls import interact_node
+from ...dom_view import match_role
 from ...protocols import Attempt, Rejected, check_document
 from ...refs import is_canvas_ref, normalize_ax_name
 
@@ -83,8 +84,7 @@ async def _resolve(tab, target: dict) -> int:
     scope = None
     if by == "intent" and all(isinstance(v, str) and v.strip() for v in (target.get("within"), query)):
         if is_canvas_ref(target["within"]):
-            tree = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
-            region = await tab.refs.canvas(tab, target["within"], tree)
+            region = await tab.refs.canvas(tab, target["within"])
             scope = {"backendNodeId": region["backendDOMNodeId"], "nodeName": "CANVAS"}
         else:
             scope = await _dom_node(tab, by, target["within"])
@@ -104,6 +104,9 @@ async def _resolve(tab, target: dict) -> int:
             if not isinstance(name, str) or (name and not name.strip()):
                 raise Rejected("invalid_target")
             name = normalize_ax_name(name)
+        match = await match_role(tab, target["role"], name)
+        if match is not None:
+            return match
         tree = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
         nodes = [node for node in tree if _matches_control(node, target["role"], name)]
     else:
@@ -120,10 +123,47 @@ async def _resolve(tab, target: dict) -> int:
     return node["backendDOMNodeId"]
 
 
+# A one-shot wakeup in an isolated world, with no DOM attributes or text crossing the bridge.
+# Shadow trees, layout and property-only updates still need a periodic native lookup.
+_WAKE = """new Promise(resolve => {
+    if (document.hidden) return resolve(false);
+    const finish = changed => {
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve(changed);
+    };
+    const observer = new MutationObserver(() => finish(true));
+    const timer = setTimeout(() => finish(false), 50);
+    observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+})"""
+
+
+async def _wait_for_change(tab, frame, attempt):
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    interval = min(0.05, attempt.remaining() / 1000)
+
+    async def observe():
+        world = await tab.session.send(
+            "Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": "computer-use-observation"}
+        )
+        reply = await tab.session.send(
+            "Runtime.evaluate",
+            {"contextId": world["executionContextId"], "expression": _WAKE,
+             "awaitPromise": True, "returnByValue": True},
+        )
+        return reply.get("result", {}).get("value") is True
+
+    try:
+        if await asyncio.wait_for(observe(), interval):
+            interval = min(interval, 0.01)  # Bound retries on continuously changing pages.
+    except (TimeoutError, RuntimeError, KeyError):
+        pass
+    await asyncio.sleep(max(0, interval - (loop.time() - start)))
+
+
 async def interact(tab, action: dict, attempt: Attempt):
     kind = action["kind"]
-    if kind == "inspectImage":
-        return await tab.refs.interact(tab, action, attempt)
     if kind not in {"locate", "waitFor", "click", "type"}:
         raise Rejected("unsupported_action")
     target = action["target"]
@@ -132,8 +172,6 @@ async def interact(tab, action: dict, attempt: Attempt):
         raise Rejected("invalid_target")
     if "within" in target and not intent:
         raise Rejected("invalid_target")
-    if target.get("by") == "ref":
-        return await tab.refs.interact(tab, action, attempt)
     document = (await tab.frame())["loaderId"]
     check_document(action, document)
 
@@ -152,7 +190,8 @@ async def interact(tab, action: dict, attempt: Attempt):
 
     while True:
         attempt.remaining()
-        if (await tab.frame())["loaderId"] != document:
+        frame = await tab.frame()
+        if frame["loaderId"] != document:
             raise Rejected("document_changed")
         try:
             node = await _resolve(tab, target)
@@ -160,4 +199,4 @@ async def interact(tab, action: dict, attempt: Attempt):
         except Rejected as error:
             if kind != "waitFor" or str(error) not in {"no_dom", "target_not_visible", "target_changed"}:
                 raise
-            await asyncio.sleep(0.05)
+            await _wait_for_change(tab, frame, attempt)

@@ -1,0 +1,186 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Adapt realtime tool calls to the serial agent's foreground device."""
+
+import asyncio
+import threading
+from contextlib import asynccontextmanager
+from io import BytesIO
+from time import monotonic
+
+from PIL import Image
+
+from ..async_agent import operand
+from ..async_agent.agent import create_runtime, opened_runtime
+from ..async_agent.commands import click_line
+from ..async_agent.common import pack
+from ..async_agent.device import Device
+from ..async_agent.journal import Journal
+from ..async_agent.react import command_instructions
+from ..async_agent.replies import output_lines
+from ..async_agent.wire import DeviceTrace
+from ..live.vision import MODEL_IMAGE, ActionVision, Frame, FrameSampler
+from ..outcome import execution_facts
+from .executor import ToolReply
+from .report import DesktopReport
+from .runtime import SKIPPED
+from .session import ToolSpec
+from .task import FINISH, INSTRUCTIONS, DesktopTask
+
+COMMANDS = ToolSpec(
+    "computer_use",
+    "按当前桌面观察执行一批前台短指令。每轮仅调用一次，commands 每行一条，返回实际回执和最新观察。",
+    {
+        "type": "object",
+        "properties": {"commands": {"type": "string"}},
+        "required": ["commands"],
+        "additionalProperties": False,
+    },
+)
+
+
+def _wire_jpeg(jpeg):
+    # Keep the device's pixel grid even for busy desktops that exceed the wire budget.
+    if len(jpeg) <= MODEL_IMAGE.max_bytes:
+        return jpeg
+    with Image.open(BytesIO(jpeg)) as image:
+        for quality in (75, 55, 35, 15, 5):
+            output = BytesIO()
+            image.save(output, "JPEG", quality=quality)
+            if output.tell() <= MODEL_IMAGE.max_bytes:
+                return output.getvalue()
+    raise ValueError("Desktop frame exceeds the realtime image budget")
+
+
+def _replay_key(lines):
+    # Partial and final calls may spell the same right click differently.
+    return tuple(click_line(line) for line in lines)
+
+
+def _progress(receipts, success, dispatched):
+    actions = [
+        {"intent": item["command"]["op"], "status": item["status"]}
+        for item in receipts
+        if item["status"] in {"requested", "dispatched", "verified"}
+    ]
+    progress = {
+        "completion": "finished",
+        "isError": not success,
+        "receipts": actions,
+        "receiptCount": len(actions),
+        "dispatchCount": dispatched,
+    }
+    if not success:
+        failed = next(item for item in receipts if "effect" in item)
+        progress["failure"] = {"code": failed.get("code"), "effect": failed["effect"]}
+    return progress
+
+
+@asynccontextmanager
+async def foreground_turn(args, metrics, tool_started, checking):
+    cancelled = threading.Event()
+    port = create_runtime("desktop", max_side=min(MODEL_IMAGE.max_size))
+    async with opened_runtime(port, cancelled):
+        journal = Journal()
+        journal.begin(DeviceTrace(args.profile.provider, args.model))
+        device = Device(port, journal, cancelled)
+        yield ForegroundTurn(device, args, metrics, tool_started, checking)
+
+
+class ForegroundTurn:
+    tools = (COMMANDS, FINISH)
+
+    def __init__(self, device, args, metrics, tool_started, checking):
+        self.device = device
+        self.metrics = metrics
+        self.tool_started = tool_started
+        self.remaining = args.max_calls
+        self.vision = ActionVision(FrameSampler(self, args.fps), continuous=False)
+        commands = command_instructions(desktop=True, selection=operand.supported(device.port))
+        self.instructions = f"{commands}\n{args.instructions}\n{INSTRUCTIONS}"
+        self.report = DesktopReport(metrics)
+        self.task = DesktopTask(self, checking)
+        self.number = 0
+        self.dispatched = False
+        self.early = set()
+        self.runtime = None
+        self.readback = ()
+        self.can_check_frame = False
+
+    @property
+    def final_results(self):
+        return self.task.final_results
+
+    def new_goal(self):
+        self.readback = ()
+        self.can_check_frame = False
+        self.report.clear()
+
+    async def capture(self, *, final=False):
+        # Only advance at a decision boundary. Device.execute already refreshes after each batch.
+        if not final:
+            await self.device.refresh()
+        frame = self.device.current
+        image = frame.view.image
+        size = image.width, image.height
+        captured = monotonic()
+        jpeg = await asyncio.to_thread(_wire_jpeg, image.jpeg)
+        return Frame(jpeg, captured, size, size, 0, 0, epoch=frame.seq)
+
+    @staticmethod
+    def review_batch(calls):
+        call = calls[0]
+        commands = call.arguments.get("commands")
+        single_batch = len(calls) == 1 and call.name == COMMANDS.name and set(call.arguments) == {"commands"}
+        if not single_batch or not isinstance(commands, str) or not output_lines(commands):
+            return 0, ("no_decision", "Call computer_use once with a nonempty commands string, one command per line.")
+        return 1, None
+
+    def would_replay(self, call):
+        commands = call.arguments.get("commands")
+        return isinstance(commands, str) and _replay_key(output_lines(commands)) in self.early
+
+    async def run(self, runtime, query):
+        self.runtime = runtime
+        while True:
+            calls = await self.task.next_calls(runtime, self.remaining)
+            if not calls:
+                return
+            (call,) = calls
+            if runtime.before_dispatch(call.call_id):
+                reply = await self.execute(call, early=runtime.pending[call.call_id].partial)
+            else:
+                reply = ToolReply.skipped(SKIPPED)
+            await runtime.result(call, reply)
+
+    async def resume(self):
+        self.dispatched = False
+        self.early.clear()
+        self.new_goal()
+        self.task = DesktopTask(self, self.task.on_check)
+        await self.run(self.runtime, None)
+
+    async def execute(self, call, *, early):
+        self.number += 1
+        self.dispatched = True
+        self.vision.final_observed = False
+        if self.remaining is not None:
+            self.remaining -= 1
+        self.tool_started()
+        self.report.dispatched()
+        device = self.device
+        previous, cut, issued = device.current, device.journal.cut, device.issued
+        lines = output_lines(call.arguments["commands"])
+        success = await device.execute("realtime", self.number, previous, lines)
+        if early and device.issued > issued:
+            self.early.add(_replay_key(lines))
+        await device.settle_menu(previous)
+        events = device.journal.events(device.journal.cut, cut)
+        receipts = [event.value for event in events if event.kind == "receipt"]
+        local = {"execution_progress": _progress(receipts, success, device.issued - issued)}
+        state = device.current.state()
+        self.can_check_frame = success
+        self.readback = (state.get("tree", ""),) if success else ()
+        self.report.returned(execution_facts(local), success, None, self.readback)
+        content = pack({"success": success, "receipts": receipts, "observation": state})
+        self.metrics.tool_result(content, content)
+        return ToolReply(success, content, local)
