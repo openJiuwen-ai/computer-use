@@ -547,7 +547,7 @@ function popup() {
         .map((m, j) => {
           const name = names[j];
           const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
-          const hint = desktopRealtime(m) ? "Realtime" : settings.defaultModel === m.id ? t("默认") : "";
+          const hint = settings.defaultModel === m.id ? t("默认") : "";
           return option("model-" + j, label, hint, settings.current.id === m.id);
         })
         .join("");

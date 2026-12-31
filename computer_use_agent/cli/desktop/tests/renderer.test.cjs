@@ -426,8 +426,8 @@ test("desktop can configure and select realtime in foreground without changing e
   assert.doesNotMatch(p.modelListView(), /default-1/);
   assert.match(p.modelListView(), /delete-1/);
   p.ui.menu = "model";
-  assert.match(p.popup(), /data-act="model-1"[^>]*>.*live.*Realtime/s);
-  assert.doesNotMatch(p.popup(), /data-act="model-1"[^>]*disabled|仅后台/);
+  assert.match(p.popup(), /data-act="model-1"[^>]*>.*live/s);
+  assert.doesNotMatch(p.popup(), /data-act="model-1"[^>]*disabled|仅后台|<small>Realtime<\/small>/);
   assert.equal(p.settings.execution, "foreground");
   p.modelAction("edit-1");
   assert.equal(element("modelName").value, "live");
@@ -456,19 +456,21 @@ test("saving the first realtime configuration opens the model picker without act
   p.modelResult({request:sent[0].request, success:true, models:[voice]});
   assert.equal(p.ui.menu, "model");
   assert.match(p.footer(), /选择模型/);
-  assert.match(p.popup(), /model-0.*live.*Realtime/s);
+  assert.match(p.popup(), /model-0.*live/s);
+  assert.doesNotMatch(p.popup(), /<small>Realtime<\/small>/);
   assert.equal(p.settings.current.id, "");
   assert.equal(element("apiKey").value, "");
   assert.equal(sent.length, 1);
 });
 
-test("existing realtime profiles appear in the desktop dropdown on startup", () => {
+test("the model picker keeps the default and selection markers without a realtime badge", () => {
   const {configure, ui, popup} = panel(false, true, true);
-  configure({asyncAgent:true, manageModels:true, modelId:"main", models:[{id:"main", model:"通用"},
-    {id:"voice", protocol:"realtime", model:"已保存语音", editable:true}]});
+  configure({asyncAgent:true, manageModels:true, defaultModel:"main", modelId:"voice", models:[{id:"main", model:"通用"},
+    {id:"voice", protocol:"realtime", model:"Qwen Omni 实时", editable:true}]});
   ui.menu = "model";
-  assert.match(popup(), /model-0.*通用.*model-1.*已保存语音.*Realtime/s);
-  assert.doesNotMatch(popup(), /data-act="model-1"[^>]*disabled/);
+  assert.match(popup(), /model-0.*通用.*<small>默认<\/small>/s);
+  assert.match(popup(), /class="option on" data-act="model-1"[^>]*>Qwen Omni 实时<span[^>]*><\/span><svg/);
+  assert.doesNotMatch(popup(), /data-act="model-1"[^>]*disabled|<small>Realtime<\/small>/);
 });
 
 test("an idle realtime model supports both execution modes and explains foreground input", () => {
