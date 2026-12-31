@@ -4,16 +4,19 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from uuid import uuid4
 
 from . import changes, dom_view, overlay, subtree
-from .controls import interact_node
+from .controls import IS_PROTECTED_FIELD, interact_node
 from .protocols import Attempt, Rejected, check_document
 
 _LIMIT = 24000
+_MAX_REF_NUMBERS = 4096
 _CONTROLS = frozenset(
     [
         "button",
@@ -166,12 +169,79 @@ def _rows(nodes, by_id, surfaces):
         stack.extend((by_id[i], depth) for i in reversed(node.get("childIds", ())) if i in by_id)
 
 
-def _project(nodes, regions, surfaces, last_canvas, cursor):
+_FIELD_VALUE = """function() {
+    if (!this.isConnected || this.ownerDocument !== document || (isProtectedField)(this)) return null;
+    if (this instanceof HTMLSelectElement) return this.selectedOptions[0]?.label ?? null;
+    if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement)
+        return this.value;
+    return this.isContentEditable ? this.innerText : null;
+}""".replace("isProtectedField", IS_PROTECTED_FIELD)
+
+
+class _Fields:
+    """Confirm normal field values on their exact backend nodes in the snapshot's document."""
+
+    def __init__(self, tab, frame):
+        self.send = tab.session.send
+        self.frame = frame.get("id")
+        self.world = None
+
+    async def label(self, backend_id):
+        if not self.frame:
+            return ""
+        try:
+            if self.world is None:
+                world = await self.send(
+                    "Page.createIsolatedWorld", {"frameId": self.frame, "worldName": "computer-use-observation"}
+                )
+                self.world = world["executionContextId"]
+            node = await self.send("DOM.resolveNode", {"backendNodeId": backend_id, "executionContextId": self.world})
+            handle = {"objectId": node["object"]["objectId"]}
+            try:
+                result = await self.send(
+                    "Runtime.callFunctionOn",
+                    {**handle, "functionDeclaration": _FIELD_VALUE, "returnByValue": True},
+                )
+            finally:
+                await self.send("Runtime.releaseObject", handle)
+        except (KeyError, RuntimeError):
+            # A detached or inaccessible field must never fall back to unclassified AX text.
+            return ""
+        value = result["result"].get("value")
+        if not isinstance(value, str) or not value or "exceptionDetails" in result:
+            return ""
+        # Keep user text on one line and prevent it from forging reference/state tokens.
+        text = json.dumps(value[:512], ensure_ascii=False).replace("[", r"\u005b").replace("]", r"\u005d")
+        return f" [value={text}]" + (" [valueTruncated]" if len(value) > 512 else "")
+
+
+class _RefNumbers:
+    """Bounded document-local names. Evicted numbers are never assigned to another node."""
+
+    def __init__(self):
+        self._recent: OrderedDict[tuple[int | str, str], str] = OrderedDict()
+        self._next = {"e": 1, "i": 1}
+
+    def number(self, backend_id: int | str, role: str) -> str:
+        key = (backend_id, role)
+        if key in self._recent:
+            self._recent.move_to_end(key)
+            return self._recent[key]
+        prefix = "i" if role == "image" else "e"
+        ref = f"{prefix}{self._next[prefix]}"
+        self._next[prefix] += 1
+        self._recent[key] = ref
+        if len(self._recent) > _MAX_REF_NUMBERS:
+            self._recent.popitem(last=False)
+        return ref
+
+
+async def _project(nodes, regions, surfaces, last_canvas, cursor, fields, numbers):
     """Revalidate the consumed prefix and first unread row, allowing new items at the end."""
     by_id = {n["nodeId"]: n for n in nodes if "nodeId" in n}
     prefix = sha256()
     refs, lines = {}, []
-    images = 0
+    field_count = 0
     remaining = _LIMIT
     for index, (node, depth, role, name, props, editor) in enumerate(_rows(nodes, by_id, surfaces)):
         backend_id = node.get("backendDOMNodeId")
@@ -192,14 +262,19 @@ def _project(nodes, regions, surfaces, last_canvas, cursor):
         # Named images are observation-only and have a separate namespace.
         photo = role == "image" and bool(name)
         numbered = (role in _CONTROLS or editor or photo) and backend_id
-        if numbered and photo:
-            images += 1
-        ref = f"i{images}" if photo else f"e{len(refs) - images + 1}"
+        ref = numbers.number(backend_id, role) if numbered else None
         label = f"[{ref}] " if numbered else ""
         title = "  " * min(depth, 32) + label + role
         if editor:
             title += " [editable]"
         suffix = "".join(" " + state for state in states)
+        # Only probe fields on the page we will return. Bound the CDP calls for large forms.
+        field = editor or role in ("textbox", "searchbox", "combobox", "spinbutton")
+        if field and backend_id and node.get("value", {}).get("value") not in (None, ""):
+            if field_count >= 32:
+                return "\n".join(lines), refs, _Cursor(index, prefix.digest())
+            suffix += await fields.label(backend_id)
+            field_count += 1
         key = None
         if role == "Canvas" and backend_id:
             key = "canvas-" + uuid4().hex[:12]
@@ -265,7 +340,7 @@ async def _read_ref(tab, ref):
 
 
 class AXRefs:
-    """Owned by one BoundPage. New snapshots and tab bindings retire old numbers."""
+    """Numbers describe a node within its document. Only the latest snapshot authorizes use."""
 
     def __init__(self):
         self._snapshot = None
@@ -274,6 +349,7 @@ class AXRefs:
         self.small_page = False
         self._dom = None
         self._rendered = None
+        self._numbers = _RefNumbers()
         self.last_canvas_input: tuple[str, int] | None = None
         self._refs: dict[str, _Control] = {}
         self._regions: dict[str, tuple[_Control, str | None]] = {}
@@ -364,10 +440,10 @@ class AXRefs:
         if cursor is not None and (not resume or cursor != resume.token):
             raise Rejected("stale_cursor")
         frame = await tab.frame()
-        if resume and any(frame.get(k) != self._frame.get(k) for k in ("loaderId", "id")):
+        same = self._frame and all(frame.get(k) == self._frame.get(k) for k in ("id", "loaderId"))
+        if resume and not same:
             raise Rejected("document_changed")
         dom = None
-        same = self._frame and all(frame.get(k) == self._frame.get(k) for k in ("id", "loaderId"))
         if not resume or self._dom:
             dom = await dom_view.snapshot(tab, frame, self._dom if same else None)
         local = watch = None
@@ -390,9 +466,6 @@ class AXRefs:
             if not appearance:
                 watch = None
                 appearance = await _appearance(tab, frame)
-        current = await tab.frame()
-        if any(frame.get(k) != current.get(k) for k in ("loaderId", "id")):
-            raise Rejected("document_changed")
         compare = (
             after is not None and after == self._snapshot and not self._cursor and not self._regions
             and all(frame.get(k) and frame[k] == self._frame.get(k) for k in ("loaderId", "id"))
@@ -413,7 +486,16 @@ class AXRefs:
             text, self._refs, cursor = reused
             self._cursor = replace(cursor, token=uuid4().hex) if cursor else None
         else:
-            text, self._refs, self._cursor = _project(nodes, self._regions, surfaces, last, resume)
+            # DOM deltas keep compact snapshot-local numbers and verify the
+            # complete mapping before publishing a delta. AX uses stable IDs.
+            numbers = self._numbers if same and not dom else _RefNumbers()
+            text, self._refs, self._cursor = await _project(
+                nodes, self._regions, surfaces, last, resume, _Fields(tab, frame), numbers
+            )
+            self._numbers = numbers
+        current = await tab.frame()
+        if any(frame.get(k) != current.get(k) for k in ("loaderId", "id")):
+            raise Rejected("document_changed")
         if dom and not resume and not self._regions:
             self._rendered = (text, self._refs, self._cursor)
         # Pagination limits what is delivered, not the complete acquisition retained here.
@@ -438,6 +520,9 @@ class AXRefs:
             "truncated": self._cursor is not None,
             **({"nextCursor": self._cursor.token} if self._cursor else {}),
         }
+
+    def links(self):
+        return [(key, item.url) for key, item in self._refs.items() if item.role == "link" and item.url]
 
     async def canvas(self, tab, token, nodes=None):
         stored = self._regions.get(token)
@@ -472,6 +557,10 @@ class AXRefs:
         ref = self._refs.get(target["ref"])
         if ref is None or self._snapshot != target["snapshotId"]:
             raise Rejected("stale_ref")
+
+        unnamed = not ref.name and ref.role in {"link", "button", "togglebutton"}
+        if action["kind"] == "click" and unnamed and getattr(getattr(tab, "access", None), "interactive", False):
+            raise Rejected("unnamed_link" if ref.role == "link" else "unnamed_button")
 
         inspect = action["kind"] == "inspectImage"
         if inspect != (ref.role == "image"):
@@ -524,7 +613,7 @@ class AXRefs:
         except (*changes.PROBE_ERRORS, Rejected):
             return None
         node, binding = found
-        key = f"e{len(self._refs) + 1}"
+        key = self._numbers.number(node, "dismissal")
         # Cached projections must never inherit an out-of-band reference.
         self._refs = {**self._refs, key: _Control(node, "button", "关闭", (), False, (), None, binding)}
         return {"snapshotId": self._snapshot, "ref": key, "role": "button", "name": "关闭", "inferred": True}

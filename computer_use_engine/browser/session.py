@@ -23,6 +23,7 @@ from .delivery import SnapshotDelivery
 from .native import Blocked, BrowserDesktop, Frame, capture, dispatch
 
 if TYPE_CHECKING:
+    from computer_use_browser.access import BrowserAccess
     from computer_use_browser.browser_driver import BrowserDriver, WebFrame
 
 
@@ -152,12 +153,25 @@ class BrowserSession:
 
     def __init__(
         self, *, headless=False, executable=None, endpoint=None, target_id=None, native=True, backend="playwright",
-        expected_document=None, expected_origin=None, chooser_cancel=False,
+        expected_document=None, expected_origin=None, chooser_cancel=False, access: BrowserAccess | None = None,
     ):
         if backend not in ("playwright", "cdp"):
             raise ValueError("backend must be playwright or cdp")
+        self._access = access
+        if access is not None:
+            from computer_use_browser.access import BrowserAccess
+
+            other = (endpoint, executable, target_id, expected_document, expected_origin)
+            if not isinstance(access, BrowserAccess) or any(value is not None for value in other):
+                raise ValueError("Pass one BrowserAccess without additional connection options.")
+            if backend != "cdp" or headless or chooser_cancel:
+                raise ValueError("Reading an existing browser requires CDP without desktop input.")
+            access.claim()
+            native = False
         self._backend = backend
-        self._config = {"headless": headless, "executable": executable, "endpoint": endpoint, "target_id": target_id}
+        self._config = {} if access else {
+            "headless": headless, "executable": executable, "endpoint": endpoint, "target_id": target_id
+        }
         if expected_document is not None or expected_origin is not None:
             if backend != "cdp" or not all((endpoint, target_id, expected_document, expected_origin)):
                 raise ValueError("A pinned document requires a CDP endpoint, tab, document and origin.")
@@ -184,7 +198,7 @@ class BrowserSession:
 
     def subscribe_scene(self, snapshot, records, final, ref):
         """Return a cancellable scene check for an active, privately owned browser."""
-        if self._closed or self._handoff:
+        if self._closed or self._handoff or self._access is not None:
             return None
         if self._config["endpoint"] or not self._adapter:
             return None
@@ -202,6 +216,8 @@ class BrowserSession:
             if self._closed:
                 return
             self._closed = True
+            if self._access:
+                self._access.revoke()
             self._handoff = None
             self._pending = None
             try:
@@ -209,6 +225,33 @@ class BrowserSession:
                     self._computer.run_on_session(self._adapter.close)
             finally:
                 self._computer.close()
+
+    def _site_control(self, operation, *args, timeout=2):
+        """Internal bounded check on the owning event loop. Never open a replacement tab."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed or self._handoff:
+                return None
+            if self._access is None or self._adapter is None:
+                return None
+            self._access.check()
+            callback = getattr(self._adapter, operation, None)
+            if callback is None:
+                return None
+            return self._computer.run_on_session(lambda: asyncio.wait_for(callback(*args), timeout))
+        except (ValueError, RuntimeError, TimeoutError, OSError):
+            return None
+        finally:
+            self._lock.release()
+
+    def input_pending(self) -> bool | None:
+        """Host-only check of task-page input before changing routes. None means inconclusive."""
+        return self._site_control("input_pending")
+
+    def resume_after_input(self) -> bool:
+        """Host-only acknowledgement. Never replay input or change the underlying grant."""
+        return self._site_control("resume_after_input", timeout=5) is True
 
     def pause(self, *, target_id: str, document_id: str, ttl_ms: int = 300000) -> dict:
         """Host only. Freeze an idle actor at the last trusted observation and revoke visual leases."""
@@ -298,6 +341,11 @@ class BrowserSession:
                 return _failed(receipt, "blocked", "session_paused")
             if not isinstance(action_id, str) or not action_id or not isinstance(action.get("kind"), str):
                 return _failed(receipt, "error", "invalid_action")
+            if self._access:
+                try:
+                    self._access.allow(action)
+                except ValueError as error:
+                    return _failed(receipt, "blocked", str(error))
             target = action.get("target", {})
             mode = action.get("mode")
             if not isinstance(target, dict) or mode not in (None, "dom", "vision"):
@@ -448,9 +496,25 @@ class BrowserSession:
     async def execute(self, action, receipt):
         """SessionPipeline branch. A fresh structured operation always starts with the DOM."""
         budget = current_operation_budget()
+        if self._access and self._access.shared_cards is not None:
+            from computer_use_browser.cards import shared_snapshot
+            from computer_use_browser.protocols import Rejected
+
+            receipt["attempts"].append({"route": "shared_cards", "phase": "observe", "dispatch": "notDispatched"})
+            try:
+                value = await shared_snapshot(self._access)
+                budget.checkpoint()
+                self._access.check()
+            except Rejected as error:
+                return _failed(receipt, "blocked", str(error))
+            return {**receipt, "status": "ok", "value": value}
         if self._adapter is None:
             # Backend selection belongs to the host and stays fixed for this actor.
-            if self._backend == "cdp":
+            if self._access:
+                from computer_use_browser.backends.cdp.reading import ReadingDriver
+
+                adapter = ReadingDriver(self._access)
+            elif self._backend == "cdp":
                 from computer_use_browser.backends.cdp.driver import DirectDriver
 
                 adapter = DirectDriver()
@@ -517,6 +581,11 @@ class BrowserSession:
         self._record_cleanup(attempt, result.get("cleanup"))
         attempt.update(dispatch=result["dispatch"], reason=result.get("reason"))
         receipt["targetId"] = result.get("targetId")
+        if self._access:
+            try:
+                self._access.check()
+            except ValueError as error:
+                return _failed(receipt, "blocked", str(error))
         if result["status"] == "ok":
             if kind == "snapshot":
                 return {**receipt, "status": "ok", "value": self._delivery.present(action, result.get("value"))}

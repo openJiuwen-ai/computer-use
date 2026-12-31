@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 from time import monotonic
 
+from .backends.cdp.dialog import REMEMBER_DIALOG, settle_dialog
 from .backends.cdp.pixels import click
 from .disclosure import DISCLOSURE, wait_for_disclosure
 from .protocols import Attempt, Rejected
@@ -14,20 +16,31 @@ from .protocols import Attempt, Rejected
 # Use one predicate for reads and writes, whether the model selected a locator
 # or a numbered AX reference. A numeric input can be a PIN as well as a quantity.
 IS_PROTECTED_FIELD = """el => {
-    const sensitiveName = /otp|password|passcode|(^|[^a-z])pin([^a-z]|$)|cvv|cvc|card[-_ ]?number|phone|验证码|密码|卡号|手机号/i;
-    const sensitiveNumber = el instanceof HTMLInputElement && el.type === "number" && (
-        getComputedStyle(el).webkitTextSecurity !== "none" ||
-        [el.id, el.name, el.placeholder, el.getAttribute("aria-label"),
-         ...Array.from(el.labels || [], label => label.textContent)].some(
-            name => sensitiveName.test(name) || /(?:pin|security|verification)[-_ ]?code/i.test(name)));
-    return sensitiveNumber || ["password","file","tel","hidden"].includes(el.type)
-        || /one-time-code|password|cc-|tel/i.test(el.getAttribute("autocomplete") || "")
-        || (el.isContentEditable && getComputedStyle(el).webkitTextSecurity !== "none");
+    if (["password","file","tel","hidden"].includes(el.type)
+        || /one-time-code|password|cc-|tel/i.test(el.getAttribute("autocomplete") || "")) return true;
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ||
+            el instanceof HTMLSelectElement || el.isContentEditable)) return false;
+    if (getComputedStyle(el).webkitTextSecurity !== "none") return true;
+    const secret = /password|passcode|(?:^|[^a-z])(?:pin|otp)(?:[^a-z]|$)|(?:pin|otp)[-_ ]?code|验证码|密码|安全码/i;
+    const code = /(?:security|verification|one[-_ ]?time)[-_ ]?code/i;
+    const card = /cvv|cvc|(?:credit|debit|bank)[-_ ]?card|card[-_ ]?(?:number|no)|卡号/i;
+    const phone = /(?:^|[^a-z])phone(?:[^a-z]|$)|手机号/i;
+    const referenced = (el.getAttribute("aria-labelledby") || "").split(/\\s+/)
+        .filter(Boolean).map(id => el.getRootNode().getElementById(id)?.textContent);
+    return [el.id, el.name, el.placeholder, el.getAttribute("aria-label"), el.title,
+        ...referenced, ...Array.from(el.labels || [], label => label.textContent)].some(
+            name => secret.test(name) || code.test(name) || card.test(name) || phone.test(name));
 }"""
+
+
+def matched_value():
+    """The field already meets this fill request. This does not confirm any dependent result."""
+    return {"changed": False, "valueMatches": True, "reason": "value_already_set"}
+
 
 # Keep the last focus, editable state, geometry and receiver checks together
 # in an isolated world. A page can override elementFromPoint in its own world.
-_INSPECT = """function(kind, stage, within, prefix, keys, picker) {
+_INSPECT = """function(kind, stage, within, prefix, keys, picker, siteDomain, exactText) {
     const el = this;
     if (!(el instanceof Element) || !el.isConnected || el.ownerDocument !== document)
         return {reason:"stale_ref"};
@@ -41,6 +54,35 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
     }
     const quantity = el instanceof HTMLInputElement && el.type === "number";
     const protectedField = (isProtectedField)(el);
+    let submit = null;
+    if (siteDomain) {
+        if (protectedField) return {reason:"requires_user_input"};
+        if (kind === "type" && !(el instanceof HTMLInputElement && ["search","text"].includes(el.type)))
+            return {reason:"unsupported_site_field"};
+        const inside = raw => {
+            try {
+                const u = new URL(raw);
+                return u.protocol === "https:" && !u.port && !u.username && !u.password &&
+                    (u.hostname === siteDomain || u.hostname.endsWith("." + siteDomain));
+            } catch { return false; }
+        };
+        const link = el.closest("a[href]");
+        if (link && (link.hasAttribute("download") || !inside(link.href)))
+            return {reason:"site_target_not_allowed"};
+        const button = el.closest("button,input");
+        if (kind === "click" && button?.form && ["submit","image"].includes(button.type)) {
+            const form = button.form;
+            const action = button.hasAttribute("formaction") ? button.formAction : form.action;
+            const method = button.hasAttribute("formmethod") ? button.formMethod : form.method;
+            if (method !== "get" || !inside(action)) return {reason:"site_target_not_allowed"};
+            // Only visible labels and filter states. Never read hidden fields or form input values.
+            const state = Array.from(form.querySelectorAll("button, [aria-checked=true], [aria-selected=true]"))
+                .filter(n => n.getClientRects().length)
+                .slice(0,64).map(n => [n.getAttribute("aria-label"), n.innerText?.slice(0,160)]);
+            const dest = new URL(action);
+            submit = JSON.stringify([location.pathname, dest.origin, dest.pathname, button.innerText, state]);
+        }
+    }
     if (kind === "locate" || kind === "waitFor") {
         if (kind === "waitFor" && !el.checkVisibility({visibilityProperty:true}))
             return {reason:"target_not_visible"};
@@ -84,18 +126,33 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
               ["text", "url", "search", "email"].includes(el.type))))
             return {reason:"target_not_editable"};
     }
-    if (kind === "type" && stage === "prepare" && !keys && !editor && prefix && el.value === prefix)
-        return {reason:"value_already_set"};
+    if (kind === "type" && (stage === "prepare" || stage === "match") && !keys && !editor && prefix) {
+        if (el.value === prefix) {
+            if (quantity && !el.validity.valid) return {reason:"invalid_quantity"};
+            return {matches:true, quantity};
+        }
+        if (stage === "match") return {reason:"input_changed"};
+    }
     if (keys && stage === "prepare") {
         if (editor || !(el instanceof HTMLTextAreaElement || ["text","search","url"].includes(el.type)))
             return {reason:"unsupported_key_entry"};
         if (el.value !== "") return {reason:"input_changed"};
     }
+    if (exactText) {
+        const clean = s => s.trim().replace(/\\s+/g, " ");
+        if (clean(el.textContent) !== clean(exactText)) return {reason:"target_changed"};
+        const controls = 'a[href],button,input,select,textarea,label,summary,[role=button],[role=link],'+
+            '[role=checkbox],[role=radio],[role=switch],[role=option],[role=tab],[role=menuitem],[contenteditable]';
+        // A span inside a different control must not borrow that control's action.
+        for (let p = el.parentElement || el.getRootNode().host; p; p = p.parentElement || p.getRootNode().host) {
+            if (p.matches(controls)) return {reason:"target_obscured"};
+        }
+    }
     const disclosure = kind === "click" ? (inspectDisclosure)(el) : null;
     if (stage === "readiness") return {disclosure};
     if (stage === "prepare") {
         const before = kind === "click" && el.getBoundingClientRect();
-        el.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+        el.scrollIntoView({block:exactText ? "center" : "nearest",inline:"nearest",behavior:"instant"});
         if (!before) return {quantity};
         const after = el.getBoundingClientRect();
         return {disclosure, moved: before.top !== after.top || before.left !== after.left};
@@ -109,12 +166,40 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
     const loading = kind === "click" && (stage === "afterScroll" ||
         (stage === "input" && document.readyState === "interactive"));
     if (left >= right || top >= bottom) return {reason:"target_not_visible", loading};
-    const x = Math.floor((left + right) / 2), y = Math.floor((top + bottom) / 2);
-    let hit = document.elementFromPoint(x,y);
-    while (hit && hit.shadowRoot) {
-        const inner = hit.shadowRoot.elementFromPoint(x,y);
-        if (!inner || inner === hit) break;
-        hit = inner;
+    const receiver = (x,y) => {
+        let hit = document.elementFromPoint(x,y);
+        while (hit && hit.shadowRoot) {
+            const inner = hit.shadowRoot.elementFromPoint(x,y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        return hit;
+    };
+    let x = Math.floor((left + right) / 2), y = Math.floor((top + bottom) / 2);
+    let hit = receiver(x,y), textBox;
+    if (exactText) {
+        // A block can span the entire row, or have a sticky overlay across its middle.
+        // Search only the original node's own rendered text, never a sibling, parent or nested action.
+        const range = document.createRange();
+        let checked = 0;
+        lines: for (const node of el.childNodes) {
+            if (node.nodeType !== Node.TEXT_NODE || !node.data.trim()) continue;
+            range.selectNodeContents(node);
+            for (const box of range.getClientRects()) {
+                if (++checked > 16) break lines;
+                const l = Math.max(left, box.left), t = Math.max(top, box.top);
+                const r = Math.min(right, box.right), b = Math.min(bottom, box.bottom);
+                if (r-l < 2 || b-t < 2) continue;
+                for (const fy of [0.5,0.25,0.75]) for (const fx of [0.5,0.25,0.75,0.1,0.9]) {
+                    const px = Math.floor(l + (r-l)*fx), py = Math.floor(t + (b-t)*fy);
+                    if (px < l || py < t || receiver(px,py) !== el) continue;
+                    x = px; y = py; hit = el; textBox = [l,t,r,b];
+                    break lines;
+                }
+            }
+        }
+        if (!textBox) return {reason:"target_obscured",
+            loading:loading && (hit === document.documentElement || hit === document.body)};
     }
     if (picker && kind === "click") {
         // Bind the exact target, not an arbitrary button on a page that also contains a file field.
@@ -181,12 +266,17 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
         }
         if (el.getRootNode().activeElement !== el) return {reason:"focus_changed"};
     }
+    const hiddenDialog = kind === "click" && !!siteDomain && !submit && (rememberDialog)(el);
     const blank = el.matches('a[href][target="_blank" i],area[href][target="_blank" i]');
-    return {x,y,editor,quantity,disclosure,focused:document.hasFocus(),blank};
-}""".replace("isProtectedField", IS_PROTECTED_FIELD).replace("inspectDisclosure", DISCLOSURE)
+    return {x,y,textBox,editor,quantity,disclosure,submit,hiddenDialog,focused:document.hasFocus(),blank};
+}""".replace("isProtectedField", IS_PROTECTED_FIELD).replace("inspectDisclosure", DISCLOSURE).replace(
+    "rememberDialog", REMEMBER_DIALOG
+)
 
 
 async def _inspect(tab, object_id, action, stage, prefix=None):
+    target = action.get("target", {})
+    exact = action["kind"] == "click" and target.get("by") == "text" and action.get("_picker") != "check"
     response = await tab.session.send(
         "Runtime.callFunctionOn",
         {
@@ -199,6 +289,8 @@ async def _inspect(tab, object_id, action, stage, prefix=None):
                 {"value": prefix if stage == "keys" else action.get("text")},
                 {"value": action.get("entry") == "keys"},
                 {"value": action.get("_picker")},
+                {"value": getattr(getattr(tab, "access", None), "site_domain", "")},
+                {"value": target.get("query") if exact else None},
             ],
             "returnByValue": True,
         },
@@ -287,7 +379,11 @@ async def _replace(tab, object_id, action, attempt, point, verify):
             earlier_cleanup = attempt.cleanup
             attempt.cleanup = "unknown"
             try:
-                async with asyncio.timeout(0.5):
+                # A background renderer can take longer than one scheduler tick to acknowledge
+                # focus cleanup. Keep the usual grace when the action budget is exhausted.
+                scoped = getattr(getattr(tab, "access", None), "interactive", False)
+                limit = max(0.5, min(2.0, attempt.deadline - monotonic())) if scoped else 0.5
+                async with asyncio.timeout(limit):
                     await tab.session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
             except (TimeoutError, RuntimeError, Rejected):
                 # The reply must still identify a possibly active focus override.
@@ -304,6 +400,19 @@ async def _input_point(tab, object_id, action, attempt, verify, moved):
             await verify()
         point = await _inspect(tab, object_id, action, "afterScroll" if moved else "input")
         if not point.get("loading"):
+            if point.get("textBox"):
+                # A hidden tab may not run requestAnimationFrame. Sample again, keeping the same
+                # document, original bound object, input budget and exact receiver.
+                await asyncio.sleep(0.025)
+                _check_prepare(attempt)
+                if verify is not None:
+                    await verify()
+                final = await _inspect(tab, object_id, action, "input")
+                if final.get("reason"):
+                    raise Rejected(final["reason"])
+                if any(final.get(k) != point.get(k) for k in ("textBox", "x", "y", "submit")):
+                    raise Rejected("target_changed")
+                return final
             return point
         # A real overlay, disabled control or hidden subtree was already rejected in _inspect.
         # No second scroll, focus, click or locator substitution is allowed during this wait.
@@ -341,6 +450,17 @@ async def interact_node(tab, action: dict, attempt: Attempt, backend_node_id: in
             return data
         _check_prepare(attempt)
         prepared = await _inspect(tab, object_id, action, "prepare")
+        if prepared.get("matches"):
+            # Recheck after asynchronous identity verification. Do not scroll, focus or emit input.
+            if verify is not None:
+                await verify()
+            current = await _inspect(tab, object_id, action, "match")
+            if not current.get("matches") or prepared["quantity"] != current["quantity"]:
+                raise Rejected("input_changed")
+            result = matched_value()
+            if current["quantity"]:
+                result["verifiedQuantity"] = action["text"]
+            return result
         initial = prepared.get("disclosure")
         if initial:
             key = (frame["loaderId"], backend_node_id)
@@ -355,9 +475,17 @@ async def interact_node(tab, action: dict, attempt: Attempt, backend_node_id: in
             final = point.get("disclosure")
             if (initial or {}).get("state") != (final or {}).get("state"):
                 raise Rejected("target_changed")
+            submit = point.get("submit")
+            key_submit = _submission_key(tab, submit)
             try:
                 await click(tab, point["x"], point["y"], attempt)
+                if point.get("hiddenDialog"):
+                    await settle_dialog(tab, object_id, frame["loaderId"], attempt)
             finally:
+                if key_submit and attempt.dispatch != "notDispatched":
+                    tab.last_submission = (key_submit, frame["loaderId"])
+                    tab.expect_result = True
+                    tab.result_document = None
                 if initial and attempt.dispatch != "notDispatched":
                     tab.last_disclosure = (key, initial["state"])
             if point.get("blank"):
@@ -367,13 +495,45 @@ async def interact_node(tab, action: dict, attempt: Attempt, backend_node_id: in
                 raise Rejected("input_changed")
             return await _replace(tab, object_id, action, attempt, point, verify)
     finally:
+        await _release_node(tab, object_id, attempt, frame.get("loaderId"), kind=kind)
+
+
+_HANDLE_TIMEOUT = 1.0
+
+
+async def _release_node(tab, object_id, attempt, document, *, kind="click"):
+    # Only the disposal of a *remote handle* can be deferred. Never alter mouse-up, cancellation
+    # or the handling of unacknowledged input. Late replies are ID-matched by the CDP transport.
+    confirmed = attempt.dispatch == "dispatched" and attempt.cleanup == "complete"
+    scoped = getattr(getattr(tab, "access", None), "interactive", False)
+    if not document or not confirmed or not scoped:
         try:
             await tab.session.send("Runtime.releaseObject", {"objectId": object_id})
         except RuntimeError:
             # A committed navigation destroys the handle with its isolated world.
-            # Never infer input acknowledgement from navigation alone.
-            if kind != "click" or attempt.dispatch != "dispatched" or attempt.cleanup != "complete":
+            if kind != "click" or not document or not confirmed:
                 raise
             loader = (await tab.frame()).get("loaderId")
-            if not loader or not frame.get("loaderId") or loader == frame["loaderId"]:
+            if not loader or loader == document:
                 raise
+        return
+    try:
+        async with asyncio.timeout(_HANDLE_TIMEOUT):
+            await tab.session.send("Runtime.releaseObject", {"objectId": object_id})
+    except TimeoutError:
+        # The renderer may be in a cross-document navigation. Require fresh evidence before
+        # the next write. Do not wait out the entire input budget for a disposal response.
+        tab.pending_replacement = document
+    except RuntimeError:
+        if not await tab.replaced_document(document):
+            raise
+
+
+def _submission_key(tab, state):
+    """Compare only the last dispatched form, including text entered by this task."""
+    if not state:
+        return None
+    key = sha256(state.encode() + getattr(tab, "typed_digest", b"")).digest()
+    if getattr(tab, "last_submission", (None,))[0] == key:
+        raise Rejected("unchanged_form_submission")
+    return key

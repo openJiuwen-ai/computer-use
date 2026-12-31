@@ -14,38 +14,62 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def _installation_paths():
+def _installation_paths(*, edge: bool):
     if sys.platform == "darwin":
-        bundle = Path("Google Chrome.app") / "Contents" / "MacOS" / "Google Chrome"
+        name = "Microsoft Edge" if edge else "Google Chrome"
+        bundle = Path(f"{name}.app") / "Contents" / "MacOS" / name
         yield Path("/Applications") / bundle
         yield Path.home() / "Applications" / bundle
     elif sys.platform == "win32":
         # 32-bit Python on 64-bit Windows sees the native applications under ProgramW6432.
+        suffix = "Microsoft/Edge/Application/msedge.exe" if edge else "Google/Chrome/Application/chrome.exe"
         for variable in ("PROGRAMW6432", "PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
             root = os.environ.get(variable)
             if root and Path(root).is_absolute():
-                yield Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+                yield Path(root) / suffix
+
+
+def _installed(*, edge: bool) -> str | None:
+    for candidate in _installation_paths(edge=edge):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    names = ("microsoft-edge-stable", "microsoft-edge", "msedge") if edge else (
+        "google-chrome", "chromium", "chromium-browser"
+    )
+    for name in names:
+        match = shutil.which(name)
+        if match:
+            # A PATH symlink outside a macOS app bundle can break its renderer launch.
+            return os.path.realpath(match) if sys.platform == "darwin" else match
+    return None
 
 
 def chrome_binary(executable: str | None) -> str:
-    """Resolve an installed Chrome without a second Playwright browser download."""
-    if executable:
+    """Prefer existing Chrome installations. An explicit selection never switches products."""
+    if executable and executable != "msedge":
         return str(Path(executable).expanduser().resolve(strict=True))
-    for candidate in _installation_paths():
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    for name in ("google-chrome", "chromium", "chromium-browser"):
-        match = shutil.which(name)
-        if match:
-            return match
-    raise FileNotFoundError("Chrome was not found. Install Chrome or pass its executable path.")
+    if executable == "msedge":
+        binary = _installed(edge=True)
+    else:
+        binary = _installed(edge=False) or _installed(edge=True)
+    if binary is None:
+        product = "Microsoft Edge" if executable else "Chrome, Chromium or Microsoft Edge"
+        raise FileNotFoundError(f"Could not find {product}. Install the browser or pass its executable path.")
+    return binary
 
 
 def check_endpoint(endpoint: str, target_id: str | None) -> None:
     """An address alone does not identify either the owner or the intended tab."""
+    if not target_id:
+        raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
+    check_local_endpoint(endpoint)
+
+
+def check_local_endpoint(endpoint: str) -> None:
+    """Validate the transport separately from document or task ownership."""
     parts = urlsplit(endpoint)
     local = parts.scheme in {"ws", "http"} and parts.hostname in {"localhost", "127.0.0.1", "::1"}
-    if not target_id or not local or not parts.port:
+    if not local or not parts.port:
         raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
     if parts.username is not None or parts.query or parts.fragment:
         raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
