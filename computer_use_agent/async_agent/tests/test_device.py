@@ -463,9 +463,11 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
     async def test_broad_native_change_returns_early_but_embedded_document_keeps_grace(self):
         async def frames(port, timer, clock):
             image = Image.new("RGB", SIZE, "white")
-            for ms in (25, 25 + QUIET, TRANSITION):
-                timer.image(image, timer.start + ms, timer.start + ms)
-                if timer.result(timer.start + ms):
+            # Anchor the quiet interval to the first frame, even with a fractional start.
+            first = timer.start + 25
+            for at in (first, first + QUIET, timer.start + TRANSITION):
+                timer.image(image, at, at)
+                if timer.result(at):
                     break
 
         for role, duration in (("window", 25 + QUIET), ("web area", TRANSITION)):
