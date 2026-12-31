@@ -35,6 +35,8 @@ export class Bridge {
     if (this.asyncAgent && !this.background) this.ports.passive?.(active);
   }
   private capture = "";
+  private micTest = "";
+  private drainingDraft = "";
   private preparing = false;
   private preparationText = "";
   private downloading = false;
@@ -121,8 +123,8 @@ export class Bridge {
     this.text = "";
   }
 
-  private cancelPreparation() {
-    // No audio is ready yet. Cancel only this opening and let older captures finish.
+  private discardCurrentCapture() {
+    // Drop only this recording. Older captures can still finish their own drains.
     const recording = this.recordings.get(this.capture);
     this.ports.native({ action: "mute", capture: this.capture });
     if (recording) void this.dictationEvent(recording, { type: "drained" });
@@ -250,9 +252,26 @@ export class Bridge {
     this.ports.native({ action: "warm" });
   }
 
+  private testMicrophone(msg: Frame) {
+    const { request, op } = msg;
+    if (!this.windows || typeof request !== "string" || !request) return;
+    if (op === "start") {
+      if (this.busy || this.switching || this.capture || this.recordings.size || this.micTest) {
+        return this.ports.view({type: "mic_sample", capture: request, error: "请等待任务结束并关麦。"});
+      }
+      this.micTest = request;
+      this.ports.native({action: "listen", testMic: true, capture: request});
+    } else if (request === this.micTest && (op === "stop" || op === "replay")) {
+      if (op === "stop") this.micTest = "";
+      this.ports.native({action: op === "stop" ? "mute" : "replay", testMic: true, capture: request});
+    }
+  }
+
   command(msg: Frame) {
     const { action, request } = msg;
     switch (action) {
+      case "mic_test":
+        return this.testMicrophone(msg);
       case "voice_settings":
         return this.voiceCommand(msg);
       case "model_capabilities":
@@ -337,11 +356,17 @@ export class Bridge {
       case "stop":
         this.stop();
         break;
+      case "insert_quiet":
+        if (this.windows && !this.realtime && this.capture && this.capture === msg.capture && !this.speaking)
+          this.discardCurrentCapture();
+        return;
       case "mic":
+        if (this.micTest) return;
         if (this.capture) {
           if (!this.background) this.ports.releaseFocus();
           if (this.realtime) return this.mute();
-          if (this.preparing) return this.cancelPreparation();
+          if (this.preparing) return this.discardCurrentCapture();
+          this.drainingDraft = this.capture;
           this.ports.native({ action: "drain", capture: this.capture });
           this.capture = this.text = "";
           this.preparing = this.speaking = this.waiting = false;
@@ -349,6 +374,7 @@ export class Bridge {
         }
         if (this.switching || this.downloading) return;
         if (!this.background) this.ports.releaseFocus();
+        this.drainingDraft = "";
         this.capture = randomUUID();
         this.preparing = this.windows;
         if (!this.realtime) {
@@ -394,6 +420,10 @@ export class Bridge {
 
   private async dictationEvent(recording: LocalCapture, msg: Frame) {
     const active = recording.id === this.capture;
+    if (msg.type === "quiet_draft" || msg.type === "low_input") {
+      if (active || (msg.type === "quiet_draft" && recording.id === this.drainingDraft)) this.ports.view(msg);
+      return;
+    }
     if (msg.type === "preparing" && active) {
       this.preparing = true;
       return this.listen();
@@ -453,11 +483,16 @@ export class Bridge {
 
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
+    if (msg.type === "mic_sample") {
+      if (!this.micTest || msg.capture !== this.micTest) return;
+      if (msg.error) this.micTest = "";
+      return this.ports.view(msg);
+    }
     if (msg.type === "voice_model") {
       if (!this.realtime) {
         this.downloading = msg.downloading === true;
         // A long download must not leave a pending request that opens the mic much later.
-        if (this.downloading && this.capture && this.preparing) this.cancelPreparation();
+        if (this.downloading && this.capture && this.preparing) this.discardCurrentCapture();
         this.ports.view(msg);
       }
       return;

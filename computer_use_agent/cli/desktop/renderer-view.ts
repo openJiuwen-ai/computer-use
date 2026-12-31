@@ -245,6 +245,19 @@ function issueView() {
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
   let text = error || (settings.switching ? t("正在开启会话…") : warning);
   let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
+  if (!text && voiceState.quietDraft) {
+    return `<div class="issue quietInput">${symbolPath("mic", 15)}
+      <span class="grow">${t("轻声草稿")} · ${escapeText(voiceState.quietDraft)}</span>
+      ${button("insertQuiet", t("填入"), t("填入输入框并关麦"))}${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
+  }
+  if (!text && voiceState.lowInput) {
+    const sample = voiceState.lowInput;
+    const hint = sample.reason === "noise" ? t("背景声较强，请靠近麦克风或换到安静处。") :
+      t("声音偏小，请靠近麦克风或调高输入音量。");
+    const details = `${Number(sample.level)} dBFS · ${levelDetails(sample)}`;
+    return `<div class="issue" title="${escapeText(details)}">${symbolPath("mic", 15)}
+      <span class="grow">${hint}</span>${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
+  }
   if (!text && !isRealtime() && voiceEnabled() && !voiceState.modelNoticeDismissed) {
     text = voiceState.modelError || voiceState.modelNotice;
     action = "dismissModelNotice";

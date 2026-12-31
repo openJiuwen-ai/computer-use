@@ -914,12 +914,44 @@ test("first-run download uses the release mic spinner and keeps details in More"
   assert.match(inputControls(), /data-act="mic"/);
 });
 
-function dictationPanel(chooseVoiceDirectory, language = "zh-CN") {
+test("quiet dictation is escaped and requires a click to insert without sending", () => {
+  const p = dictationPanel(undefined, "zh-CN", true);
+  p.voiceState.active = true;
+  p.voiceState.lowInput = {level:-45, gate:-36, reason:"level"};
+  assert.match(p.issueView(), /声音偏小.*靠近/);
+  p.voiceState.quietDraft = "打开<网页>";
+  assert.match(p.issueView(), /打开&lt;网页&gt;.*填入/s);
+  p.editor.value = "原文";
+  p.voiceAction("insertQuiet");
+  assert.equal(p.editor.value, "原文\n打开<网页>");
+  assert.equal(p.voiceState.quietDraft, "");
+  assert.ok(!p.sent.some(msg => msg.action === "submit"));
+});
+
+test("Windows settings expose a bounded microphone test with explicit replay and cleanup", () => {
+  const p = dictationPanel(undefined, "zh-CN", true);
+  p.voiceAction("voiceSettings");
+  p.reply();
+  assert.match(p.voiceSettingsView(), /测试麦克风/);
+  p.voiceAction("testMic");
+  const {action, request, op} = p.sent.at(-1);
+  assert.equal(action, "mic_test");
+  assert.equal(op, "start");
+  p.voiceResult({type:"mic_sample", capture:request, done:true, device:"USB <1>", level:-45, gate:-36, vad:true});
+  assert.match(p.voiceSettingsView(), /USB &lt;1&gt;.*<meter.*声音偏小/s);
+  assert.match(p.voiceSettingsView(), /回放/);
+  p.voiceAction("replayMic");
+  assert.equal(p.sent.at(-1).op, "replay");
+  p.voiceAction("cancelVoice");
+  assert.equal(p.sent.at(-1).op, "stop");
+});
+
+function dictationPanel(chooseVoiceDirectory, language = "zh-CN", windows = false) {
   const sent = [];
   const view = panel(false, true, false, {
     navigator: { platform: "MacIntel", language },
     crypto: require("node:crypto"),
-    window: { panel: { voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
+    window: { panel: { windows, voice: true, chooseVoiceDirectory, send: event => sent.push(event) } },
     render() {},
   });
   view.configure({ type: "status", asyncAgent: true, configured: true });

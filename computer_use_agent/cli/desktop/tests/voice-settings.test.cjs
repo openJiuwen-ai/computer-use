@@ -12,14 +12,89 @@ const key = "JIUWEN_CUA_ASR_MODEL_DIR";
 const local = { action: "voice_settings", request: "a", op: "save", source: "local", directory };
 const saved = { type: "voice_settings", request: "a", op: "save", success: true, source: "local", directory };
 
-function panel(realtime = false) {
+function panel(realtime = false, windows = false) {
   const host = [], view = [], native = [];
   const bridge = new Bridge({
     host: frame => host.push(frame), view: frame => view.push(frame),
     native: frame => native.push(frame), foreground: async () => ({}), releaseFocus() {},
-  }, false, realtime);
+  }, false, realtime, windows);
   return { host, view, native, bridge };
 }
+
+test("Windows microphone checks stay separate from tasks and stale samples", async () => {
+  const {bridge, native, host, view} = panel(false, true);
+  bridge.command({action:"mic_test", op:"start", request:"test"});
+  assert.deepEqual(native.at(-1), {action:"listen", testMic:true, capture:"test"});
+  bridge.command({action:"mic"});
+  assert.equal(native.length, 1);
+  await bridge.native({type:"mic_sample", capture:"test", level:-43, done:true});
+  assert.equal(view.at(-1).level, -43);
+  bridge.command({action:"mic_test", op:"replay", request:"test"});
+  assert.equal(native.at(-1).action, "replay");
+  bridge.command({action:"mic_test", op:"stop", request:"test"});
+  assert.deepEqual(native.at(-1), {action:"mute", testMic:true, capture:"test"});
+  await bridge.native({type:"mic_sample", capture:"test", level:-5});
+  assert.equal(view.at(-1).level, -43);
+  assert.equal(host.length, 0);
+  bridge.command({action:"mic"});
+  bridge.command({action:"mic_test", op:"start", request:"late"});
+  assert.equal(view.at(-1).type, "mic_sample");
+  assert.ok(view.at(-1).error);
+  assert.equal(native.at(-1).action, "listen");
+  assert.ok(!native.at(-1).testMic);
+});
+
+test("quiet drafts never start or update tasks and old captures cannot replace them", async () => {
+  const {bridge, native, host, view} = panel(false, true);
+  bridge.command({action:"mic"});
+  const capture = native.at(-1).capture;
+  await bridge.native({type:"ready", capture});
+  await bridge.native({type:"low_input", capture, level:-49});
+  assert.equal(view.at(-1).level, -49);
+  await bridge.native({type:"quiet_draft", capture, text:"执行指令"});
+  assert.equal(view.at(-1).type, "quiet_draft");
+  assert.deepEqual(host.map(frame => frame.type), ["mic_open"]);
+  bridge.command({action:"mic"});
+  bridge.command({action:"mic"});
+  await bridge.native({type:"quiet_draft", capture, text:"旧指令"});
+  assert.equal(view.filter(m => m.type === "quiet_draft").length, 1);
+});
+
+test("inserting a quiet draft closes only its own capture without draining more speech", async () => {
+  const {bridge, native, host} = panel(false, true);
+  bridge.command({action:"mic"});
+  const capture = native.at(-1).capture;
+  await bridge.native({type:"ready", capture});
+  await bridge.native({type:"quiet_draft", capture, text:"核对内容"});
+  bridge.command({action:"insert_quiet", capture});
+  assert.deepEqual(native.at(-1), {action:"mute", capture});
+  bridge.command({action:"insert_quiet", capture});
+  assert.equal(native.length, 2);
+  assert.deepEqual(host.map(m => m.type), ["mic_open"]);
+});
+
+test("microphone testing bypasses ASR warmup and releases its own worker", async t => {
+  const workers = [], frames = [];
+  t.mock.method(require("node:child_process"), "spawn", (_python, args) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), kill() {}, args,
+    });
+    workers.push(child);
+    return child;
+  });
+  const port = windowsVoicePort("python", async frame => frames.push(frame));
+  t.after(() => { port.close(); for (const worker of workers) worker.emit("exit"); });
+  port.send({action:"warm"});
+  const test = {testMic:true, capture:"probe"};
+  port.send({...test, action:"listen"});
+  assert.equal(workers.length, 2);
+  assert.ok(workers[1].args.includes("--mic-test"));
+  workers[1].stdout.write('{"type":"mic_sample","capture":"probe","level":-30}\n');
+  assert.equal(frames.at(-1).level, -30);
+  port.send({...test, action:"mute"});
+  assert.equal(workers[1].stdin.writableEnded, true);
+  assert.equal(workers[0].stdin.writableEnded, false);
+});
 
 test("checking the chosen folder sends no extra fields and never reloads the recognizer", () => {
   const { bridge, view, host, native } = panel();

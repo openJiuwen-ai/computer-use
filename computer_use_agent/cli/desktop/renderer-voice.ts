@@ -14,6 +14,7 @@ interface VoiceSetup {
   candidate?: VoiceDirectory;
   pending?: { request: string; op: VoiceOperation };
   choosing?: boolean;
+  test?: { request: string; sample?: PanelEvent; peak?: PanelEvent };
   message?: string;
   warning?: boolean;
 }
@@ -51,15 +52,33 @@ function savingVoice() {
   return op === "save" || op === "import";
 }
 
+function stopMicTest() {
+  if (!voiceSetup?.test) return;
+  bridge.send({action: "mic_test", op: "stop", request: voiceSetup.test.request});
+  voiceSetup.test = undefined;
+}
+
 function voiceAction(action: string) {
+  if (action === "insertQuiet" || action === "dismissQuiet") {
+    if (action === "insertQuiet" && voiceState.quietDraft) {
+      editor.value = [editor.value, voiceState.quietDraft].filter(Boolean).join("\n");
+      ui.folded = false;
+      if (voiceState.active) bridge.send({action: "insert_quiet", capture: voiceState.quietCapture});
+    }
+    voiceState.quietDraft = "";
+    voiceState.lowInput = undefined;
+    return;
+  }
   if (action === "dismissModelNotice") {
     voiceState.modelNoticeDismissed = true;
     return;
   }
   if (action === "cancelVoice" && !savingVoice()) {
+    stopMicTest();
     voiceSetup = undefined;
     return;
   }
+  if (action === "stopMicTest") return stopMicTest();
   if (!voiceEnabled() || voiceRestriction()) return;
   if (!voiceSetup && action === "voiceSettings") {
     voiceSetup = {};
@@ -67,6 +86,19 @@ function voiceAction(action: string) {
   }
   const setup = voiceSetup;
   if (!setup || setup.pending || setup.choosing) return;
+  if (bridge.windows && action === "testMic") {
+    stopMicTest();
+    const request = crypto.randomUUID();
+    setup.test = {request};
+    bridge.send({action: "mic_test", op: "start", request});
+    return;
+  }
+  if (setup.test) {
+    if (action === "replayMic" && setup.test.sample?.done) {
+      bridge.send({action: "mic_test", op: "replay", request: setup.test.request});
+    }
+    return;
+  }
   if (action === "chooseVoice") return chooseVoice(setup);
   if (action === "defaultVoice") return voiceCommand(setup, "save", { source: "default", directory: "" });
   const selected = setup.candidate ?? setup.current;
@@ -78,6 +110,13 @@ function voiceAction(action: string) {
 
 function voiceResult(event: PanelEvent) {
   const setup = voiceSetup;
+  if (event.type === "mic_sample") {
+    const test = setup?.test;
+    if (!test || test.request !== event.capture) return;
+    test.sample = event;
+    if (event.vad && (!test.peak || Number(event.level) > Number(test.peak.level))) test.peak = event;
+    return;
+  }
   if (!setup?.pending || setup.pending.request !== event.request || setup.pending.op !== event.op) return;
   const { op } = setup.pending;
   setup.pending = undefined;
@@ -129,12 +168,51 @@ function voiceDirectoryView(choice: VoiceDirectory, title: string) {
   </div>`;
 }
 
+function levelDetails(sample: PanelEvent) {
+  const value = (n: unknown) => typeof n === "number" ? String(n) : "—";
+  const review = typeof sample.reviewGate === "number" ? ` · ${t("草稿门槛")} ${value(sample.reviewGate)} dBFS` : "";
+  return `${t("底噪")} ${value(sample.floor)} dBFS · ${t("信噪比")} ${value(sample.snr)} dB · ${t("自动起句")} ${value(sample.gate)} dBFS${review}`;
+}
+
+function micMeter(test: NonNullable<VoiceSetup["test"]>) {
+  const sample = test.sample;
+  if (!sample) return t("正在打开麦克风…");
+  if (sample.error) return `<span class="warn">${escapeText(hostText(sample.error))}</span>`;
+  const frame = sample.done && test.peak ? test.peak : sample;
+  const level = Number(frame.level);
+  const label = sample.done && test.peak ? t("人声峰值") : frame.vad ? t("检测到人声") : t("等待人声");
+  const advice = !sample.done ? "" : !test.peak ? t("未检测到人声，请检查输入设备。") :
+    level < Number(frame.gate) ? t("声音偏小，请靠近麦克风或调高输入音量。") : t("人声音量达到自动起句门槛。");
+  return `<div class="modelNote">${escapeText(asText(sample.device))}</div>
+    <div class="row"><span class="grow">${label}</span>${level} dBFS</div>
+    <meter min="-72" max="0" value="${Math.max(-72, level)}" aria-label="${t("输入音量")}"></meter>
+    <div class="modelNote">${levelDetails(frame)}</div>
+    ${advice ? `<div role="status">${advice}</div>` : ""}`;
+}
+
+function microphoneView(setup: VoiceSetup, disabled: boolean) {
+  if (!bridge.windows) return "";
+  const test = setup.test;
+  const sample = test?.sample;
+  const start = t("测试麦克风");
+  const stop = t("结束测试");
+  const replay = t("回放");
+  return `<div class="voiceDirectory">
+    <div class="row"><strong class="grow">${t("麦克风")}</strong>
+      ${test ? button("stopMicTest", stop, stop) : button("testMic", start, start, "", disabled)}
+      ${sample?.done ? button("replayMic", replay, replay, "primary") : ""}
+    </div>
+    <div class="modelNote">${t("录制 5 秒，请先安静片刻再说话。录音仅供本机回放，结束测试后清除。")}</div>
+    ${test ? `<div id="micMeter">${micMeter(test)}</div>` : ""}
+  </div>`;
+}
+
 function voiceSettingsView() {
   const setup = voiceSetup!;
   const { pending, current, candidate } = setup;
   const selected = candidate ?? current;
   const restriction = voiceRestriction();
-  const disabled = !!(restriction || pending || setup.choosing);
+  const disabled = !!(restriction || pending || setup.choosing || setup.test);
   const busy = { status: t("正在检查当前模型…"), check: t("正在试加载并解码…"), save: t("正在保存…"), import: t("正在导入…") };
   const message = restriction || (pending ? busy[pending.op] : setup.message);
   const runtime = isRealtime() ? t("此设置仅用于普通模式听写。") : voiceState.modelError ||
@@ -148,7 +226,8 @@ function voiceSettingsView() {
     (voiceState.modelError || current.state !== "ready");
   const useLocal = candidate ? button("saveVoice", t("保存并直接使用"), t("保存目录并直接使用本地文件"), "primary", invalid)
     : isRealtime() ? "" : button("saveVoice", t("重新加载"), t("重新加载当前模型"), "primary", invalid);
-  return `<div class="row"><strong class="grow">SenseVoice Small</strong><span class="muted">${t("本机识别")}</span></div>
+  return `${microphoneView(setup, disabled)}
+    <div class="row"><strong class="grow">SenseVoice Small</strong><span class="muted">${t("本机识别")}</span></div>
     ${current ? voiceDirectoryView(current, t("当前 · ") + source) : ""}
     ${runtime ? `<div class="${voiceState.modelError && !isRealtime() ? "warn" : "muted"}">${escapeText(runtime)}</div>` : ""}
     <p class="modelNote">${hint}${t("自备模型目录需含 model.int8.onnx（或 model.onnx）和 tokens.txt。校验时会试加载并解码，检查兼容性。")}</p>
