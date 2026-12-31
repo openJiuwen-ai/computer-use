@@ -7,6 +7,7 @@ from time import monotonic
 from unittest.mock import AsyncMock
 
 import pytest
+
 from computer_use_browser.page import BoundPage
 from computer_use_browser.protocols import Attempt, Rejected
 
@@ -104,14 +105,20 @@ def test_role_lookup_uses_the_snapshot_name_and_preserves_ambiguity():
 
 
 @pytest.mark.parametrize("value,expected", [("dark", "dark"), ("normal", "normal"), ("sensitive-token", None)])
-def test_color_scheme_only_returns_known_values_from_isolated_world(value, expected):
+@pytest.mark.parametrize("use_dom", [True, False])
+def test_color_scheme_only_returns_known_values_from_isolated_world(value, expected, use_dom):
     session = AsyncMock()
     frame = {"frameTree": {"frame": {"id": "main", "loaderId": "doc", "url": "https://example.test/"}}}
     session.send.side_effect = [
         {"targetInfo": {"targetId": "A", "title": "Page", "url": "https://example.test/"}},
-        frame, {"nodes": []}, {"executionContextId": 19}, {"result": {"value": value}}, frame,
+        frame, {"executionContextId": 19}, {"result": {"value": {"active": True}}},
+        {"result": {"value": {"rows": [], "appearance": value} if use_dom else None}},
+        *([] if use_dom else [{"nodes": []}, {"executionContextId": 19}, {"result": {"value": value}}]),
+        frame,
     ]
     result = asyncio.run(BoundPage(None, session, "A").snapshot())
     assert result.get("rootColorScheme") == expected
     assert "sensitive-token" not in str(result)
     assert session.send.await_args_list[-2].args[1]["contextId"] == 19
+    commands = [call.args[0] for call in session.send.await_args_list]
+    assert commands.count("Accessibility.getFullAXTree") == int(not use_dom)

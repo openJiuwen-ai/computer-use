@@ -65,6 +65,8 @@ class ChromiumDriver:
         except Rejected as exc:
             reason = str(exc)
             result = {"status": "unavailable" if reason == "no_dom" else "error", "reason": reason}
+            if exc.obstruction:
+                result["obstruction"] = exc.obstruction
         except driver_timeouts:
             reason = "actionability_timeout" if attempt.dispatch == "notDispatched" else "timeout"
             result = {"status": "error", "reason": reason}

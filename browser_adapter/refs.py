@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from uuid import uuid4
 
+from . import changes, dom_view, overlay, subtree
 from .controls import interact_node
 from .protocols import Attempt, Rejected, check_document
 
@@ -69,13 +70,14 @@ def _states(props):
 
 @dataclass(frozen=True)
 class _Control:
-    node: int
+    node: int | str
     role: str
     name: str
     scope: tuple
     editor: bool
     click_state: tuple = field(compare=False)
     url: str | None = field(compare=False, repr=False)
+    dismissal: tuple[int, str] | None = None
 
 
 def _control(node, by_id):
@@ -83,6 +85,9 @@ def _control(node, by_id):
     # the site reuses their DOM nodes to display a different list of records.
     parent = by_id.get(node.get("parentId"))
     scope = []
+    if "domContainer" in node:
+        scope.extend((node["domContainer"], node.get("parentId")))
+        parent = None
     while parent:
         role = _role(parent)
         if role == "RootWebArea":
@@ -236,16 +241,27 @@ async def _appearance(tab, frame):
             "Runtime.evaluate",
             {
                 "contextId": world["executionContextId"],
-                "expression": "getComputedStyle(document.documentElement).colorScheme",
+                "expression": changes.appearance_probe("getComputedStyle(document.documentElement).colorScheme"),
                 "returnByValue": True,
             },
         )
-        value = result["result"].get("value")
-        if value in ("normal", "light", "dark", "only light", "only dark", "light dark", "dark light"):
-            return {"rootColorScheme": value}
+        return changes.appearance_fields(result["result"].get("value")) or {}
     except (KeyError, RuntimeError, Rejected):
         return {}  # Missing CSS evidence does not establish a theme.
-    return {}
+
+
+async def _read_ref(tab, ref):
+    if ref.dismissal:
+        return (ref, {}) if await overlay.valid(tab, ref.dismissal) else None
+    if isinstance(ref.node, str):
+        node = await dom_view.lookup(tab, ref.node)
+        return (_control(node, {}), _properties(node)) if node else None
+    partial = await tab.session.send("Accessibility.getPartialAXTree", {"backendNodeId": ref.node})
+    nodes = partial["nodes"]
+    node = next((n for n in nodes if n.get("backendDOMNodeId") == ref.node and not n.get("ignored")), None)
+    if node is None:
+        return None
+    return _control(node, {n["nodeId"]: n for n in nodes}), _properties(node)
 
 
 class AXRefs:
@@ -255,11 +271,93 @@ class AXRefs:
         self._snapshot = None
         self._cursor: _Cursor | None = None
         self._frame = None
+        self.small_page = False
+        self._dom = None
+        self._rendered = None
         self.last_canvas_input: tuple[str, int] | None = None
         self._refs: dict[str, _Control] = {}
         self._regions: dict[str, tuple[_Control, str | None]] = {}
 
-    async def snapshot(self, tab, info: dict, *, cursor: str | None = None) -> dict:
+    @property
+    def snapshot_id(self):
+        return self._snapshot
+
+    def scene_token(self, snapshot):
+        if self._dom and snapshot == self._snapshot and not self._cursor:
+            return self._dom.token
+        return None
+
+    def node_id(self, key):
+        return self._refs[key].node
+
+    async def _probe(self, tab, frame):
+        cache = changes.tree_cache.take_surface(self)
+        if not changes.enabled() or (getattr(tab, "grant", None) and not tab.observing):
+            return None, None
+        same = self._frame and all(frame.get(k) == self._frame.get(k) for k in ("id", "loaderId", "url"))
+        if same and self.small_page:
+            return None, None
+        try:
+            if cache and same:
+                local = await subtree.refresh(tab, cache[0], cache[1])
+                if local:
+                    return local, cache[0]
+            return None, await changes.arm(tab, frame)
+        except changes.PROBE_ERRORS:
+            return None, None
+
+    async def focused_rows(self, tab, keys):
+        lines, refs = [], {}
+        for key in keys:
+            ref = self._refs[key]
+            observed = await _read_ref(tab, ref)
+            if not observed:
+                return None
+            current, props = observed
+            if current != ref or current.url != ref.url or current.editor:
+                return None
+            label = f"[{key}] {current.role}" + (" " + current.name if current.name else "")
+            lines.append(label + "".join(" " + state for state in _states(props)))
+            refs[key] = current
+        return "\n".join(lines), refs
+
+    def validate_focus(self, frame, keys, after):
+        if not after or after != self._snapshot:
+            raise Rejected("stale_ref")
+        if not keys or any(k not in self._refs for k in keys):
+            raise Rejected("stale_ref")
+        if any(not frame.get(k) or frame[k] != self._frame.get(k) for k in ("id", "loaderId")):
+            raise Rejected("document_changed")
+
+    async def focus(self, tab, info, frame, keys, after, cached=None):
+        """Only replace the first pass. Always read fresh evidence before publication."""
+        self.validate_focus(frame, keys, after)
+        if self.small_page or changes.tree_cache.forced_generation():
+            return None
+        try:
+            fresh = await self.focused_rows(tab, keys)
+            hit = cached is not None and cached == fresh
+            view = fresh
+            if not view or len(view[0]) > _LIMIT:
+                return None
+            if not hit and len(keys) > 1 and view != await self.focused_rows(tab, keys):
+                return None
+        except changes.PROBE_ERRORS:
+            return None
+        current = await tab.frame()
+        if any(current.get(k) != frame[k] for k in ("id", "loaderId")):
+            raise Rejected("document_changed")
+        changes.tree_cache.take_surface(self)
+        self._snapshot, self._cursor = uuid4().hex, None
+        self._regions = {}
+        text, self._refs = view
+        return {
+            **info, **({"prefetched": True} if hit else {}),
+            "documentId": frame["loaderId"], "snapshotId": self._snapshot,
+            "scope": "controls", "text": text, "truncated": False,
+        }
+
+    async def snapshot(self, tab, info: dict, *, cursor: str | None = None, after: str | None = None) -> dict:
         if info["targetId"] != tab.target_id:
             raise Rejected("target_changed")
         resume = self._cursor if cursor is not None else None
@@ -268,22 +366,70 @@ class AXRefs:
         frame = await tab.frame()
         if resume and any(frame.get(k) != self._frame.get(k) for k in ("loaderId", "id")):
             raise Rejected("document_changed")
-        nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
-        surfaces = await _discover_canvases(tab, nodes)
-        appearance = await _appearance(tab, frame)
+        dom = None
+        same = self._frame and all(frame.get(k) == self._frame.get(k) for k in ("id", "loaderId"))
+        if not resume or self._dom:
+            dom = await dom_view.snapshot(tab, frame, self._dom if same else None)
+        local = watch = None
+        if dom:
+            nodes, appearance, baseline = dom
+            surfaces = set()
+            self.small_page = False
+            changes.tree_cache.take_surface(self)
+        else:
+            local, watch = await self._probe(tab, frame)
+        if local:
+            appearance = await changes.confirm(tab, watch)
+            if not appearance:
+                local = watch = None
+        if not dom and not local:
+            nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
+            self.small_page = len(nodes) < subtree.MIN_NODES
+            surfaces = await _discover_canvases(tab, nodes)
+            appearance = await changes.confirm(tab, watch) if watch else None
+            if not appearance:
+                watch = None
+                appearance = await _appearance(tab, frame)
         current = await tab.frame()
         if any(frame.get(k) != current.get(k) for k in ("loaderId", "id")):
             raise Rejected("document_changed")
+        compare = (
+            after is not None and after == self._snapshot and not self._cursor and not self._regions
+            and all(frame.get(k) and frame[k] == self._frame.get(k) for k in ("loaderId", "id"))
+        )
+        previous = self._refs if compare else None
         # Retire old numbers even if the list was rearranged and cannot be resumed.
+        reused = self._rendered if dom and self._dom and self._dom.nodes is nodes and not resume else None
+        self._rendered = None
+        self._dom = baseline if dom else None
         self._snapshot = self._cursor = None
         self._refs, self._regions = {}, {}
         if self.last_canvas_input and self.last_canvas_input[0] != frame.get("loaderId"):
             self.last_canvas_input = None
         last = self.last_canvas_input[1] if self.last_canvas_input else None
-        text, self._refs, self._cursor = _project(nodes, self._regions, surfaces, last, resume)
+        if local:
+            nodes, surfaces = list(local.values()), set()
+        if reused:
+            text, self._refs, cursor = reused
+            self._cursor = replace(cursor, token=uuid4().hex) if cursor else None
+        else:
+            text, self._refs, self._cursor = _project(nodes, self._regions, surfaces, last, resume)
+        if dom and not resume and not self._regions:
+            self._rendered = (text, self._refs, self._cursor)
+        # Pagination limits what is delivered, not the complete acquisition retained here.
+        if watch and not any((self.small_page, self._regions, surfaces)):
+            index = local or subtree.capture(nodes)
+            if index:
+                changes.tree_cache.retain_surface(self, watch.epoch, watch.expires, (watch, index))
         self._snapshot = uuid4().hex
         self._frame = frame
+        # State may change. A renumbered, replaced or retargeted control requires a complete view.
+        verified = (
+            previous is not None and self._cursor is None and not self._regions and not resume
+            and self._refs == previous and all(ref.url == previous[k].url for k, ref in self._refs.items())
+        )
         return {
+            **({"_verifiedBase": after} if verified else {}),
             **info,
             **appearance,
             "documentId": frame["loaderId"],
@@ -293,7 +439,7 @@ class AXRefs:
             **({"nextCursor": self._cursor.token} if self._cursor else {}),
         }
 
-    async def canvas(self, tab, token, nodes):
+    async def canvas(self, tab, token, nodes=None):
         stored = self._regions.get(token)
         if not stored:
             raise Rejected("stale_ref")
@@ -301,6 +447,13 @@ class AXRefs:
         frame = await tab.frame()
         if any(frame.get(k) != self._frame.get(k) for k in ("loaderId", "id")):
             raise Rejected("stale_ref")
+        if isinstance(ref.node, str):
+            current = await dom_view.lookup(tab, ref.node)
+            if not current or _control(current, {}) != ref:
+                raise Rejected("stale_ref")
+            return {**current, "backendDOMNodeId": await dom_view.backend_id(tab, ref.node)}
+        if nodes is None:
+            nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
         node = next((n for n in nodes if n.get("backendDOMNodeId") == ref.node), None)
         if node is None or node.get("parentId") != parent:
             raise Rejected("stale_ref")
@@ -331,12 +484,10 @@ class AXRefs:
                 raise Rejected("document_changed")
             if self._snapshot != target["snapshotId"]:
                 raise Rejected("stale_ref")
-            partial = await tab.session.send("Accessibility.getPartialAXTree", {"backendNodeId": ref.node})
-            nodes = partial["nodes"]
-            node = next((n for n in nodes if n.get("backendDOMNodeId") == ref.node and not n.get("ignored")), None)
-            if node is None:
+            observed = await _read_ref(tab, ref)
+            if observed is None:
                 raise Rejected("stale_ref")
-            current = _control(node, {n["nodeId"]: n for n in nodes})
+            current, props = observed
             # A click on a checkbox after the user toggles it would undo their
             # change. Reads still work, and edits may legitimately expand a menu.
             if current != ref:
@@ -347,11 +498,33 @@ class AXRefs:
             # takes over while scrolling, including a pending lazy load.
             if before_scroll and ref.url and current.url != ref.url:
                 raise Rejected("stale_ref")
-            if action["kind"] in ("click", "type") and _properties(node).get("disabled"):
+            if action["kind"] in ("click", "type") and props.get("disabled"):
                 raise Rejected("target_disabled")
 
+        node_id = await dom_view.backend_id(tab, ref.node)
         if inspect:
             from .backends.cdp.photo import inspect_image
 
-            return await inspect_image(tab, ref.node, attempt, verify)
-        return await interact_node(tab, action, attempt, ref.node, verify=verify)
+            return await inspect_image(tab, node_id, attempt, verify)
+        try:
+            return await interact_node(tab, action, attempt, node_id, verify=verify)
+        except Rejected as error:
+            if error.point and action["kind"] == "click" and attempt.dispatch == "notDispatched":
+                error.obstruction = await self._obstruction(tab, error.point)
+            raise
+
+    async def _obstruction(self, tab, point):
+        try:
+            found = await overlay.find(tab, self._frame, point)
+            if not found:
+                return None
+            frame = await tab.frame()
+            if any(frame.get(k) != self._frame[k] for k in ("id", "loaderId")):
+                return None
+        except (*changes.PROBE_ERRORS, Rejected):
+            return None
+        node, binding = found
+        key = f"e{len(self._refs) + 1}"
+        # Cached projections must never inherit an out-of-band reference.
+        self._refs = {**self._refs, key: _Control(node, "button", "关闭", (), False, (), None, binding)}
+        return {"snapshotId": self._snapshot, "ref": key, "role": "button", "name": "关闭", "inferred": True}

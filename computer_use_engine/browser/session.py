@@ -487,6 +487,8 @@ class BrowserSession:
                     "imageBase64": base64.b64encode(png).decode("ascii"),
                 }
             return {**receipt, "status": "ok", "value": result.get("value")}
+        if result.get("obstruction"):
+            receipt["obstruction"] = result["obstruction"]
         missing_control = result["status"] == "unavailable" and result["reason"] == "no_dom"
         if fallback and missing_control and attempt["dispatch"] == "notDispatched":
             return await self._observe(kind, receipt, original, target["within"] if scoped else None)

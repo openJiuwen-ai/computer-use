@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from .refs import AXRefs
 
@@ -68,6 +69,10 @@ class BoundPage:
         self.session = session
         self.target_id = target_id
         self.refs = AXRefs()
+        self.observing = False
+        self.prefetch = None
+        self.observation_context = None
+        self.observation_world = "computer-use-state-" + uuid4().hex
         self.last_disclosure = None
 
     @classmethod
@@ -118,11 +123,78 @@ class BoundPage:
         """Capture the current viewport at CSS resolution without activating the tab."""
         return await self.page.screenshot(type="png", scale="css")
 
-    async def snapshot(self, *, cursor: str | None = None) -> dict:
+    async def _cancel_prefetch(self):
+        current, self.prefetch = self.prefetch, None
+        if current:
+            await current.close(self)
+
+    async def stop_observing(self):
+        from . import changes
+        from .protocols import Rejected
+
+        await self._cancel_prefetch()
+        if self.observing:
+            try:
+                await changes.feed(self, await self.frame(), "stop")
+            except (*changes.PROBE_ERRORS, Rejected):
+                pass
+            self.observing = False
+
+    async def snapshot(self, *, cursor=None, after=None, focus=None, watch=None, query=None) -> dict:
         """Return accessible names and roles without exporting password/form values."""
+        from . import changes, records
+        from .prefetch import Prefetch, bind
+        from .protocols import Rejected
+
         info = _target((await self.session.send("Target.getTargetInfo"))["targetInfo"])
-        return await self.refs.snapshot(self, info, cursor=cursor)
+        if self.prefetch:
+            different_focus = watch != "read" and tuple(focus or ()) != self.prefetch.keys
+            if watch in ("prefetch", "stop") or different_focus:
+                await self._cancel_prefetch()
+        if not watch and not focus:
+            return await self.refs.snapshot(self, info, cursor=cursor, after=after)
+        if info["targetId"] != self.target_id:
+            raise Rejected("target_changed")
+        frame = await self.frame()
+        extra = {}
+        if watch == "prefetch":
+            self.refs.validate_focus(frame, focus, after)
+            if self.refs.small_page:
+                raise Rejected("small_page")
+        if watch or self.prefetch:
+            mode = "start" if watch in ("prefetch", "records") else watch or "read"
+            summary = await changes.feed(self, frame, mode)
+            self.observing = summary["active"]
+            if watch == "records":
+                return {**info, **await records.snapshot(self, frame, after, query)}
+            extra["domChanges"] = summary
+            if watch in ("read", "stop", "prefetch"):
+                if (await self.frame()).get("loaderId") != frame.get("loaderId"):
+                    raise Rejected("document_changed")
+                if watch == "prefetch":
+                    if not summary["active"]:
+                        raise Rejected("observer_unavailable")
+                    summary["focusRevision"] = await bind(self, focus)
+                    self.prefetch = Prefetch(self, focus, summary["focusRevision"])
+                return {**info, **extra, "documentId": frame["loaderId"]}
+        cached = None
+        if self.prefetch:
+            cached = self.prefetch.consume(self.refs, focus, after, summary.get("focusRevision"))
+        result = await self.refs.focus(self, info, frame, focus, after, cached) if focus else None
+        if self.prefetch:
+            reason = self.prefetch.record(result)
+            if reason:
+                extra["prefetchMiss"] = reason
+        if result is None:
+            await self._cancel_prefetch()
+            result = await self.refs.snapshot(self, info, cursor=cursor, after=None if focus else after)
+            if focus:
+                result["scope"] = "full"
+        if result["documentId"] != frame["loaderId"]:
+            raise Rejected("document_changed")
+        return {**result, **extra}
 
     async def detach(self) -> None:
         if not self.page.is_closed():
+            await self.stop_observing()
             await self.session.detach()
