@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""One stdio MCP session, owned and closed by the same asyncio task."""
+"""Serialize desktop MCP and optional in-process browser calls under one activity turn."""
 
 import asyncio
 import logging
@@ -13,6 +13,8 @@ from uuid import uuid4
 from anyio import fail_after
 from anyio.abc import ObjectSendStream
 from computer_use.protocol.primitives import is_exact_type
+from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
+from computer_use_mcp.browser import project as project_browser
 from computer_use_mcp.progress import PROGRESS_HISTORY_LIMIT, interruption_notice, unconfirmed_posts, without_delivery
 from mcp import ClientSession, McpError, StdioServerParameters, types
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -179,7 +181,13 @@ class _InterruptedScript:
 
 
 class McpConnection:
-    def __init__(self, config: McpConfig, *, stderr=None, browser=False):
+    def __init__(self, config: McpConfig, *, stderr=None, browser=False, browser_worker=None, site_with_desktop=False):
+        access = browser_worker.access if browser_worker is not None else None
+        combined = access is not None and not browser
+        if combined and (not site_with_desktop or not access.interactive):
+            raise ValueError("A dedicated site and desktop grant is required.")
+        self._site_with_desktop = site_with_desktop
+        self._browser_worker = browser_worker
         self._browser = browser
         self.config, self.stderr = config, stderr
         self.session = None
@@ -254,6 +262,9 @@ class McpConnection:
     async def start(self):
         if self._closed:
             raise RuntimeError("Computer Use connection is closed.")
+        if self._browser and self._browser_worker is not None:
+            self.session = self._browser_worker
+            return
         if self._task is None:
             self._ready = asyncio.get_running_loop().create_future()
             self._task = asyncio.create_task(self._serve())
@@ -279,6 +290,9 @@ class McpConnection:
             **{key: os.environ[key] for key in desktop_keys if key in os.environ},
             **self.config.env,
         }
+        environment.pop("COMPUTER_USE_PAGE_INPUT_RECEIPTS", None)
+        if self._site_with_desktop:
+            environment["COMPUTER_USE_PAGE_INPUT_RECEIPTS"] = "1"
         params = StdioServerParameters(
             command=self.config.command,
             args=list(self.config.args),
@@ -304,11 +318,21 @@ class McpConnection:
         finally:
             self.session = self._requests = self._interrupted = self._recovered = self._reported_recovery = None
 
-    async def call(self, name, arguments, *, before_dispatch=None):
+    async def call(self, name, arguments, *, before_dispatch=None, page_check=None):
         turn = self._turn.get()
         async with self._lock:
             if turn is not None and turn.inactive:
                 return turn.rejected_call()
+            if self._browser_worker is not None:
+                if self._closed:
+                    raise RuntimeError("Computer Use connection is closed.")
+                if name == BROWSER_TOOL:
+                    # Keep the grant in memory. Do not start/reset the desktop for a web observation.
+                    if self._browser:
+                        await self.start()
+                    return await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch)
+                if self._browser:
+                    raise ValueError("Only browser_action is available in browser mode.")
             await self.start()
             recovery = self._interrupted
             if recovery and recovery.session is not self.session:
@@ -334,7 +358,8 @@ class McpConnection:
                 if recovery is None or recovery is not self._reported_recovery:
                     self._remember_recovery(reset, recovery)
                 self._reported_recovery = None
-            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch)
+            extra = {} if page_check is None else {"page_check": page_check}
+            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch, **extra)
             return self._deliver_reset(result, recovery) if explicit and recovery else self._deliver(result)
 
     def _deliver_reset(self, reset, recovery):
@@ -373,9 +398,9 @@ class McpConnection:
             owner.stopped = True
         return True
 
-    async def _invoke(self, name, arguments, *, turn=None, meta=None, before_dispatch=None):
+    async def _invoke(self, name, arguments, *, turn=None, meta=None, before_dispatch=None, page_check=None):
         script = name == "computer_use" and "code" in arguments
-        web = self._browser or name == "browser_action"
+        web = self._browser or name == BROWSER_TOOL
         capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
         if turn is not None:
             # Startup or the recovery reset may have outlived the host turn.
@@ -397,7 +422,10 @@ class McpConnection:
         requests = self._requests if script or web else None
 
         async def send():
-            # A lock, startup, recovery reset or task switch can outlive the model decision.
+            # Startup or a reset can outlive a page check made before acquiring the lock.
+            # Query the independent browser worker, never another call on this connection.
+            if page_check is not None:
+                await page_check()
             if turn is not None and turn.inactive:
                 return turn.rejected_call()
             if before_dispatch is not None and not before_dispatch():
@@ -406,6 +434,8 @@ class McpConnection:
                     _meta={"computer-use": {"scriptDispatched": False}},
                     content=[TextContent(type="text", text="Realtime request superseded. No tool input dispatched.")],
                 )
+            if name == BROWSER_TOOL and self._browser_worker is not None:
+                return project_browser(await self._browser_worker.call(arguments))
             if turn is not None and meta is not None and _ACTIVITY_SCOPE in meta:
                 turn.session = session
             # An eager task can reach the wire before create_task returns.
@@ -467,6 +497,15 @@ class McpConnection:
         self._closed = True
         await self.cancel_current()
         self._stop.set()
+        try:
+            if self._browser_worker is not None:
+                await self._browser_worker.close()
+        finally:
+            if self._browser and self._browser_worker is not None:
+                self.session = None
+            await self._finish_service()
+
+    async def _finish_service(self):
         if self._task is not None:
             try:
                 async with asyncio.timeout(10):

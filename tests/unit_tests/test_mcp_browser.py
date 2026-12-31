@@ -228,3 +228,161 @@ def test_changed_input_returns_guidance_without_losing_dispatch_evidence():
     assert "Do not repeat this input" in message.pop("guidance")
     assert message == receipt
     assert "guidance" not in receipt
+
+
+def test_grant_limits_tool_and_validates_requests_before_open(monkeypatch):
+    from computer_use import browser
+
+    seen = []
+    pages = ("https://one.example/cart", "https://two.example/")
+    access = browser.BrowserAccess(pages=pages, endpoint="ws://127.0.0.1:1234/devtools/browser/private-token")
+
+    class Session:
+        def __init__(self, **options):
+            self.events = seen
+            self.events.append(options)
+
+        def perform(self, action, **kwargs):
+            self.events.append(action)
+            return {"status": "ok", "attempts": []}
+
+        def close(self):
+            self.events.append("closed")
+
+    monkeypatch.setattr(browser, "BrowserSession", Session)
+
+    async def run():
+        worker = BrowserWorker(backend="cdp", access=access)
+        host = server.ComputerUseServer(browser=worker)
+        try:
+            listed = await host.server.request_handlers[types.ListToolsRequest](types.ListToolsRequest())
+            (card,) = listed.root.tools
+            assert not host.allow_global_input and host.web is None and host.session is None
+            with pytest.raises(ValueError, match="mixed"):
+                server.ComputerUseServer(browser=worker, with_browser=True)
+            denied = await _request(host, "computer_use", code="computer.list_apps()")
+            assert denied.isError and denied.structuredContent["reason"] == "unsupported_tool"
+            assert "private-token" not in str(card)
+            assert all(url in card.description for url in pages)
+            fields = card.inputSchema["properties"]
+            assert set(fields) == {"kind", "targetId", "url", "cursor"}
+            assert set(fields["kind"]["enum"]) == {"navigate", "newPage", "tabs", "switch", "snapshot"}
+            for invalid in (
+                {"kind": "click"}, {"kind": "navigate"}, {"kind": "navigate", "url": "https://bad.example/"},
+                {"kind": "newPage", "url": pages[0], "targetId": "another"},
+                {"kind": "tabs", "url": pages[0]}, {"kind": "switch"}, {"kind": "switch", "targetId": ""},
+                {"kind": "snapshot", "mode": "vision"}, {"kind": "snapshot", "cursor": "private-token"},
+                {"kind": "snapshot", "domWatch": "records"}, {"kind": "snapshot", "recordQuery": {"limit": 0}},
+            ):
+                denied = await _request(host, "browser_action", **invalid)
+                assert denied.isError and "private-token" not in str(denied)
+            assert not seen
+            for action in (
+                {"kind": "navigate", "url": pages[1]}, {"kind": "newPage", "url": pages[0]},
+                {"kind": "tabs"}, {"kind": "switch", "targetId": "a"}, {"kind": "snapshot"},
+                {"kind": "snapshot", "cursor": "e" * 32}, {"kind": "snapshot", "targetId": "a"},
+            ):
+                assert not (await _request(host, "browser_action", **action)).isError
+                assert seen[-1] == action
+            assert seen[0]["access"] is access and seen[0]["native"] is False
+            # The general DOM observation channel cannot extend a host's approved view.
+            assert not await worker.wait_scene("snapshot")
+            for _ in range(3):
+                await _request(host, "browser_action", kind="tabs", url=pages[0])
+            assert seen[-1] == "closed"
+        finally:
+            await host.close()
+        assert seen.count("closed") == 1
+
+    asyncio.run(run())
+    for unsupported in ({"headless": True}, {"chooser_cancel": True}, {"executable": "chrome"},
+                        {"endpoint": "x", "target_id": "a", "expected_document": "b", "expected_origin": "c"}):
+        with pytest.raises(ValueError):
+            BrowserWorker(backend="cdp", access=access, **unsupported)
+
+
+def test_revocation_before_start_or_reply_never_returns_page_data(monkeypatch):
+    from computer_use import browser
+
+    def new_grant():
+        return browser.BrowserAccess(pages=("https://one.example/",))
+
+    class Session:
+        def __init__(self, *, access, **kwargs):
+            self.access = access
+
+        def perform(self, action, **kwargs):
+            self.access.revoke()
+            return {
+                "status": "ok",
+                "actionId": "pending",
+                "value": "sensitive text",
+                "attempts": [{"route": "web", "dispatch": "dispatched"}],
+            }
+
+        def close(self):
+            pass
+
+    async def blocked(access, reason, status="blocked"):
+        worker = BrowserWorker(backend="cdp", access=access)
+        try:
+            result = project(await worker.call({"kind": "navigate", "url": access.pages[0]}))
+            assert result.isError and result.structuredContent["status"] == status
+            assert result.structuredContent["reason"] == reason
+            assert "sensitive text" not in str(result)
+            return result.structuredContent["attempts"]
+        finally:
+            await worker.close()
+
+    async def run():
+        revoked = new_grant()
+        revoked.revoke()
+        assert not await blocked(revoked, "access_revoked")
+        used = new_grant()
+        used.claim()
+        assert not await blocked(used, "access_consumed")
+        monkeypatch.setattr(browser, "BrowserSession", Session)
+        attempts = await blocked(new_grant(), "access_revoked", "unknown")
+        assert attempts == [{"route": "web", "dispatch": "dispatched"}]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", [
+    "page_left_scope", "invalid_access_page", "page_not_approved", "debugging_unavailable", "session_lost",
+])
+def test_scope_exit_closes_worker_before_another_request(monkeypatch, reason):
+    from computer_use import browser
+
+    calls = []
+
+    class Session:
+        def __init__(self, **options):
+            self.events = calls
+
+        def perform(self, action, **kwargs):
+            self.events.append(action["kind"])
+            return {"status": "error", "attempts": [], "reason": reason}
+
+        def close(self):
+            self.events.append("close")
+
+    async def run():
+        access = browser.BrowserAccess(pages=("https://one.example/",))
+        worker = BrowserWorker(backend="cdp", access=access)
+        try:
+            response = project(await worker.call({"kind": "snapshot"}))
+            assert response.isError and response.structuredContent["terminal"] is True
+            assert response.structuredContent["reason"] == reason
+            assert "Do not call tools again" in response.content[0].text
+            assert calls == ["snapshot", "close"]
+            for action in ({"kind": "navigate", "url": access.pages[0]}, {"kind": "tabs"}):
+                blocked = project(await worker.call(action))
+                assert blocked.structuredContent["terminal"] is True
+                assert blocked.structuredContent["reason"] == "session_closed"
+        finally:
+            await worker.close()
+        assert calls == ["snapshot", "close"]
+
+    monkeypatch.setattr(browser, "BrowserSession", Session)
+    asyncio.run(run())

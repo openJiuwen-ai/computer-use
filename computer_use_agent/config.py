@@ -42,6 +42,8 @@ class RoutingConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
+    """Select managed browser and desktop tools, browser only, or a host-authorized combined session."""
+
     allow_global_input: bool = True
     input_mode: str = "default"
     mcp: McpConfig | None = None
@@ -51,10 +53,13 @@ class AgentConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     check_desktop: bool = False
     pause_on_user_input: bool = False
+    resume_on_page_idle: bool = False
+    require_site_start: bool = False
     continuous_observation: bool = False
     browser: bool = False
     browser_auto: bool = True
     browser_local_query: bool = True
+    browser_with_desktop: bool = False
     browser_headless: bool = False
     browser_executable: str | None = None
     browser_timeout_ms: int = 15000
@@ -72,10 +77,23 @@ class AgentConfig:
             raise TypeError("browser_local_query must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
+        if not isinstance(self.require_site_start, bool):
+            raise TypeError("require_site_start must be a boolean")
+        if self.require_site_start and not self.browser_with_desktop:
+            raise ValueError("Website-first tasks require combined tools")
+        if not isinstance(self.resume_on_page_idle, bool):
+            raise TypeError("resume_on_page_idle must be a boolean")
+        builtin_cdp = self.browser and self.browser_backend == "cdp" and self.mcp is None
+        if self.resume_on_page_idle and not builtin_cdp:
+            raise ValueError("Page idle recovery requires the built-in CDP browser.")
         if not isinstance(self.continuous_observation, bool):
             raise TypeError("continuous_observation must be a boolean")
         if not isinstance(self.browser, bool) or not isinstance(self.browser_headless, bool):
             raise TypeError("browser and browser_headless must be booleans")
+        if not isinstance(self.browser_with_desktop, bool):
+            raise TypeError("browser_with_desktop must be a boolean")
+        if self.browser_with_desktop and (not self.browser or self.mcp is not None):
+            raise ValueError("Combined tools require browser=True and the built-in desktop service.")
         if type(self.browser_timeout_ms) is not int or self.browser_timeout_ms < 1:
             raise ValueError("browser_timeout_ms must be a positive integer")
         if self.browser_backend not in ("playwright", "cdp"):
@@ -105,7 +123,7 @@ class AgentConfig:
         from computer_use.native.driver_exec import interpreter_flags
 
         server = (*interpreter_flags(), "-m", "computer_use_mcp")
-        if self.browser:
+        if self.browser and not self.browser_with_desktop:
             return McpConfig(
                 command=sys.executable,
                 args=(

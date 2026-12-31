@@ -133,11 +133,13 @@ class ComputerUseRail(AgentRail):
             remember_route(inputs.tool_msg, getattr(inputs.tool_result, "data", None))
             if inputs.tool_msg is not None:
                 self._required_trees.update(tree_evidence((inputs.tool_msg,)))
+        data = getattr(inputs.tool_result, "data", None)
+        if inputs.tool_name == "browser_action" and isinstance(data, dict):
+            self._state.observe_browser(inputs.tool_args, data.get("receipt"))
         if inputs.tool_name not in ("computer_use", "computer_use_reset"):
             self._pending_window = None
             self._no_effect_failures.clear()
             return
-        data = getattr(inputs.tool_result, "data", None)
         if not isinstance(data, dict):
             self._no_effect_failures.clear()
             return
