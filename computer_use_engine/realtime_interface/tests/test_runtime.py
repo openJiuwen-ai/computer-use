@@ -293,6 +293,18 @@ class RuntimeTests(unittest.TestCase):
             self.assertGreaterEqual(newer.started_ns, receipts[-1].finished_ns)
             self.assertEqual([e.receipt for e in rt.events_since() if e.kind == "receipt"], list(receipts))
 
+    @patch.object(sys, "platform", "darwin")
+    def test_global_keyboard_waits_for_click_focus_only(self):
+        with rig("image") as (rt, _, _, _), rt:
+            frame = rt.observe(timeout=2)
+            first, second = rt.execute_batch(["click_xy 1 1", "click_xy 2 1"], frame=frame)
+            self.assertTrue(first.ok and second.ok)
+            self.assertLess(second.dispatch_ns - first.finished_ns, 150_000_000)
+            for line in ('type "日本語"', 'paste "hello"', "key enter"):
+                before, after = rt.execute_batch(["click_xy 1 1", line], frame=frame)
+                self.assertTrue(after.ok)
+                self.assertGreaterEqual(after.dispatch_ns - before.finished_ns, 199_000_000)
+
     def test_complete_command_batch_and_open_receipt(self):
         with rig("image") as (rt, writer, _, _), rt:
             frame = rt.observe(timeout=2)

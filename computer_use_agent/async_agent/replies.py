@@ -3,7 +3,7 @@
 import json
 import re
 
-from .commands import PAGE_NUMBER, click_line, read_action, unique
+from .commands import PAGE_NUMBER, click_line, decode, read_action, structured, unique
 from .common import pack
 
 _OPEN = "<｜｜DSML｜｜ calls>"
@@ -78,30 +78,17 @@ _RESULT = re.compile(
 )
 
 
-def _explicit(row):
-    """Accept only exact right-click pixel calls. AX labels (even digits) stay strings."""
-    if isinstance(row, dict):
-        args = row.keys() - {"op"}
-        right = (row["op"] == "right_click_xy" and args == {"x", "y"}) or (
-            row["op"] == "click_xy" and args == {"x", "y", "button"} and row["button"] == "right"
-        )
-        if right and all(
-            type(row[k]) in (int, str) and re.fullmatch(r"0|[1-9][0-9]{0,8}", str(row[k])) for k in ("x", "y")
-        ):
-            return f'right_click_xy {row["x"]} {row["y"]}'
-    return pack(row)
-
-
 def _unwrap(block):
     """Wrappers are accepted only as a single complete payload, never in prose."""
     match = _TOOL.fullmatch(block)
     if match:
-        return match[1]
+        return [match[1]]
     if block.startswith("<｜｜DSML｜｜ calls>") and block.endswith("</｜｜DSML｜｜ calls>"):
         try:
             rows = tool_rows(block)
-            if len(rows) == 1:
-                return _explicit(rows[0])
+            commands = [structured(row) for row in rows]
+            if all("\n" not in cmd and "\r" not in cmd for cmd in commands):
+                return commands
         except (ValueError, RecursionError):
             pass
     return None
@@ -187,8 +174,11 @@ def output_lines(output):
         # DSML text arguments can span multiple lines, with significant
         # leading/trailing spaces. Never reassemble them from stripped lines.
         block = output.strip().split("\n", len(note))[-1].strip().removesuffix("\nEND").strip()
-        command = _unwrap(block)
-        return note + [command] if command else lines
+        commands = _unwrap(block)
+        if commands:
+            return note + commands
+        # Broken markup represents one rejected response, not a batch of tag fragments.
+        return note + [block] if block.startswith(_OPEN) else lines
     for i, line in enumerate(body):
         if i and _RESULT.match(line):
             # End of the action list. Never read later commands or accept a
@@ -211,28 +201,6 @@ def output_lines(output):
     return result
 
 
-def _plain(line, command, cfg):
-    """Prefer the documented spelling only when it decodes identically."""
-    op = command["op"]
-    arg = {
-        "type": "text",
-        "select": "text",
-        "open": "app",
-        "click": "ref",
-        "double": "ref",
-        "right_click": "ref",
-        "key": "key",
-        "wait": "ms",
-    }.get(op)
-    if not arg or arg not in command or isinstance(command[arg], (dict, list)):
-        return line
-    value = command[arg]
-    candidate = op + " " + (str(value) if op == "key" else pack(value))
-    if "\n" not in candidate and read_action(candidate, cfg) == command:
-        return candidate
-    return line
-
-
 def history_content(output, lines, cfg):
     """Project this reply once, before it enters any model's history."""
     skip = int(bool(lines and lines[0].startswith("fact ")))
@@ -242,15 +210,21 @@ def history_content(output, lines, cfg):
     end = raw[-1:] == ["END"]
     if end:
         raw.pop()
-    wrappers = [i for i in range(skip, len(lines)) if re.match(r"^(?:(?:type|select|open)[ \t]+)?\{", lines[i])]
-    clean = [click_line(s) for s in lines]
-    if clean == raw and not wrappers:
-        return output
+    clean = lines.copy()
     try:
         for i in range(skip, len(lines)):
-            command = read_action(lines[i], cfg)
-            if i in wrappers:
-                clean[i] = _plain(lines[i], command, cfg)
+            line = lines[i]
+            if line.startswith(("{", "[")) or re.match(r"^(?:type|select|open)[ \t]+\{", line):
+                command, candidate = decode(line, cfg)
+                if re.match(r"^open[ \t]+\{", candidate):
+                    candidate = "open " + pack(command["app"])
+                if read_action(candidate, cfg) == command:
+                    clean[i] = candidate
+            else:
+                clean[i] = click_line(line)
+        if clean != raw:
+            for line in clean[skip:]:
+                read_action(line, cfg)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
         # The device path reports the actual failure, including partial batches.
         return output

@@ -135,7 +135,7 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("首行以 fact HIGH 开头", prompts[2])
         self.assertNotIn("命令之后另写一行 HIGH", str(main))
 
-    async def test_bare_high_does_not_change_effort_or_erase_the_reply(self):
+    async def test_bare_high_is_only_a_failed_receipt_and_does_not_change_effort(self):
         async def monitor():
             return stream("OK")
 
@@ -143,7 +143,8 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         levels, main, _, sent = await self.play(script, monitor)
         self.assertEqual(levels, [True, False, False])
         self.assertEqual(sent, ["key tab"])
-        self.assertEqual(main[2]["messages"][-2]["content"], "HIGH")
+        self.assertEqual(main[2]["messages"][:-1], main[1]["messages"])
+        self.assertIn("HIGH", str(main[2]["messages"][-1]))
         self.assertIn("syntax", str(main[2]["messages"][-1]))
 
     async def test_count_batches_and_do_not_execute_mixed_handoffs(self):

@@ -18,17 +18,17 @@ from .wire import Trace, View
 SYSTEM = {
     "role": "system",
     "content": """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
-每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
+操作时直接输出纯文本命令，每行一条，不要调用工具，不要用任何工具调用标记。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
-key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样{type_verb}。{path_hint}
+key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按原样输入。{path_hint}
 {open_command}
 wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
-只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
+当前无障碍树里有明确目标时，优先用 click 编号 激活控件，也可用 double 编号、scroll 编号 down。其余目标按当前截图定位。
 右键用 right_click 编号 或 right_click_xy x y。
 scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
-你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。
-每轮只选一种纯文本格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。
+你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展，转录时保留原文、数字和单位。
+每轮只选一种格式，首词后用空格。末行单独写 END。不要代写回执或观察。
 快速档操作时可在首行写 fact 加简短笔记，随后每行一条命令。
 操作后默认快速档。快速档若需深入判断，单独写 think 加具体问题，暂不操作，以深度档继续。
 答复时只写 done 加给用户的准确回答。
@@ -46,7 +46,6 @@ def system_prompt(*, desktop, selection):
     mac_desktop = desktop and sys.platform == "darwin"
     control = SYSTEM["content"].format(
         open_command=windows.CONTROL if desktop else "",
-        type_verb="粘贴" if mac_desktop else "输入",
         path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。" if sys.platform == "win32" else "",
     )
     lines = [
@@ -205,7 +204,7 @@ class Serial:
                 call = calls[cid]
                 status = call.get("status") or "未收到"
                 text = call["text"]
-                self.history.commit(view, text, call.get("prompt_tokens"))
+                self.history.commit(view, None, call.get("prompt_tokens"))
                 self.j.add(
                     view.actor,
                     "receipt",
@@ -226,36 +225,55 @@ class Serial:
             output = call["text"]
             cid = call["id"]
             lines = output_lines(output)
-            content = history_content(output, lines, self.device.cfg)
-            if content != output:
-                call["history_content"] = content
-                self.t.event("history_correction", call=cid, history_content=content)
-            self.history.commit(view, content, call.get("prompt_tokens"))
-            if lines and lines[0].startswith("fact "):
-                self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
-            verb = lines[0].split()[0] if lines else ""
-            if verb == "done" and (len(lines[0]) > 4 or len(lines) > 1):
-                if any(e.kind in {"user", "question"} for e in self.j.events(self.j.cut, view.cut)):
-                    deep = True
-                    continue
-                return "\n".join(lines)[4:].strip()
-            deep = verb == "think"
-            if deep:
-                self.progress.acknowledge(view.actor, cid)
-                continue
-            if lines:
-                await self.device.execute(view.actor, cid, view.frame, lines)
-            else:
-                self.j.add(
-                    view.actor,
-                    "receipt",
-                    call=cid,
-                    status="error",
-                    request=output,
-                    reason="没有可执行指令或最终答复",
-                    effect="none",
-                )
-                await self.device.refresh()
+            try:
+                deep, answer = await self.respond(view, cid, lines.copy(), output)
+            finally:
+                self.commit(view, call, lines)
+            if answer is not None:
+                return answer
+
+    def commit(self, view, call, lines):
+        # Decide once, before any later request sees this turn. A partial or
+        # uncertain dispatch must remain visible, even if refresh failed.
+        receipts = [
+            e.value for e in self.j.events(self.j.cut, view.cut)
+            if e.kind == "receipt" and e.value.get("call") == call["id"]
+        ]
+        raw = call["text"]
+        rejected = receipts and all(
+            r["status"] in {"error", "not sent"} and r.get("effect") == "none" for r in receipts
+        )
+        content = None if rejected else history_content(raw, lines, self.device.cfg)
+        if content != raw:
+            call["history_content"] = content
+            self.t.event("history_correction", call=call["id"], history_content=content)
+        self.history.commit(view, content, call.get("prompt_tokens"))
+
+    async def respond(self, view, cid, lines, output):
+        if lines and lines[0].startswith("fact "):
+            self.j.add(view.actor, "fact", call=cid, text=lines.pop(0)[5:])
+        verb = lines[0].split()[0] if lines else ""
+        if verb == "done" and (len(lines[0]) > 4 or len(lines) > 1):
+            if any(e.kind in {"user", "question"} for e in self.j.events(self.j.cut, view.cut)):
+                return True, None
+            return False, "\n".join(lines)[4:].strip()
+        if verb == "think":
+            self.progress.acknowledge(view.actor, cid)
+            return True, None
+        if lines:
+            await self.device.execute(view.actor, cid, view.frame, lines)
+        else:
+            self.j.add(
+                view.actor,
+                "receipt",
+                call=cid,
+                status="error",
+                request=output,
+                reason="没有可执行指令或最终答复",
+                effect="none",
+            )
+            await self.device.refresh()
+        return False, None
 
     async def run(self):
         files = self.history.files

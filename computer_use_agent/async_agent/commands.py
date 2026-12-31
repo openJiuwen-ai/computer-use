@@ -9,19 +9,17 @@ from .common import pack
 from .windows import UnknownWindow
 
 PAGE_NUMBER = r"(?:0?\.[0-9]+|1(?:\.0+)?)"
-_ARGUMENTS = {
+_TEXT = {
     "open": ("app", "application", "application name or bundle ID", "name"),
     "list_apps": ("query", "app"),
     "list_windows": ("query", "app"),
     "key": ("key", "keys"),
     "type": ("text",),
+    "paste": ("text",),
     "select": ("text",),
-    "wait": ("ms", "duration_ms"),
-    "click": ("target", "ref"),
-    "double": ("target", "ref"),
-    "right_click": ("target", "ref"),
-    "scroll": ("target", "ref"),
+    "replace": ("text", "value"),
 }
+_POINTER = {"click", "double", "right_click", "scroll"}
 
 
 def unique(pairs):
@@ -31,44 +29,133 @@ def unique(pairs):
     return data
 
 
-def _structured(raw):
-    """Accept a single explicit tool invocation. Preserve string labels, including digits."""
-    row = json.loads(raw, object_pairs_hook=unique)
+def _integer(value):
+    if type(value) not in (int, str) or not re.fullmatch(r"0|[1-9][0-9]{0,8}", str(value)):
+        raise ValueError("Expected a non-negative integer")
+    return str(value)
+
+
+def _take(row, *fields):
+    for field in fields:
+        if field in row:
+            return row.pop(field)
+    raise ValueError(f"Missing {fields[0]}")
+
+
+def _target(row):
+    if "num" in row:
+        return _integer(row.pop("num"))
+    value = _take(row, "ref", "target")
+    # Quoted labels can consist entirely of digits.
+    return pack(value) if isinstance(value, str) and value else _integer(value)
+
+
+def _pointer(op, row):
+    name = op.removesuffix("_xy")
+    if name == "drag":
+        return ["drag", *(_integer(_take(row, k)) for k in ("x1", "y1", "x2", "y2"))]
+    if name == "click" and row.get("button") == "right":
+        name = "right_click"
+        row.pop("button")
+    if op.endswith("_xy") or "x" in row or "y" in row:
+        parts = [name + "_xy", _integer(_take(row, "x")), _integer(_take(row, "y"))]
+    else:
+        parts = [name, _target(row)]
+    if name == "click" and row.get("button") == "left":
+        parts.append(row.pop("button"))
+    if name == "scroll":
+        direction = _take(row, "direction")
+        if direction not in ("up", "down", "left", "right"):
+            raise ValueError("Expected a scroll direction")
+        parts.append(direction)
+        if "pages" in row:
+            pages = str(row.pop("pages"))
+            if not re.fullmatch(PAGE_NUMBER, pages) or not 0 < float(pages) <= 1:
+                raise ValueError("Expected a page fraction")
+            parts.append("pages=" + pages)
+    return parts
+
+
+def _arguments(op, row):
+    if op.removesuffix("_xy") in _POINTER | {"drag"}:
+        return _pointer(op, row)
+    if not row and op in {"list_apps", "list_windows", "focus_window", "wait"}:
+        return [op]
+    if op == "wait":
+        return [op, _integer(_take(row, "ms", "duration_ms"))]
+    if op == "open" and ("handle" in row or "window" in row):
+        handle = _take(row, "handle", "window")
+        if not isinstance(handle, str) or not re.fullmatch(r"W[0-9]+", handle):
+            raise ValueError("Expected a complete W reference")
+        return [op, handle]
+    if op not in _TEXT:
+        raise ValueError("Unknown device command")
+    result = [op]
+    if op == "replace":
+        result.append(_integer(_take(row, "num", "ref", "target")))
+    value = _take(row, *_TEXT[op])
+    if not isinstance(value, str) or op == "key" and not value.strip():
+        raise ValueError(f"Unexpected {op} argument")
+    result.append(value if op == "key" else pack(value))
+    return result
+
+
+def structured(row):
+    """Translate a single complete invocation to the normal grammar without binding a target."""
     if isinstance(row, dict):
+        if set(row) == {"type", "function"} and row["type"] == "function":
+            row = row["function"]
+            if not isinstance(row, dict) or set(row) != {"name", "arguments"}:
+                raise ValueError("Expected one complete function invocation")
         if set(row) == {"cmd"} and isinstance(row["cmd"], str) and len(row["cmd"].splitlines()) == 1:
             return row["cmd"]
-        op = row.pop("op", None)
-        if op is None and len(row) == 1:
-            row = list(next(iter(row.items())))
+        if set(row) == {"name", "arguments"}:
+            op, row = row["name"], row["arguments"]
+            if isinstance(row, str):
+                row = json.loads(row, object_pairs_hook=unique)
+        elif "op" in row:
+            row = row.copy()
+            op = row.pop("op")
+        elif len(row) == 1:
+            op, row = next(iter(row.items()))
+            if not isinstance(row, dict):
+                return structured([op, row])
         else:
-            args = [op]
-            for key in _ARGUMENTS.get(op, ()):
-                if key in row:
-                    args.append(row.pop(key))
-                    break
-            extra = "direction" if op == "scroll" else "button"
-            if op in {"click", "scroll"} and extra in row and len(args) == 2:
-                args.append(row.pop(extra))
-            if row:
-                raise ValueError("Unknown or extra tool arguments")
-            row = args
-    if not isinstance(row, list) or not row or row[0] not in _ARGUMENTS:
+            raise ValueError("Expected a single device command")
+    elif isinstance(row, list) and row and isinstance(row[0], str):
+        op, *args = row
+        if len(args) == 1 and isinstance(args[0], dict):
+            row = args[0]
+        else:
+            fields = _positional(op)
+            if len(args) > len(fields):
+                raise ValueError("Extra tool arguments")
+            row = dict(zip(fields, args, strict=False))
+    else:
         raise ValueError("Expected a single device command")
-    op, *args = row
-    if not args and op in {"list_apps", "list_windows", "wait"}:
-        return op
-    if not args:
-        raise ValueError("Missing tool argument")
-    value, *extra = args
-    if op in {"click", "double", "right_click", "scroll"}:
-        if isinstance(value, bool) or not isinstance(value, (int, str)):
-            raise ValueError("Expected a single AX target")
-        if extra and (len(extra) != 1 or extra[0] not in {"up", "down", "left", "right"}):
-            raise ValueError("Expected a single AX target")
-        return " ".join([op, pack(value), *extra])
-    if extra or isinstance(value, bool) or not isinstance(value, int if op == "wait" else str):
-        raise ValueError(f"Unexpected {op} argument")
-    return op + " " + (value if op == "key" else pack(value))
+    if not isinstance(op, str) or not op or not isinstance(row, dict):
+        raise ValueError("Expected named tool arguments")
+    row = row.copy()
+    parts = _arguments(op, row)
+    if row:
+        raise ValueError("Unknown or extra tool arguments")
+    return " ".join(parts)
+
+
+def _positional(op):
+    name = op.removesuffix("_xy")
+    if name == "drag":
+        return ("x1", "y1", "x2", "y2")
+    if name in _POINTER:
+        base = ("x", "y") if op.endswith("_xy") else ("ref",)
+        if name == "scroll":
+            return (*base, "direction", "pages")
+        return (*base, "button") if name == "click" else base
+    if op == "replace":
+        return ("num", "text")
+    if op == "wait":
+        return ("ms",)
+    return _TEXT.get(op, ())[:1]
 
 
 def click_line(raw):
@@ -82,8 +169,10 @@ def click_line(raw):
 
 def decode(raw, port):
     """Return a public command record and its equivalent SDK line before target binding."""
+    if raw.startswith("<｜｜DSML｜｜"):
+        raise ValueError("Invalid or incomplete tool format. Output plain text commands directly, one per line.")
     if raw.startswith(("{", "[")):
-        raw = _structured(raw)
+        raw = structured(json.loads(raw, object_pairs_hook=unique))
     raw = click_line(raw)
     wait = re.fullmatch(r"(?i:wait)(?:\s+(?:ms=)?([0-9]+))?", raw)
     if wait:

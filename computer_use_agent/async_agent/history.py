@@ -60,8 +60,9 @@ class History:
         self.files = files
         self.window_ids = itertools.count(1)
         self.memo = []
-        self.messages = []  # completed (observation, public assistant response) pairs
-        self.ends = []  # cumulative input usage through each pair
+        self.messages = []  # observations and optional public replies
+        self.ends = []  # cumulative usage at completed decision boundaries
+        self.widths = []  # a rejected batch can have an observation alone
         self.header = 0
         self.through = 0
         self.pending = None
@@ -75,12 +76,16 @@ class History:
         observation = view.messages[-1]
         if not self.ends:
             self.header = message_cost(view.messages[0])
-        answer = {"role": "assistant", "content": output}
         if not prompt_tokens:
             prior = self.ends[-1] if self.ends else sum(map(message_cost, view.messages[:-1]))
             prompt_tokens = prior + message_cost(observation)
-        self.ends.append(prompt_tokens + message_cost(answer))
-        self.messages.extend((observation, answer))
+        self.messages.append(observation)
+        if output is not None:
+            answer = {"role": "assistant", "content": output}
+            self.messages.append(answer)
+            prompt_tokens += message_cost(answer)
+        self.widths.append(1 if output is None else 2)
+        self.ends.append(prompt_tokens)
         self.through = view.cut
 
     async def prepare(self, incoming, summarize, log):
@@ -92,7 +97,7 @@ class History:
         reserve = size >= self.limit
         if self.pending is None and size >= self.start_at:
             count = bisect_left(self.ends, self.ends[-1] // 2) + 1
-            old = self.memo + self.messages[: 2 * count]
+            old = self.memo + self.messages[: sum(self.widths[:count])]
             self.pending = count, asyncio.create_task(summarize(old))
             log("compact_start", pairs=count, estimated=size)
         if self.pending is None:
@@ -121,7 +126,8 @@ class History:
         # Usage includes the fixed system message, which is never summarized.
         removed = self.ends[count - 1] - self.header - message_cost(self.memo[0])
         self.ends = [n - removed for n in self.ends[count:]]
-        del self.messages[: 2 * count]
+        del self.messages[: sum(self.widths[:count])]
+        del self.widths[:count]
         if self.files:
             self.files.retain(self.messages)
         log("compact_apply", pairs=count, retained=len(self.ends))

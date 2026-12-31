@@ -20,6 +20,16 @@ class TestHistory(unittest.IsolatedAsyncioTestCase):
         new = {"role": "user", "content": f"observation {n}"}
         self.h.commit(View("fast", n, None, self.h.request(SYSTEM, new)), f"action {n}", n)
 
+    async def test_failed_action_keeps_observation_without_shifting_compaction(self):
+        self.h.commit(View("fast", 1, None, [SYSTEM, self.next]), None, 4900)
+        self.add(9500)
+        self.assertEqual(self.h.messages, [self.next, *self.h.messages[-2:]])
+        tail = self.h.messages[1:]
+        await self.h.prepare(self.next, lambda _: asyncio.sleep(0, result="summary"), self.log)
+        self.add(12000)
+        await self.h.prepare(self.next, None, self.log)
+        self.assertEqual(self.h.messages[:2], tail)
+
     async def test_background_keeps_tail_and_later_commits(self):
         ready = asyncio.Event()
         frozen = []
