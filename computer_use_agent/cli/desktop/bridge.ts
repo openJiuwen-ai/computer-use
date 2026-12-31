@@ -313,7 +313,8 @@ export class Bridge {
       case "test_model":
       case "default_model":
       case "delete_model": {
-        const management = action === "test_model" || action === "default_model" || action === "delete_model";
+        const saveProfile = this.asyncAgent && action === "save_model" && msg.protocol === "realtime";
+        const management = saveProfile || action === "test_model" || action === "default_model" || action === "delete_model";
         const type = management ? "model_result" : action === "new_session" ? "session" : "mode";
         if (this.busy || this.capture || this.recordings.size || this.switching || typeof request !== "string") {
           this.ports.view({ type, request, success: false, text: "请等待任务结束并关麦。" });
@@ -613,10 +614,10 @@ export class Bridge {
       }
     }
     if (msg.generation !== this.generation) return;
-    if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id))
+    if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id) || msg.type === "config") {
       this.asyncAgent = msg.asyncAgent === true;
-    if (this.asyncAgent && (msg.type === "mode" && msg.success || msg.type === "status" && !msg.id))
-      this.background = msg.executionMode === "background";
+      this.background = this.asyncAgent && msg.executionMode === "background";
+    }
     if (msg.type === "status" && !msg.id && msg.configured === false) {
       // The user may have submitted while the host was still constructing its first client.
       if (this.capture || this.recordings.size) this.mute();

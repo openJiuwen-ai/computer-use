@@ -154,6 +154,120 @@ def test_desktop_probe_uses_the_same_authentication_as_the_desktop_session(monke
     assert request.headers.get("authorization") == (f"Bearer {expected}" if expected else None)
 
 
+@pytest.mark.parametrize("first_run", [False, True])
+def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypatch, first_run):
+    from computer_use_agent.cli import model_probe
+
+    store = AsyncModels()
+    selected = "" if first_run else store.save(connection())
+    active = SimpleNamespace(busy=False, scope_hint="后台操作", conversation="existing")
+    opened, sent = [], []
+    probe = AsyncMock(return_value="连接成功，实时服务已确认会话配置。")
+    monkeypatch.setattr(model_probe, "_realtime", probe)
+
+    @asynccontextmanager
+    async def ordinary(*args, **kwargs):
+        opened.append(active)
+        yield active
+
+    monkeypatch.setattr(live, "_ordinary", ordinary)
+    fields = dict(protocol="realtime", provider="openai", baseUrl="", model="gpt-realtime", apiKey="voice-secret")
+
+    def command(**event):
+        return json.dumps(event).encode() + b"\n"
+
+    async def lines():
+        yield command(**fields, action="test_model", request="test")
+        assert sent[-1]["success"] and probe.await_args.args[0]["api_key"] == "voice-secret"
+        yield command(**fields, action="save_model", request="save")
+        result = sent[-1]
+        assert result["type"] == "model_result" and result["success"] and result["modelId"] == selected
+        assert [item["id"] for item in result["models"][:-1]] == ([selected] if selected else [])
+        profile = result["models"][-1]
+        assert profile["editable"] and profile["hasKey"] and profile["baseUrl"] == "wss://api.openai.com/v1/realtime"
+        key = profile["id"]
+        yield command(**dict(fields, apiKey=""), action="save_model", request="edit", modelId=key, label="语音")
+        assert sent[-1]["success"] and sent[-1]["models"][-1]["label"] == "语音"
+        yield command(action="switch_model", request="switch", modelId=key)
+        switched = sent[-1]
+        assert switched["success"] and switched["mode"] == "realtime" and switched["modelId"] == key
+        assert switched["executionMode"] == "background" and not switched["globalInput"]
+        yield command(
+            action="switch_execution", request="front", executionMode="foreground", generation=switched["generation"]
+        )
+        assert not sent[-1]["success"] and sent[-1]["executionMode"] == "background"
+        yield command(
+            **dict(fields, apiKey="", model="updated"),
+            action="save_model",
+            request="active",
+            modelId=key,
+            generation=switched["generation"],
+        )
+        assert sent[-1]["type"] == "mode" and sent[-1]["success"] and sent[-1]["modelId"] == key
+        if selected:
+            yield command(action="switch_model", request="back", modelId=selected, generation=sent[-1]["generation"])
+            assert sent[-1]["success"] and sent[-1]["mode"] == "normal" and sent[-1]["executionMode"] == "background"
+        assert "voice-secret" not in str(sent)
+
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+    assert opened == ([] if first_run else [active, active])
+    restored = AsyncModels()
+    profile = restored.panel(selected)["models"][-1]
+    assert profile["model"] == "updated"
+    full = ModelCatalog.parse(config.read())
+    assert full.realtime(profile["id"])["api_key"] == "voice-secret"
+    assert "voice-secret" not in config.config_path().read_text(encoding="utf-8")
+    if first_run:
+        assert restored.catalog.default == profile["id"]
+        launch = AsyncMock(return_value=None)
+        monkeypatch.setattr(live, "launch", launch)
+        assert live.main([]) == 0
+        assert launch.await_args.args[0].async_agent
+    else:
+        assert restored.catalog.default == full.default == selected
+        assert restored.catalog.ordinary(selected)["api_key"] == "secret"
+        with pytest.raises(SelectionError):
+            restored.save(dict(fields, modelId=selected))
+
+
+def test_realtime_profiles_can_be_managed_before_first_selection():
+    store = AsyncModels()
+    voice = dict(protocol="realtime", provider="openai", baseUrl="", model="voice", apiKey="rt-key")
+    first = store.save(voice)
+    second = store.save(dict(voice, model="voice-2"))
+    store.delete(first, "")
+    assert AsyncModels().catalog.default == second
+
+
+def test_foreground_can_configure_but_cannot_select_realtime():
+    store = AsyncModels()
+    sent = []
+
+    async def lines():
+        yield b'{"action":"switch_execution","request":"front","executionMode":"foreground"}\n'
+        assert sent[-1]["success"]
+        yield (
+            json.dumps(
+                dict(
+                    action="save_model",
+                    request="profile",
+                    protocol="realtime",
+                    provider="openai",
+                    model="voice",
+                    baseUrl="",
+                    apiKey="rt-key",
+                )
+            ).encode()
+            + b"\n"
+        )
+        assert sent[-1]["executionMode"] == "foreground"
+        (profile,) = sent[-1]["models"]
+        yield json.dumps(dict(action="switch_model", request="rt", modelId=profile["id"])).encode() + b"\n"
+        assert not sent[-1]["success"] and "后台" in sent[-1]["text"]
+
+    asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+
+
 def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):
     agent = Mock(
         accepting=False, run=AsyncMock(return_value={"status": "reported", "answer": "完成"}), aclose=AsyncMock()
@@ -530,7 +644,7 @@ def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
 
 
 @pytest.mark.parametrize("default", ["responses", "voice"])
-def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
+def test_desktop_lists_realtime_and_keeps_full_protocol_default(default):
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     hidden = {
@@ -544,7 +658,7 @@ def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
     }
     path.write_text(json.dumps({"models": hidden, "default_model": default}))
     desktop = AsyncModels()
-    assert not desktop.panel("")["models"]
+    assert [item["id"] for item in desktop.panel("")["models"]] == ["voice"]
     first = desktop.save(connection(model="first", apiKey="first-key"))
     second = desktop.save(connection(model="second", apiKey="second-key"))
     desktop.set_default(second)
@@ -554,17 +668,19 @@ def test_desktop_changes_only_chat_and_keeps_full_protocol_default(default):
     assert all(document["models"][name] == item for name, item in hidden.items())
     assert config.load(model_id=second)["api_key"] == "second-key"
     desktop = AsyncModels()
-    assert desktop.catalog.default == second and set(desktop.catalog.entries) == {first, second}
-    assert {m["id"] for m in desktop.panel(second)["models"]} == {first, second}
-    for name in hidden:
-        with pytest.raises(SelectionError):
-            desktop.delete(name, second)
+    assert desktop.catalog.default == second
+    assert {m["id"] for m in desktop.panel(second)["models"]} == {first, second, "voice"}
+    with pytest.raises(SelectionError):
+        desktop.delete("responses", second)
     desktop.delete(second, first)
     assert AsyncModels().catalog.default == first
     full = ModelStore(path, ModelCatalog.parse(config.read(path)))
     assert full.catalog.default == default
     assert set(full.catalog.entries) == {first, *hidden}
     assert all(full.catalog.entries[name] == item for name, item in hidden.items())
+    desktop.delete("voice", first)
+    assert "voice" not in config.read()["models"]
+    assert AsyncModels().catalog.default == first
 
 
 def test_imports_existing_desktop_presets_and_custom_urls(monkeypatch):

@@ -386,9 +386,96 @@ test("only the chat-only desktop host constrains the editor protocol", () => {
     modelAction("addModel");
     assert.equal(protocol.disabled, chatOnly);
     assert.equal(protocol.value, chatOnly ? "chat_completions" : "auto");
-    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, true]);
+    assert.deepEqual(protocol.options.map(option => option.hidden), [false, chatOnly, chatOnly]);
     assert.match(element("modelHint").textContent, /全局键鼠.*截图.*无障碍/);
   }
+});
+
+test("desktop can configure realtime in foreground while its dropdown entry stays disabled", () => {
+  const element = modelControls(), sent = [];
+  const p = panel(false, true, true, {
+    element, document: { getElementById: element, querySelectorAll: () => [] }, fitWindow() {},
+    crypto: require("node:crypto"),
+    window: { clearTimeout, setTimeout, panel: {windows: true, send: frame => sent.push(frame)} },
+  });
+  const chat = {id:"chat", model:"普通", mode:"normal", editable:true, protocol:"responses"};
+  p.configure({asyncAgent:true, executionMode:"foreground", manageModels:true, models:[chat], modelId:"chat", defaultModel:"chat"});
+  p.bindModelForm();
+  p.modelAction("addModel");
+  const protocol = element("protocol"), provider = element("provider");
+  protocol.value = "realtime";
+  provider.value = "openai";
+  protocol.change({target:protocol});
+  assert.equal(element("baseUrl").value, "wss://api.openai.com/v1/realtime");
+  assert.equal(element("saveModel").textContent, "保存配置");
+  provider.value = "dashscope";
+  provider.change({target:provider});
+  assert.equal(protocol.value, "realtime");
+  assert.equal(element("workspaceFields").hidden, false);
+  element("workspaceId").value = "team";
+  element("modelForm").input({target:element("workspaceId")});
+  element("apiKey").value = "private";
+  p.modelAction("saveModel");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].baseUrl, "wss://team.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime");
+  const voice = {id:"rt", model:"live", protocol:"realtime", mode:"realtime", provider:"dashscope", editable:true};
+  p.modelResult({request:sent[0].request, success:true, models:[chat, voice]});
+  assert.equal(element("apiKey").value, "");
+  assert.equal(p.settings.current.id, "chat");
+  assert.match(p.modelListView(), /live.*Realtime.*edit-1/s);
+  assert.doesNotMatch(p.modelListView(), /default-1/);
+  assert.match(p.modelListView(), /delete-1/);
+  p.ui.menu = "model";
+  assert.match(p.popup(), /data-act="model-1"[^>]*disabled.*live.*仅后台/s);
+  p.modelAction("edit-1");
+  assert.equal(element("modelName").value, "live");
+  assert.equal(protocol.value, "realtime");
+  assert.equal(sent.length, 1);
+  assert.equal(p.settings.current.id, "chat");
+});
+
+test("saving the first realtime configuration opens the model picker without activating it", () => {
+  const element = modelControls(), sent = [];
+  const p = panel(false, true, true, {
+    element, crypto: require("node:crypto"), fitWindow() {},
+    window: { clearTimeout, setTimeout, panel: { send: frame => sent.push(frame) } },
+    document: {getElementById:element, querySelectorAll:() => []},
+  });
+  p.configure({asyncAgent:true, manageModels:true, configured:false, modelId:"", models:[]});
+  p.bindModelForm();
+  p.modelAction("addModel");
+  const protocol = element("protocol");
+  protocol.value = "realtime";
+  element("provider").value = "openai";
+  protocol.change({target:protocol});
+  element("apiKey").value = "secret";
+  p.modelAction("saveModel");
+  const voice = {id:"rt", model:"live", protocol:"realtime", mode:"realtime", editable:true};
+  p.modelResult({request:sent[0].request, success:true, models:[voice]});
+  assert.equal(p.ui.menu, "model");
+  assert.match(p.footer(), /选择模型/);
+  assert.match(p.popup(), /model-0.*live.*Realtime/s);
+  assert.equal(p.settings.current.id, "");
+  assert.equal(element("apiKey").value, "");
+  assert.equal(sent.length, 1);
+});
+
+test("existing realtime profiles appear in the desktop dropdown on startup", () => {
+  const {configure, ui, popup} = panel(false, true, true);
+  configure({asyncAgent:true, manageModels:true, modelId:"main", models:[{id:"main", model:"通用"},
+    {id:"voice", protocol:"realtime", model:"已保存语音", editable:true}]});
+  ui.menu = "model";
+  assert.match(popup(), /model-0.*通用.*model-1.*已保存语音.*Realtime/s);
+  assert.doesNotMatch(popup(), /data-act="model-1"[^>]*disabled/);
+});
+
+test("an active realtime model keeps foreground unavailable until a normal model is chosen", () => {
+  const {configure, ui, popup} = panel(false, true, true);
+  configure({asyncAgent:true, manageModels:true, modelId:"voice",
+    models:[{id:"voice", mode:"realtime", protocol:"realtime", model:"live"}]});
+  ui.menu = "execution";
+  assert.match(popup(), /data-act="run-foreground"[^>]*disabled/);
+  assert.match(popup(), /请先选择普通模型/);
 });
 
 test("model management keeps active, default and editable choices independent", () => {

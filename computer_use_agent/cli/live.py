@@ -387,7 +387,7 @@ async def _switch(key, active, open_model, write, *, store=None, edit=None):
         return (key, ready, generation, stack.pop_all()), ""
 
 
-async def _model_action(store, event, selected, active, send):
+async def _model_action(store, event, selected, active, send, *, execution="background"):
     """Probing and catalogue edits leave the current generation and its conversation intact."""
     action, key = event["action"], event.get("modelId")
     result = {"type": "model_result", "request": event.get("request")}
@@ -399,14 +399,17 @@ async def _model_action(store, event, selected, active, send):
 
             text = await test_connection(await asyncio.to_thread(store.preview, event), desktop=store.desktop)
         else:
-            if action == "delete_model":
+            if action == "save_model":
+                await asyncio.to_thread(store.save, event)
+                text = "已保存实时模型，可在后台模式下选择。"
+            elif action == "delete_model":
                 await asyncio.to_thread(store.delete, key, selected)
                 text = "已删除模型。"
             else:
                 await asyncio.to_thread(store.set_default, key)
                 text = "已设为默认模型，下次启动时生效。"
             result.update(store.panel(selected))
-            if store.desktop and active and getattr(active, "execution_mode", None) != "background":
+            if store.desktop and execution == "foreground":
                 result.update(executionMode="foreground", globalInput=True)
     except SelectionError as error:
         send(dict(result, success=False, text=str(error)))
@@ -511,6 +514,8 @@ async def serve(
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
 
+        if desktop and execution == "foreground":
+            raise SelectionError("实时模型仅支持后台操作。")
         if draft is None and key == selected and active is not None:
             # The previous turn has closed its socket. Keep the validated endpoint, never its media or callbacks.
             bridge = Stream(send, profile=active.profile)
@@ -625,7 +630,7 @@ async def serve(
                 continue
             if desktop and action == "frontend_event":
                 data = event.get("data")
-                if not active or not isinstance(event.get("kind"), str):
+                if mode == "realtime" or not active or not isinstance(event.get("kind"), str):
                     continue
                 if isinstance(data, dict) and not {"kind", "self"} & data.keys():
                     active.frontend_event(event)
@@ -635,6 +640,8 @@ async def serve(
                 reason = ""
                 if not isinstance(event.get("request"), str) or target not in ("background", "foreground"):
                     reason = "请选择前台或后台操作。"
+                elif mode == "realtime" and target == "foreground":
+                    reason = "切换前台操作前，请先选择普通模型。"
                 elif not configured:
                     # Remember the user's choice before the first connection is saved.
                     execution = target
@@ -671,18 +678,24 @@ async def serve(
                     continue
                 if logs_task and not logs_task.done():
                     send({"type": "log_result", "op": op, "success": False, "text": "日志处理中，请稍后重试。"})
-                elif active:
+                elif active and mode == "normal":
                     logs_task = asyncio.create_task(active.activity_logs(op))
                 else:
                     from .async_session import manage_logs
 
                     logs_task = asyncio.create_task(manage_logs(send, op))
                 continue
-            if action in ("export_diagnostics", "open_diagnostics") and active and fields.get("asyncAgent"):
+            if desktop and mode == "normal" and active and action in ("export_diagnostics", "open_diagnostics"):
                 await active.diagnostic_action(action)
                 continue
-            if store and action in ("test_model", "delete_model", "default_model"):
-                await _model_action(store, event, selected, active, send)
+            save_profile = (
+                desktop
+                and action == "save_model"
+                and event.get("protocol") == "realtime"
+                and (not selected or event.get("modelId") != selected)
+            )
+            if store and (save_profile or action in ("test_model", "delete_model", "default_model")):
+                await _model_action(store, event, selected, active, send, execution=execution)
                 if catalog is not store.catalog:
                     catalog = store.catalog
                     modes = {key: catalog.mode(key) for key in catalog.entries}
@@ -804,7 +817,10 @@ async def launch(args, settings):
         from .async_session import AsyncModels
 
         models = AsyncModels()
-        async with _panel_channel(**_panel_options(models, async_agent=True, **extra)) as (reader, write):
+        options = _panel_options(models, async_agent=True, **extra)
+        if models.catalog and models.catalog.mode(models.catalog.default) == "realtime":
+            options["realtime"] = True
+        async with _panel_channel(**options) as (reader, write):
             await serve(reader, write, store=models, normal=models.open, **extra)
         return None
 
@@ -960,12 +976,7 @@ def main(argv=None):
             entry = args.catalog.entries[args.model_id]
             client = entry.get("model_client_config")
             base = entry.get("api_base") or (client.get("api_base") if isinstance(client, dict) else None)
-            args.async_agent = (
-                args.catalog.protocol(args.model_id) != "realtime"
-                and isinstance(base, str)
-                and bool(base.strip())
-                and cli_config.desktop_by_default()
-            )
+            args.async_agent = isinstance(base, str) and bool(base.strip()) and cli_config.desktop_by_default()
         separate = args.realtime_config or os.getenv("JIUWEN_CUA_REALTIME_CONFIG")
         standalone_realtime = args.realtime and separate and not args.catalog
         if standalone_realtime and not args.voice:

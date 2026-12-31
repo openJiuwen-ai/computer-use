@@ -2,11 +2,11 @@
 
 传统 Agent 悬浮窗、`computer-use-agent` 和 `computer-use-realtime` 共用 `~/.computer-use/agent/config.yaml` 顶层的 `models`。系统按所选模型的 `protocol` 决定语音和画面的发送方式。
 
-[独立桌面助手](../computer_use_agent/async_agent/README.md#桌面助手)和完整模式共用 Chat Completions 模型及其密钥引用，桌面操作权限各自生效。Responses 和 Realtime 仅在完整模式中显示。完整模式默认使用这两种协议之一时，桌面助手会选用可用的 Chat Completions 模型，保留原默认项。缺少可用的 Chat Completions 模型时，桌面助手会提示配置，其他模型继续保留。
+[独立桌面助手](../computer_use_agent/async_agent/README.md#桌面助手)和传统面板共用模型及其密钥引用，桌面操作权限各自生效。在桌面助手中，点击底栏模型名，选择「添加模型 → Realtime」，填写连接信息后点击「保存配置」。实时模型在后台模式下可选，前台模式下置灰并标注「仅后台」。切换到前台前，请先选择普通模型。
 
 ## 在悬浮窗中配置模型
 
-安装完整的 `live` 依赖后，运行 `uv run --no-sync openjiuwen-cua --legacy`。尚未配置模型时，悬浮窗会打开「配置首个模型」。已有模型时，空闲且关麦后在正式版打开「更多操作 → 模型」，或在开发版点击模型名，选择「添加模型」。
+使用传统面板时，安装完整的 `live` 依赖后运行 `uv run --no-sync openjiuwen-cua --legacy`。尚未配置模型时，悬浮窗会打开「配置首个模型」。已有模型时，空闲且关麦后在正式版打开「更多操作 → 模型」，或在开发版点击模型名，选择「添加模型」。
 
 1. 选择服务商和协议，填写服务地址（Base URL）、模型名和所需的 API Key。别名选填。普通模式使用 Chat Completions 或 Responses，实时模式使用 Realtime，可选 OpenAI 或百炼。
 2. 可点「测试连接」。普通模式用生成的纯色图片和文字检查流式回复。实时模式建立 WebSocket 连接，等待服务确认会话配置。测试不采集桌面或麦克风，也不保存设置，可能产生服务费用。

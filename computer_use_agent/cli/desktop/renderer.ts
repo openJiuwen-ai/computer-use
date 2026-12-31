@@ -255,6 +255,7 @@ function selectModel(model?: ModelChoice) {
     return;
   }
   if (model && model.id === settings.current.id) return;
+  if (model && backgroundOnly(model) && settings.execution === "foreground") return;
   const request = crypto.randomUUID();
   settings.switching = request;
   if (!model) bridge.send({ action: "new_session", request });

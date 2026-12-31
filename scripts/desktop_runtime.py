@@ -66,7 +66,15 @@ def check_imports(site):
     eager = {"openjiuwen", "mcp"}.intersection(sys.modules)
     if eager:
         raise RuntimeError(f"Desktop startup imported background dependencies too early: {sorted(eager)}")
-    for name in ("numpy", "sherpa_onnx", "onnxruntime", "httpx", "webrtcvad"):
+    for name in (
+        "numpy",
+        "sherpa_onnx",
+        "onnxruntime",
+        "httpx",
+        "webrtcvad",
+        "websockets.asyncio.client",
+        "python_socks.async_.asyncio",
+    ):
         importlib.import_module(name)
     if sys.platform == "win32":
         from computer_use.paths import installed_backend_unavailable_reason

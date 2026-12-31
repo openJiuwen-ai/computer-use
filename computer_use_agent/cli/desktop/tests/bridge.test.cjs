@@ -3,6 +3,35 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { Bridge } = require("../dist/bridge.js");
 
+test("a desktop realtime save is a catalog update even when admission fails", () => {
+  const view = [], host = [], native = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native: m => native.push(m), releaseFocus() {},
+  }, false);
+  bridge.host({type:"status", asyncAgent:true, configured:true});
+  const save = {action:"save_model", protocol:"realtime", request:"a", provider:"openai", model:"voice"};
+  bridge.command(save);
+  assert.equal(host.at(-1).action, "save_model");
+  bridge.command({...save, request:"b"});
+  assert.equal(view.at(-1).type, "model_result");
+  bridge.host({type:"model_result", request:"a", success:true});
+  bridge.command({action:"submit", text:"继续"});
+  assert.equal(host.at(-1).type, "text");
+  assert.equal(native.length, 0);
+});
+
+test("realtime-only startup keeps the desktop bridge in background mode", async () => {
+  const host = [];
+  const bridge = new Bridge({
+    host: m => host.push(m), view() {}, native() {}, foreground: async () => ({}),
+    releaseFocus() { assert.fail("background mode should keep focus"); },
+  }, false, true);
+  bridge.host({type:"config", asyncAgent:true, configured:true, executionMode:"background"});
+  bridge.command({action:"submit", text:"继续"});
+  await Promise.resolve();
+  assert.equal(host.at(-1).action, "start");
+});
+
 test("a failed model startup releases early input and allows repair", () => {
   const host = [], view = [];
   const bridge = new Bridge({
