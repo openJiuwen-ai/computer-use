@@ -192,3 +192,25 @@ def test_foreground_app_read_without_a_primary_only_uses_a_document(monkeypatch,
     assert calls == ([(TARGET, 3000)] if has_documents else [])
     assert port.prepare_observation.await_count == int(has_documents)
     assert ui._instance.anchor is None
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+@pytest.mark.parametrize(("view", "window"), [("tree", False), ("both", True), ("image", True)])
+def test_passive_foreground_sample_preserves_attached_editor(monkeypatch, platform, view, window):
+    pipeline, ui, port, resolve, calls, directory = setup(monkeypatch)
+    pipeline.controller.input_mode = "foreground"
+    pipeline.controller.transport.platform = directory["platform"] = platform
+    directory["focusedWindow"] = None
+    directory["surfaces"].append({"window": "editor", "parent": "root", "surface": "field"})
+    monkeypatch.setattr(MODULE + ".connected_platform", AsyncMock(return_value=platform))
+    asyncio.run(pipeline.run(ui, view, True, None, explicit_read=True, explicit_window=window, allow_foreground=False))
+    port.prepare_observation.assert_not_awaited()
+    assert not calls and resolve.await_count == 1
+    assert resolve.await_args.kwargs["allow_startup"] is False
+    assert pipeline.collect_resolved.call_args.args[4] is directory
+    assert pipeline.collect_resolved.call_args.kwargs["explicit_read"] is True
+    assert pipeline.collect_resolved.call_args.kwargs["explicit_window"] is window
+
+    # Opening a target still has permission to bring it forward.
+    asyncio.run(pipeline.run(ui, view, True, None, explicit_read=True, explicit_window=window))
+    port.prepare_observation.assert_awaited_once()

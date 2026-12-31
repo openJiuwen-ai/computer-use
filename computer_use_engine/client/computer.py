@@ -254,7 +254,7 @@ class Computer:
                 nonempty(title, "title")
             except ValueError as error:
                 raise local_failure(str(error)) from error
-        if type(timeout_ms) is not int or timeout_ms < 0 or timeout_ms > 10000:
+        if not is_exact_type(timeout_ms, int) or not 0 <= timeout_ms <= 10000:
             raise local_failure("timeout_ms must be an integer from 0 to 10000")
 
         async def poll():
@@ -828,12 +828,13 @@ class App:
     @_on_bound_app
     @displayed_read
     @synchronous
-    async def read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
+    async def read(self, *, view="tree", full=False, menu_path=None, allow_foreground=None, window=None,
                    visual="never"):
         """Display and return the app or window observation, with optional visual references.
 
-        In foreground mode, macOS and Windows prepare the target window before collection.
-        The per-read allow_foreground option applies only to Windows in default mode.
+        In foreground mode, macOS and Windows prepare the target by default.
+        Pass allow_foreground=False to sample the live interface without launching
+        the app or raising a window. In default mode only Windows can opt in with True.
         ``view="tree"`` returns accessibility text only and ignores ``visual``:
         OCR is never requested. OCR applies only to ``view="image"`` or
         ``view="both"``: ``visual="never"`` keeps the image without OCR;
@@ -849,13 +850,13 @@ class App:
             view=view, full=full, menu_path=menu_path, allow_foreground=allow_foreground, window=window, visual=visual,
         )
 
-    async def _read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
+    async def _read(self, *, view="tree", full=False, menu_path=None, allow_foreground=None, window=None,
                     visual="never"):
         """Share the original read path with composed SDK operations."""
         _window(window)
         parameters.view(view, full, menu_path)
-        if allow_foreground is not True and allow_foreground is not False:
-            raise local_failure("allow_foreground must be a boolean")
+        if allow_foreground is not None and not is_exact_type(allow_foreground, bool):
+            raise local_failure("allow_foreground must be a boolean or None")
         if visual not in ("auto", "always", "never"):
             raise local_failure("visual must be auto, always, or never")
         if self._window_title is not None and menu_path is not None:

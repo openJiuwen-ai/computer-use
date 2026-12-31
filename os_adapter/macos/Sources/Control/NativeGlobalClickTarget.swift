@@ -130,9 +130,27 @@ import ApplicationServices
         return AXAccess.elements(root, kAXWindowsAttribute, limit: 256)?.first { BackgroundEvents.nativeWindowID($0) == id }
     }
 
-    private func windowExposure() -> Exposure {
+    // A transient editor may itself be the native window. Keep the exact
+    // retained identity, even if a different editor has the same window ID.
+    func matchesEditor(_ editor: AXUIElement, role: String?, id: CGWindowID?) -> Bool {
+        guard let window, let element, let windowElement,
+              role == kAXTextFieldRole || role == kAXTextAreaRole else { return false }
+        return id == window && CFEqual(element, windowElement) && CFEqual(editor, element)
+    }
+
+    private func windowExposure(allowEditor: Bool = true) -> Exposure {
         guard let window else { return .target }
-        guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else { return .unresolved }
+        guard let focused = NativeForegroundWindow.focused(application.processIdentifier) else {
+            guard allowEditor, element != nil,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier
+            else { return .unresolved }
+            let root = AXUIElementCreateApplication(application.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, 0.05)
+            guard let editor = AXAccess.element(root, kAXFocusedUIElementAttribute) else { return .unresolved }
+            let role = AXAccess.read(editor, kAXRoleAttribute).value as? String
+            let id = BackgroundEvents.nativeWindowID(editor)
+            return matchesEditor(editor, role: role, id: id) ? .target : .unresolved
+        }
         if let windowElement, CFEqual(windowElement, focused.element) { return .target }
         return Exposure(window: window, hit: focused.id)
     }
@@ -297,7 +315,7 @@ import ApplicationServices
     }
 
     private func covered(_ target: AXUIElement) throws -> Bool {
-        guard window != nil, windowExposure() == .target else { return false }
+        guard window != nil, windowExposure(allowEditor: false) == .target else { return false }
         let center = try point()
         var path = [AXUIElement]()
         let chosen = Self.pointerLocation(center: center, frame: { AXAccess.frame(target) }) { at in

@@ -288,7 +288,7 @@ class AgentInterfacePipeline:
         view: str,
         full: bool,
         menu_path: Sequence[str] | None,
-        allow_foreground: bool = False,
+        allow_foreground: bool | None = None,
         *,
         related=None,
         on_related=None,

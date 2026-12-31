@@ -75,7 +75,7 @@ def evidence(current, previous, receipts):
                 continue
             cmd = r.get("command", {})
             ref = cmd.get("ref")
-            if cmd.get("op") in ("click", "double") and isinstance(ref, dict) and "pixel" in ref:
+            if cmd.get("op") in ("click", "double", "right_click") and isinstance(ref, dict) and "pixel" in ref:
                 x, y = ref["pixel"]
                 if not (x1 <= x <= x2 and y1 <= y <= y2):
                     outside.append([x, y])

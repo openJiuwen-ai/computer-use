@@ -29,7 +29,9 @@ _MISSING = re.compile(r"^Tree: (?:unavailable|not requested)\b", re.MULTILINE)
 _SURFACE_AX = re.compile(r"^AX: (collected|included in host tree|unavailable)\b", re.MULTILINE)
 _IMAGE_FALLBACK_CODES = {"observation_unavailable", "observation_incomplete", "stale_target"}
 _POINTER_FIRST = {"button", "link", "static_text"}
-_ACTIVATE = _POINTER_FIRST | {"menu_button", "popup_button", "combo_box", "combobox", "list_item", "option"}
+_ACTIVATE = _POINTER_FIRST | {
+    "menu_button", "menu_item", "popup_button", "combo_box", "combobox", "list_item", "option",
+}
 
 
 class _MissingTree(ValueError):
@@ -472,7 +474,7 @@ class Desktop:
             app, ref = self._foreground()
             scope = {"window": ref} if ref is not None else {}
             with tree_cache.desktop_observation(self._desktop_epoch, on_sample) as observation:
-                capture = app.read(view="tree", full=self._full, visual="never", **scope)
+                capture = app.read(view="tree", full=self._full, visual="never", allow_foreground=False, **scope)
             self._verified = observation is not None and observation.verified
             if _missing_tree(capture.text):
                 if self._image_fallback and capture.text.strip():
@@ -513,7 +515,12 @@ class Desktop:
         with self._lock, display_read_results(lambda _: None):
             ref = self._scope.window_ref
             app = self.ax.app(self._scope.app_id)
-            capture = app.read(window=ref, view="image" if pixels_only else "both", full=self._full, visual="never")
+            # A popup can own focus between samples. Only selection and
+            # focus_window should raise its parent during observation.
+            capture = app.read(
+                window=ref, view="image" if pixels_only else "both", full=self._full,
+                visual="never", allow_foreground=False,
+            )
             if not capture.screenshot:
                 raise ValueError("Missing selected-window screenshot")
             anchor = app.point((0, 0), window=ref)

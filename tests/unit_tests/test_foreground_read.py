@@ -60,6 +60,7 @@ def test_foreground_uia_tree_keeps_bindings_and_state_without_full_provider_enri
     with queries.foreground_tree():
         fields, options = profile()
         assert options == {"visible_only": True, "strict_window": True, "focused_fields": ["Text.CaretRange"]}
+        assert {"RangeValue.Value", "RangeValue.Minimum", "RangeValue.Maximum"} <= set(fields)
         assert {
             "ControlType", "Name", "AutomationId", "Value.Value", "BoundingRectangle", "IsOffscreen",
             "SelectionItem.IsSelected", "Toggle.ToggleState", "ExpandCollapse.ExpandCollapseState",
@@ -95,6 +96,7 @@ def test_foreground_tree_preserves_text_state_geometry_and_scope():
     with queries.foreground_tree():
         fields, options = profile()
         assert options == {"focused_element": True, "visible_only": True, "action_detail": "none"}
+        assert {"AXMinValue", "AXMaxValue"} <= set(fields)
         assert {"AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXPlaceholderValue",
                 "AXURL", "AXEnabled", "AXSelected", "AXExpanded", "AXFocused", "AXPosition", "AXSize"} <= set(fields)
         assert not any("Writable" in name for name in fields)

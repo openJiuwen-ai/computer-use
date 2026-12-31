@@ -15,6 +15,7 @@ from computer_use_agent.async_agent.commands import read_action
 from computer_use_agent.async_agent.common import PROVIDERS
 from computer_use_agent.async_agent.device import Device
 from computer_use_agent.async_agent.journal import Journal
+from computer_use_agent.async_agent.react import has_menu
 from computer_use_agent.async_agent.replies import AnswerPreview, history_content, output_lines
 from computer_use_agent.async_agent.stability import HISTORY, LIMIT, QUIET, SIZE, TRANSITION, UNCHANGED, Stability
 from computer_use_agent.async_agent.targets import bounds, scroll_step
@@ -36,6 +37,33 @@ def dsml(op, arg, value):
 
 
 class TestReplies(unittest.TestCase):
+    def test_repeated_direction_keys_have_one_receipt_per_stroke(self):
+        raw = "fact move\nkey down+down\nkey Shift+Right+Right+Right\nkey tab\nEND"
+        expanded = ["fact move", "key down", "key down", *(["key Shift+Right"] * 3), "key tab"]
+        self.assertEqual(output_lines(raw), expanded)
+        projected = history_content(raw, expanded, CFG)
+        self.assertEqual(projected, "\n".join([*expanded, "END"]))
+        self.assertEqual(output_lines(projected), expanded)
+        self.assertEqual(output_lines("key 右\nkey 下\ntype 右"), ["key right", "key down", "type 右"])
+        self.assertEqual(output_lines("done sample\nkey 左"), ["done sample", "key 左"])
+        for line in ('type "key up+up"', "key ctrl+down+down", "key down+up", "key enter+enter", "key shift+tab"):
+            self.assertEqual(output_lines(line), [line])
+        self.assertEqual(output_lines("done 两行\nkey up+up"), ["done 两行", "key up+up"])
+        self.assertEqual(output_lines("key Page+Down\nkey page up"), ["key pagedown", "key pageup"])
+        self.assertEqual(output_lines('type "key Page+Down"'), ['type "key Page+Down"'])
+
+    def test_explicit_buttons_must_preserve_the_button_and_target(self):
+        self.assertEqual(read_action("click_xy 620 501 button=right", CFG),
+                         {"op": "right_click", "ref": {"pixel": [620, 501]}})
+        for line in ("click 2 button=other", "click 2 button=right left", "right_click 2 button=left",
+                     "click 2 3 button=right", "click 2 BUTTON=other", "click 2 button = other",
+                     "click_xy 4 2 button=right left", "click_xy 4 2 button=bogus", "right_click_xy 4 2 left"):
+            with self.assertRaises(ValueError, msg=line):
+                read_action(line, CFG)
+        self.assertEqual(read_action('click "2 button=right"', CFG), {"op": "click", "ref": "2 button=right"})
+        self.assertEqual(output_lines("click_xy 4 2 button=right END"), ["click_xy 4 2 button=right"])
+        self.assertEqual(output_lines("click 2 button=right END"), ["click 2 button=right"])
+
     def test_answer_preview_only_streams_the_public_reply(self):
         for message, expected in (
             ("done Hello\n世界\nEND\nextra", "Hello\n世界"),
@@ -118,6 +146,14 @@ class TestReplies(unittest.TestCase):
         self.assertEqual(read_action(output_lines(raw)[1], CFG)["text"], value)
         tag = dsml("click", "ref", "85")
         self.assertEqual(read_action(output_lines(tag)[0], CFG)["ref"], "85")
+        call = dsml("click_xy", "x", "7").replace(
+            "</｜｜DSML｜｜ invoke>",
+            '<｜｜DSML｜｜ parameter name="y">8</｜｜DSML｜｜ parameter>'
+            '<｜｜DSML｜｜ parameter name="button">right</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>',
+        )
+        self.assertEqual(output_lines(call), ["right_click_xy 7 8"])
+        with self.assertRaises(ValueError):
+            read_action(output_lines(call.replace("right", "other"))[0], CFG)
         for bad in (text[:-3], tag + "\n" + tag, tag + "\nclick 2"):
             self.assertTrue(output_lines(bad)[0].startswith("<"))
 
@@ -174,6 +210,15 @@ def screen():
 
 
 class Timer(unittest.TestCase):
+    def test_collapsing_menu_remains_a_menu_until_the_window_closes(self):
+        def frame(tree):
+            return SimpleNamespace(state=lambda: {"tree": tree})
+
+        for ref in ("W1", "window=2"):
+            self.assertTrue(has_menu(frame(f'Menu for {ref}: "" (modal unknown, parent=2, not expanded)')))
+        self.assertTrue(has_menu(frame("4 button\n\t23 menu item")))
+        self.assertFalse(has_menu(frame("2 text area Value: Menu for W1: example")))
+
     def test_scroll_requires_a_quiet_confirmed_frame(self):
         s = Stability(0, local=True)
         s.image(screen(), -1, -1)
@@ -213,21 +258,21 @@ class Timer(unittest.TestCase):
         s = Stability(0)
         frame = screen()
         s.image(frame, -1, -1)
-        s.image(frame, 1100, 1100)
-        self.assertIsNone(s.result(1100))
+        s.image(frame, 600, 600)
+        self.assertIsNone(s.result(600))
         frame.paste("white", (20, 20, 160, 160))
-        s.image(frame, 1200, 1200)
-        for confirmed in (1190, 1200):
-            s.image(frame, confirmed, 1600)
-            self.assertIsNone(s.result(1600))
+        s.image(frame, 700, 700)
+        for confirmed in (690, 700):
+            s.image(frame, confirmed, 890)
+            self.assertIsNone(s.result(890))
         self.assertEqual(s.frames, 3)
-        s.image(frame, 1600, 1610)
-        self.assertEqual(s.result(1610), "settled")
+        s.image(frame, TRANSITION, TRANSITION)
+        self.assertEqual(s.result(TRANSITION), "settled")
 
     def test_video_without_and_with_a_new_stationary_region(self):
         s = Stability(0)
         s.image(screen(), -1, -1)
-        for n in range(1, 28):
+        for n in range(1, 24):
             frame = screen()
             if n % 2:
                 frame.paste("white", (4, 12, 180, 140))
@@ -236,10 +281,10 @@ class Timer(unittest.TestCase):
             s.image(frame, n * 40, n * 40)
             if n * 40 < TRANSITION:
                 self.assertIsNone(s.result(n * 40))
-        self.assertEqual(s.result(1080), "settled")
+        self.assertEqual(s.result(920), "settled")
         frame.paste("white", (200, 40, 260, 75))
-        s.image(frame, 1120, 1120)
-        self.assertIsNone(s.result(1130))
+        s.image(frame, 960, 960)
+        self.assertIsNone(s.result(970))
 
     def test_navigation_shell_can_pause_before_content_appears(self):
         s = Stability(0)
@@ -251,14 +296,13 @@ class Timer(unittest.TestCase):
         frame.paste("black", (10, 10, 90, 30))
         s.image(frame, TRANSITION - 10, TRANSITION - 10)
         self.assertIsNone(s.result(TRANSITION))
-        s.image(frame, TRANSITION + QUIET, TRANSITION + QUIET)
-        self.assertEqual(s.result(TRANSITION + QUIET), "settled")
+        self.assertEqual(s.result(LIMIT), "limit")
 
     def test_no_response_and_expired_confirmation(self):
         s = Stability(0)
         s.image(screen(), -1, -1)
-        s.image(screen(), UNCHANGED, UNCHANGED)
-        self.assertEqual(s.result(UNCHANGED), "unknown")
+        s.image(screen(), TRANSITION, TRANSITION)
+        self.assertEqual(s.result(TRANSITION), "unknown")
         s = Stability(0)
         s.image(screen(), -1, -1)
         s.image(Image.new("RGB", SIZE, "white"), 80, 80)
@@ -355,6 +399,25 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((error["request"], error["code"], error["effect"]), (line, "unknown_reference", "none"))
             self.assertEqual(tail["status"], "not sent")
         self.assertFalse(self.port.sent)
+
+    async def test_broad_native_change_returns_early_but_embedded_document_keeps_grace(self):
+        async def frames(port, timer, clock):
+            image = Image.new("RGB", SIZE, "white")
+            for ms in (25, 25 + QUIET, TRANSITION):
+                timer.image(image, timer.start + ms, timer.start + ms)
+                if timer.result(timer.start + ms):
+                    break
+
+        for role, duration in (("window", 25 + QUIET), ("web area", TRANSITION)):
+            self.port.tree = f"0 {role} Main\n2 button West"
+            await self.device.refresh()
+            before = len(self.port.frames)
+            with patch("computer_use_agent.async_agent.wait.monitor", frames):
+                await self.device.execute("fast", before, self.device.current, ["click 2", "wait"])
+            timer = [e for e in self.trace.log["events"] if e["kind"] == "stability"][-1]
+            self.assertAlmostEqual(timer["confirmed_ms"] - timer["anchor_ms"], duration)
+            self.assertEqual(timer["reads"], 0)
+            self.assertEqual(len(self.port.frames), before + 1)
 
     async def test_wait_only_samples_pixels_then_publishes_one_hybrid_frame(self):
         def latest():

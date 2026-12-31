@@ -71,10 +71,20 @@ def _structured(raw):
     return op + " " + (value if op == "key" else pack(value))
 
 
+def click_line(raw):
+    """Only an explicit right button on one complete target is equivalent to right_click."""
+    match = re.fullmatch(
+        r'(click[ \t]+(?:[0-9]+|"(?:[^"\\]|\\.)*")|click_xy[ \t]+[0-9]+[ \t]+[0-9]+)[ \t]+(?:button=)?right',
+        raw,
+    )
+    return "right_" + match[1] if match else raw
+
+
 def decode(raw, port):
     """Return a public command record and its equivalent SDK line before target binding."""
     if raw.startswith(("{", "[")):
         raw = _structured(raw)
+    raw = click_line(raw)
     wait = re.fullmatch(r"(?i:wait)(?:\s+(?:ms=)?([0-9]+))?", raw)
     if wait:
         return ({"op": "wait", "ms": int(wait[1])} if wait[1] else {"op": "wait", "until": "stable"}), raw

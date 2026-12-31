@@ -54,6 +54,25 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(new["messages"][:n], old["messages"])
         return [x.get("reasoning_effort") == "high" for x in main], main, reviews, screen.sent
 
+    async def test_right_click_in_both_modes_and_history(self):
+        async def review():
+            return stream("OK")
+
+        actions = ["click 2 button=right", "click_xy 40 10 button=right"]
+        efforts, main, _, sent = await self.play([*actions, "done ok"], review)
+        self.assertEqual(efforts, [True, False, False])
+        self.assertEqual(sent, ["right_click 2", "right_click_xy 40 10"])
+        for i, canonical in enumerate(sent):
+            messages = main[i + 1]["messages"]
+            self.assertEqual(messages[-2]["content"], canonical)
+            receipt = next(json.loads(p["text"].removeprefix("实际回执："))
+                           for p in messages[-1]["content"] if p.get("text", "").startswith("实际回执："))
+            self.assertEqual(receipt["request"], actions[i])
+            self.assertEqual(receipt["command"]["op"], "right_click")
+            for verb in ("right_click", "right_click_xy"):
+                self.assertIn(verb, messages[0]["content"])
+                self.assertIn(verb, str(messages[-1]))
+
     async def test_nonblocking_cleanup_and_fail_open(self):
         cleaned = asyncio.Event()
 
