@@ -32,10 +32,10 @@ def _matches_region(node, name):
 
 
 async def _surface(tab, name: str):
-    nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
     if is_canvas_ref(name):
-        matches = [await tab.refs.canvas(tab, name, nodes)]
+        matches = [await tab.refs.canvas(tab, name)]
     else:
+        nodes = (await tab.session.send("Accessibility.getFullAXTree"))["nodes"]
         matches = [node for node in nodes if _matches_region(node, name)]
     if len(matches) != 1:
         raise Rejected("region_not_unique" if matches else "no_canvas")

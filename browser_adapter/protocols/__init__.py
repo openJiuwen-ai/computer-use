@@ -14,6 +14,9 @@ from urllib.parse import urlsplit
 class Rejected(ValueError):
     """The action was rejected before the requested write."""
 
+    point: tuple[int, int] | None = None
+    obstruction: dict | None = None
+
 
 @dataclass
 class Attempt:

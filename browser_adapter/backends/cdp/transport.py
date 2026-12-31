@@ -34,6 +34,8 @@ class Connection:
     def __init__(self, socket):
         self.socket = socket
         self._serial = asyncio.Lock()
+        self._reader = asyncio.Lock()
+        self._pending = {}
         self._sequence = 0
         self.lost = False
 
@@ -81,37 +83,54 @@ class Connection:
         return await self._request(method, params, session)
 
     async def _request(self, method: str, params: dict | None, session: str | None) -> dict:
+        async with self._serial:
+            return await self.exchange(method, params, session)
+
+    async def _receive(self, key):
+        # A passive DOM promise may be outstanding alongside one ordered command.
+        # Route by both session and id. Cancelled callers leave no pending entry.
+        while self._pending[key] is None:
+            async with self._reader:
+                if self._pending[key] is not None:
+                    break
+                if self.lost:
+                    raise Rejected("session_lost")
+                message = json.loads(await self.socket.recv())
+                if message.get("method") == "Target.detachedFromTarget":
+                    detached = message["params"]["sessionId"]
+                    for pending in self._pending:
+                        if pending[0] == detached:
+                            self._pending[pending] = {"error": {"code": -32001}}
+                reply = (message.get("sessionId"), message.get("id"))
+                if reply in self._pending:
+                    self._pending[reply] = message
+        return self._pending[key]
+
+    async def exchange(self, method, params, session):
         from websockets.exceptions import ConnectionClosed
 
-        async with self._serial:
-            if self.lost:
+        if self.lost:
+            raise Rejected("session_lost")
+        self._sequence += 1
+        key = (session, self._sequence)
+        request = {"id": key[1], "method": method, "params": params or {}}
+        if session:
+            request["sessionId"] = session
+        self._pending[key] = None
+        try:
+            await self.socket.send(json.dumps(request))
+            message = await self._receive(key)
+        except (ConnectionClosed, OSError) as exc:
+            self.lost = True
+            raise Rejected("session_lost") from exc
+        finally:
+            self._pending.pop(key, None)
+        if "error" in message:
+            if message["error"]["code"] == -32001:
                 raise Rejected("session_lost")
-            self._sequence += 1
-            request = {"id": self._sequence, "method": method, "params": params or {}}
-            if session:
-                request["sessionId"] = session
-            try:
-                await self.socket.send(json.dumps(request))
-                while True:
-                    message = json.loads(await self.socket.recv())
-                    if (
-                        session
-                        and message.get("method") == "Target.detachedFromTarget"
-                        and message["params"]["sessionId"] == session
-                    ):
-                        raise Rejected("session_lost")
-                    # Ignore events and late replies to previously cancelled commands.
-                    if message.get("id") == self._sequence and message.get("sessionId") == session:
-                        break
-            except (ConnectionClosed, OSError) as exc:
-                self.lost = True
-                raise Rejected("session_lost") from exc
-            if "error" in message:
-                if message["error"]["code"] == -32001:
-                    raise Rejected("session_lost")
-                # Never reflect arbitrary browser error text into a public receipt.
-                raise RuntimeError(f"{method} failed.")
-            return message["result"]
+            # Never reflect arbitrary browser error text into a public receipt.
+            raise RuntimeError(f"{method} failed.")
+        return message["result"]
 
 
 class Session:
@@ -123,6 +142,10 @@ class Session:
 
     async def send(self, method: str, params: dict | None = None) -> dict:
         return await self.connection.send(method, params, session=self.session_id)
+
+    async def wait_for_dom(self, params):
+        # Only the read-only observer promise bypasses the ordered action lane.
+        return await self.connection.exchange("Runtime.evaluate", params, self.session_id)
 
     async def detach(self):
         await self.connection.send("Target.detachFromTarget", {"sessionId": self.session_id})
