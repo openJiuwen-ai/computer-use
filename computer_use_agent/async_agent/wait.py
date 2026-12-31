@@ -48,6 +48,9 @@ async def monitor(port, state, clock, *, continuous=False):
 async def changed(port, frame, clock, *, final=False):
     if not callable(getattr(port, "latest_image", None)):
         return False
+    if frame.view.image is None:
+        # Skip passive sampling, but require a fresh frame before sending input.
+        return final
     base = thumbnail(frame.view.image)
     if final:
         _, current = await asyncio.to_thread(sample, port, None)

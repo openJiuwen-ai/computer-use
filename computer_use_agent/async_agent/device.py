@@ -114,9 +114,10 @@ class Device:
                 level = await self.web.wait_scene(frame.web, final=final, raw=raw)
                 if level == "pending":
                     self.journal.trace.event("scene_pending", frame=frame.seq)
-                    # Keep listening for critical changes while the latest projection
-                    # replaces intermediate content in the isolated document.
-                    level = await self.web.wait_scene(frame.web)
+                    # Never turn a scoped final check into an open-ended subscription.
+                    level = await self.web.wait_scene(frame.web, final=final, raw=raw)
+                    if final and level == "pending":
+                        return True
                 return level
             return await changed(self.port, frame, self.journal.trace.now, final=final)
         except Exception as exc:
@@ -303,7 +304,11 @@ class Device:
             actor, "receipt", call=call, frame=frame.seq, command=command, request="browser_action",
             status=status if status in ("ok", "needs_grounding") else "error", dispatch=effects,
         )
-        receipt = await self.web.observe_after(receipt)
+        try:
+            receipt = await self.web.observe_after(receipt)
+        except Exception as exc:
+            # A failed follow-up read does not undo the action. Keep its receipt.
+            self.journal.trace.event("followup_unavailable", frame=frame.seq, error=type(exc).__name__)
         self.current = Frame(event.seq, frame.view, image, self.journal.trace.now(), web=receipt)
 
     async def execute(self, actor, call, frame, lines, *, scoped=False):

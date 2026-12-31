@@ -7,7 +7,7 @@ import json
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 from fixtures_async import Screen, stream
@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 from computer_use.realtime_interface import Screenshot
 from computer_use_agent.async_agent import AsyncAgent
 from computer_use_agent.async_agent.device import Device
+from computer_use_agent.async_agent.web import WebSession
 from computer_use_agent.turn_updates import turn_updates
 
 
@@ -101,6 +102,41 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["answer"], "stable")
         self.assertGreater(len(samples), 1)
         self.assertEqual(len(screen.frames), 1)
+
+    async def test_missing_image_requires_refresh_only_before_dispatch(self):
+        device = Device(LiveScreen(), Mock(), asyncio.Event())
+        frame = SimpleNamespace(seq=1, web=None, view=SimpleNamespace(image=None))
+        self.assertFalse(await device.wait_scene(frame))
+        self.assertTrue(await device.wait_scene(frame, final=True))
+
+    async def test_final_ref_check_keeps_scope_across_pending(self):
+        web = WebSession()
+        web.query = {"kind": "snapshot"}
+        web.worker = AsyncMock()
+        web.worker.wait_scene.side_effect = ["pending", False]
+        device = Device(Screen(), Mock(), asyncio.Event(), web=web)
+        frame = SimpleNamespace(seq=1, web={"status": "ok", "value": {"snapshotId": "s"}})
+        raw = '{"kind":"click","target":{"by":"ref","snapshotId":"s","ref":"e1"}}'
+        self.assertFalse(await device.wait_scene(frame, final=True, raw=raw))
+        expected = call("s", records=False, final=True, ref="e1")
+        self.assertEqual(web.worker.wait_scene.await_args_list, [expected, expected])
+        web.worker.wait_scene.side_effect = ["pending", "pending"]
+        self.assertIs(await device.wait_scene(frame, final=True, raw=raw), True)
+
+    async def test_followup_error_keeps_dispatch_without_retry(self):
+        web = WebSession()
+        web.worker = AsyncMock(borrowed=False)
+        receipt = {"status": "ok", "targetId": "tab", "attempts": [{"dispatch": "dispatched"}]}
+        web.worker.call.side_effect = [receipt, RuntimeError("private page data")]
+        journal = Mock()
+        device = Device(Screen(), journal, asyncio.Event(), web=web)
+        frame = SimpleNamespace(seq=1, web=None, view=None)
+        await device.execute("think", 1, frame, ['browser_action {"kind":"navigate","url":"https://example.org"}'])
+        self.assertEqual(device.current.web, receipt)
+        self.assertEqual(device.issued, 1)
+        actions = [item.args[0]["kind"] for item in web.worker.call.await_args_list]
+        self.assertEqual(actions, ["navigate", "snapshot"])
+        journal.trace.event.assert_called_once_with("followup_unavailable", frame=1, error="RuntimeError")
 
     async def test_stop_during_followup_keeps_dispatch_receipt(self):
         screen, started, actions = Screen(), asyncio.Event(), []

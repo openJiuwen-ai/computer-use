@@ -4,7 +4,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock
 
-from computer_use_agent.async_agent.history import History
+from computer_use_agent.async_agent.history import History, brief_web, web_state
 from computer_use_agent.async_agent.web import WebSession
 
 
@@ -62,3 +62,12 @@ def test_tabs_do_not_revive_old_pages_and_review_is_bounded():
     review = stable(view)
     assert len(str(review.messages)) < 3000
     assert len(str(view.messages)) > 18000
+
+
+def test_review_tolerates_null_records():
+    short = message("summary", records=None)
+    assert brief_web(short, web_state(short), review=True) is short
+    long = message("x" * 2000, records=None)
+    excerpt = brief_web(long, web_state(long), review=True)
+    assert len(web_state(excerpt)[1]["text"]) < 1800
+    assert len(web_state(long)[1]["text"]) == 2000

@@ -76,7 +76,8 @@ def web_state(message):
 def brief_web(message, parsed, *, review=False):
     state, value = parsed
     text = value.get("text", "")
-    if len(text) <= 1800 and (not review or len(value.get("records", [])) <= 4):
+    records = value.get("records") or []
+    if len(text) <= 1800 and (not review or len(records) <= 4):
         return message
     # Only mutate the freshly decoded copy. Keep user instructions, dispatch
     # evidence, title, URL, assistant notes and the original transcript intact.
@@ -86,8 +87,8 @@ def brief_web(message, parsed, *, review=False):
         else:
             del value["text"]
         value.pop("nextCursor", None)
-    if review and len(value.get("records", [])) > 4:
-        value["records"] = value["records"][:4]
+    if review and len(records) > 4:
+        value["records"] = records[:4]
         value.pop("order", None)
     value["excerpt"] = True
     parts = message["content"]

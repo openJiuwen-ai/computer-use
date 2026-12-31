@@ -147,7 +147,7 @@ class WebSession:
         if final and not records:
             ref = raw if raw in ("@main", "@title") else _local_ref(raw, value)
         if ref:
-            return await self.worker.wait_scene(snapshot, final=True, ref=ref)
+            return await self.worker.wait_scene(snapshot, records=False, final=True, ref=ref)
         return await self.worker.wait_scene(snapshot, records=records, final=final)
 
     async def refresh(self, receipt):
