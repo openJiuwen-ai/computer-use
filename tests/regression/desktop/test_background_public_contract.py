@@ -1729,7 +1729,7 @@ def test_read_and_input_keep_original_intents(key_spelling):
     read, reread, paste, key, element_paste, ordinary_click, forced_click, global_paste = (
         call.args[0] for call in controller.run.await_args_list
     )
-    assert read == reread == ObserveUI(app, "image", False, None, False, 4)
+    assert read == reread == ObserveUI(app, "image", False, None, allow_foreground=None, window=4)
     assert paste == UIKeyboard(app, "paste", {"text": text}, 5)
     assert key == UIKeyboard(app, "press_key", {"key": "super+shift+g"}, 5)
     assert element_paste == ActOnElement(app, element._snapshot, "paste", {"text": text})
@@ -1737,6 +1737,8 @@ def test_read_and_input_keep_original_intents(key_spelling):
     assert isinstance(forced_click, UIPointer) and forced_click.options["pointerOnly"] is True
     assert isinstance(global_paste, ComputerInput)
     assert global_paste.intent.global_input is True and global_paste.intent.parameters == {"text": text}
+    assert app.read(view="image", window=4, allow_foreground=False) is result
+    assert controller.run.await_args.args[0] == ObserveUI(app, "image", False, None, allow_foreground=False, window=4)
     controller.run.reset_mock()
     for handle in (app, element, computer):
         with pytest.raises(ComputerUseError) as caught:

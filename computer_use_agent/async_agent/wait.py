@@ -69,6 +69,11 @@ def local_input(cmd):
         in {
             "page_up",
             "page_down",
+            "pageup",
+            "pagedown",
+            "pgup",
+            "pgdn",
+            "pgdown",
             "cmd+a",
             "ctrl+a",
             "super+a",

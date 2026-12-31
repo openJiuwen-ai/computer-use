@@ -71,7 +71,8 @@ class Stability:
     def result(self, now):
         # Elapsed wall time alone cannot confirm a quiet display.
         quiet = self.confirmed is not None and self.confirmed >= (self.motion or self.start) + QUIET
-        if quiet and self.displaced and self.confirmed >= self.earliest:
+        stable = quiet and self.displaced
+        if stable and (not self.guard or self.confirmed >= self.earliest):
             return "settled"
         # A missing change is inconclusive. Never renew this budget on motion.
         idle = TRANSITION if self.guard else UNCHANGED
