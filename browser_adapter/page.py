@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .protocols import Attempt
 from .refs import AXRefs
 
 if TYPE_CHECKING:
@@ -113,6 +114,11 @@ class BoundPage:
             "windowId": window.get("windowId"),
             "bounds": window.get("bounds"),
         }
+
+    async def navigate(self, url: str, attempt: Attempt):
+        timeout = attempt.begin_write()
+        await self.page.goto(url, timeout=timeout, wait_until="domcontentloaded")
+        attempt.dispatch = "dispatched"
 
     async def viewport_png(self) -> bytes:
         """Capture the current viewport at CSS resolution without activating the tab."""

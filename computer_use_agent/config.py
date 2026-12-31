@@ -54,6 +54,7 @@ class AgentConfig:
     pause_on_user_input: bool = False
     continuous_observation: bool = False
     browser: bool = False
+    browser_auto: bool = True
     browser_headless: bool = False
     browser_executable: str | None = None
     browser_timeout_ms: int = 15000
@@ -65,6 +66,8 @@ class AgentConfig:
             raise ValueError("input_mode must be 'default' or 'foreground'")
         if self.allow_global_input is not True and self.allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
+        if not isinstance(self.browser_auto, bool):
+            raise TypeError("browser_auto must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
         if not isinstance(self.continuous_observation, bool):
@@ -89,6 +92,11 @@ class AgentConfig:
         if self.max_iterations < 1 or self.context_window < 1:
             raise ValueError("max_iterations and context_window must be positive")
 
+    @property
+    def mixed_browser(self) -> bool:
+        """Only the built-in desktop host guarantees both tool families."""
+        return self.browser_auto and not self.browser and self.mcp is None
+
     def mcp_config(self) -> McpConfig:
         if self.mcp is not None:
             return self.mcp
@@ -112,6 +120,7 @@ class AgentConfig:
             command=sys.executable,
             args=(
                 *server,
+                *(("--with-browser",) if self.mixed_browser else ()),
                 "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
                 *(("--input-mode", self.input_mode) if self.input_mode != "default" else ()),
             ),

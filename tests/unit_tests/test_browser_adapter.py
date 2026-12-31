@@ -3,12 +3,14 @@
 """The optional browser extra must not be needed for the engine's regular tests."""
 
 import asyncio
+import errno
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from computer_use_browser import BrowserAdapter
+from computer_use_browser.backends.cdp.driver import DirectDriver
 from computer_use_browser.backends.playwright.actions import interact
 from computer_use_browser.page import BoundPage
 from computer_use_browser.protocols import Attempt, Rejected, check_url
@@ -139,8 +141,9 @@ def test_snapshot_does_not_export_ax_input_values():
     assert "private" not in repr(snapshot)
 
 
-def test_stale_document_is_rejected_before_reading_accessibility_tree():
-    driver = BrowserAdapter()
+@pytest.mark.parametrize("backend", [BrowserAdapter, DirectDriver])
+def test_stale_document_is_rejected_before_reading_accessibility_tree(backend):
+    driver = backend()
     tab = SimpleNamespace(
         target_id="t",
         frame=AsyncMock(return_value={"loaderId": "new"}),
@@ -153,13 +156,14 @@ def test_stale_document_is_rejected_before_reading_accessibility_tree():
 
 
 @pytest.mark.parametrize("kind", ["navigate", "newPage", "closePage"])
-def test_stale_document_rejected_before_page_mutation(kind):
+@pytest.mark.parametrize("backend", [BrowserAdapter, DirectDriver])
+def test_stale_document_rejected_before_page_mutation(kind, backend):
     page = Mock()
     page.context.new_page = AsyncMock()
     page.goto = AsyncMock()
     page.close = AsyncMock()
     tab = SimpleNamespace(target_id="t", page=page, frame=AsyncMock(return_value={"loaderId": "new"}))
-    driver = BrowserAdapter()
+    driver = backend()
     driver._bound = Mock(return_value=tab)
     driver._openers[page] = Mock()
     driver._openers[page].is_closed.return_value = False
@@ -173,3 +177,53 @@ def test_stale_document_rejected_before_page_mutation(kind):
     page.close.assert_not_awaited()
     page.context.new_page.assert_not_awaited()
     assert attempt.dispatch == "notDispatched"
+
+
+@pytest.mark.parametrize("backend", [BrowserAdapter, DirectDriver])
+def test_snapshot_and_reference_use_same_page(backend):
+    driver = backend()
+    tab = SimpleNamespace(target_id="t", snapshot=AsyncMock(return_value={"documentId": "d"}), refs=AsyncMock())
+    driver._bound = Mock(return_value=tab)
+    driver._interact = AsyncMock()
+    attempt = Attempt(monotonic() + 2)
+    action = {"kind": "snapshot", "cursor": "page"}
+    asyncio.run(driver._execute(action, attempt))
+    tab.snapshot.assert_awaited_once_with(cursor="page")
+    click = {"kind": "click", "target": {"by": "ref", "ref": "e1", "snapshotId": "next"}}
+    asyncio.run(driver._execute(click, attempt))
+    tab.refs.interact.assert_awaited_once_with(tab, click, attempt)
+    driver._interact.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", [BrowserAdapter, DirectDriver])
+def test_new_page_checks_url_before_opening_and_observes_only_final_page(backend):
+    driver = backend()
+    tab = SimpleNamespace(target_id="t")
+    new = SimpleNamespace(navigate=AsyncMock())
+    driver._bound = Mock(side_effect=[tab, tab, new])
+    driver._new_page = AsyncMock()
+    driver.identity = AsyncMock(return_value={"targetId": "new"})
+    attempt = Attempt(monotonic() + 2)
+    with pytest.raises(Rejected, match="invalid_url"):
+        asyncio.run(driver._execute({"kind": "newPage", "url": "file:///private"}, attempt))
+    driver._new_page.assert_not_awaited()
+    action = {"kind": "newPage", "url": "https://example.org"}
+    assert asyncio.run(driver._execute(action, attempt)) == {"targetId": "new"}
+    new.navigate.assert_awaited_once_with(action["url"], attempt)
+    driver.identity.assert_awaited_once()
+
+
+@pytest.mark.parametrize("code", [errno.ENOTEMPTY, errno.EACCES])
+def test_private_profile_cleanup_retries_only_concurrent_writes(code):
+    from computer_use_browser.chrome import ManagedChrome
+
+    chrome = ManagedChrome()
+    chrome._profile = Mock()
+    chrome._profile.cleanup.side_effect = [OSError(code, "profile"), None]
+    if code == errno.ENOTEMPTY:
+        asyncio.run(chrome.close())
+        assert chrome._profile.cleanup.call_count == 2
+    else:
+        with pytest.raises(PermissionError):
+            asyncio.run(chrome.close())
+        chrome._profile.cleanup.assert_called_once()

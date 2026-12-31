@@ -62,9 +62,12 @@ class Frame:
     image: str
     observed_ms: float
     windows: Windows | None = None
+    web: dict | None = None
 
     def state(self, previous=None):
-        state = self.view.state(after=previous.view) if previous else self.view.state()
+        if self.web is not None:
+            return {"browser_action": self.web}
+        state = self.view.state(after=previous.view) if previous and previous.web is None else self.view.state()
         # Keep native display geometry in the observation journal. Only the
         # decision image has coordinates the model should refer to.
         if "display" in state.get("screen", {}):
@@ -73,7 +76,8 @@ class Frame:
 
 
 class Device:
-    def __init__(self, port, journal, cancelled, *, window_ids=None):
+    def __init__(self, port, journal, cancelled, *, window_ids=None, web=None):
+        self.web = web
         self.cfg = port
         self.windows = Windows(window_ids or count(1)) if desktop_handles(port) else None
         self.port, self.journal, self.cancelled = port, journal, cancelled
@@ -179,7 +183,42 @@ class Device:
                 data["image_xy_source"] = source + "，不代表实际命中。用最新截图核对目标与效果。"
         self.journal.add(actor, "receipt", **data)
 
+    async def _web_step(self, actor, call, frame, raw):
+        # Keep page text and arguments out of panel events. The decision frame holds the receipt.
+        command = {"op": "browser_action"}
+        self.journal.add(actor, "submitted", call=call, frame=frame.seq, command=command, request="browser_action")
+        acquire = getattr(self.port, "wait_for_input", None)
+        if acquire is not None:
+            await asyncio.to_thread(acquire, self.cancelled)
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+        receipt, image = await self.web.call(raw)
+        status = receipt["status"]
+        effects = [attempt.get("dispatch") for attempt in receipt.get("attempts", [])]
+        if any(effect in ("dispatched", "partial", "unknown") for effect in effects):
+            self.issued += 1
+            self.last_dispatch = self.journal.trace.now()
+        event = self.journal.add(
+            actor, "receipt", call=call, frame=frame.seq, command=command, request="browser_action",
+            status=status if status in ("ok", "needs_grounding") else "error", dispatch=effects,
+        )
+        self.current = Frame(event.seq, frame.view, image, self.journal.trace.now(), web=receipt)
+
     async def execute(self, actor, call, frame, lines):
+        if self.web is not None:
+            if lines == ["desktop"]:
+                await self.refresh()
+                return
+            if len(lines) == 1 and lines[0].startswith("browser_action "):
+                await self._web_step(actor, call, frame, lines[0].partition(" ")[2])
+                return
+            if frame.web is not None or any(line.split()[0] in ("browser_action", "desktop") for line in lines):
+                self.journal.add(
+                    actor, "receipt", call=call, frame=frame.seq, request="switch", status="error", effect="none",
+                    reason="No commands sent. Use one browser_action per batch or act on this fresh desktop view.",
+                )
+                await self.refresh()
+                return
         failed = False
         for line in lines:
             if self.cancelled.is_set():

@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock
 import pytest
 from computer_use.browser import BrowserSession
 from computer_use_mcp import server
-from computer_use_mcp.browser import INPUT_SCHEMA, BrowserWorker
+from computer_use.browser.schema import INPUT_SCHEMA
+from computer_use.browser.worker import BrowserWorker
 from jsonschema import Draft202012Validator
 
 REF = {"by": "ref", "snapshotId": "S", "ref": "e7"}
@@ -93,7 +94,7 @@ def test_worker_starts_only_selected_driver():
         worker = BrowserWorker(backend="cdp", headless=True)
         try:
             result = await worker.call({"kind": "click", "target": {"by": "ref"}})
-            assert result.structuredContent["reason"] == "invalid_action"
+            assert result["reason"] == "invalid_action"
             assert worker._session is None
         finally:
             await worker.close()

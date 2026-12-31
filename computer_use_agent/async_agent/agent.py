@@ -21,6 +21,7 @@ from .pictures import ScreenFiles
 from .providers import capabilities
 from .react import Serial
 from .stability import SIZE
+from .web import WebSession
 
 
 async def _run_until_stopped(session, stop):
@@ -84,6 +85,7 @@ class AsyncAgent:
         self._runtime = runtime_factory or Runtime
         self._stop = None
         self._session = None
+        self.web = WebSession() if scope == "desktop" else None
         self.files = ScreenFiles(self._provider, api_key)
         self.reset()
 
@@ -95,6 +97,8 @@ class AsyncAgent:
         """Start a new conversation without deleting any previous archives."""
         if self._stop is not None:
             raise RuntimeError("Finish the current turn before resetting.")
+        if self.web:
+            self.web.reset()
         self.files.reset()
         self.journal = Journal(self._notify)
         self.history = History(self._compact_wait_tokens, files=self.files)
@@ -104,7 +108,11 @@ class AsyncAgent:
         """After the last turn, drain best-effort cleanup of this conversation's remote screenshots."""
         if self._stop is not None:
             raise RuntimeError("Stop and await the current turn before closing.")
-        await self.files.close()
+        try:
+            if self.web:
+                await self.web.close()
+        finally:
+            await self.files.close()
 
     @property
     def accepting(self) -> bool:
@@ -156,6 +164,7 @@ class AsyncAgent:
             self._cancelled,
             self._notify,
             history=self.history,
+            web=self.web,
             scope=self._scope,
             provider=self._provider,
         )

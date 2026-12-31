@@ -9,14 +9,18 @@ from collections.abc import Callable
 from time import monotonic
 
 from ..browser_driver import WebFrame
+from ..chrome import ManagedChrome
 from ..page import BoundPage
-from ..protocols import Attempt, Rejected
+from ..protocols import Attempt, Rejected, check_document, check_url
 from .cdp import region
 
 
 class ChromiumDriver:
-    _tab: BoundPage | None = None
-    _pid: int | None = None
+    def __init__(self):
+        self._browser = None
+        self._managed: ManagedChrome | None = None
+        self._tab: BoundPage | None = None
+        self._pid: int | None = None
 
     @staticmethod
     def _errors():
@@ -30,6 +34,18 @@ class ChromiumDriver:
             raise Rejected("session_lost")
         return self._tab
 
+    async def close(self) -> None:
+        """Disconnect from the bound browser. Only terminate a private Chrome."""
+        self._tab = self._pid = None
+        self._openers.clear()
+        browser, self._browser = self._browser, None
+        managed, self._managed = self._managed, None
+        try:
+            await self._disconnect(browser)
+        finally:
+            if managed is not None:
+                await managed.close()
+
     async def identity(self) -> dict:
         return await self._bound().identity(self._pid)
 
@@ -39,6 +55,49 @@ class ChromiumDriver:
 
     async def perform(self, action: dict, timeout_ms: int, *, checkpoint: Callable[[], None] | None = None) -> dict:
         return await self._attempt(lambda attempt: self._execute(action, attempt), timeout_ms, checkpoint)
+
+    async def _execute(self, action: dict, attempt: Attempt):
+        """Validate the live target once before routing to page or backend operations."""
+        tab = self._bound()
+        kind = action["kind"]
+        grant = getattr(tab, "grant", None)
+        if grant:
+            grant.allow(action)
+            await tab.frame()  # Recheck the granted document and origin, even without documentId.
+        if kind == "switch":
+            await self._switch(tab, action["targetId"], attempt)
+            return await self.identity()
+        if action.get("targetId", tab.target_id) != tab.target_id:
+            raise Rejected("target_changed")
+        if kind == "tabs":
+            return await self._pages()
+        # Element operations check their document during resolution and again before input.
+        if not grant and action.get("documentId") and kind in {"snapshot", "navigate", "newPage", "closePage"}:
+            check_document(action, (await tab.frame())["loaderId"])
+        if kind == "snapshot":
+            return await self._snapshot(tab, action)
+        if kind == "closePage":
+            await self._close_page(tab, attempt)
+            return await self.identity()
+        if kind in {"navigate", "newPage"}:
+            url = action.get("url")
+            if url is not None or kind == "navigate":
+                check_url(url)
+            if kind == "newPage":
+                await self._new_page(tab, attempt)
+                tab = self._bound()
+            if url is not None:
+                await tab.navigate(url, attempt)
+            return await self.identity()
+        if kind == "inspectImage" or (action.get("target") or {}).get("by") == "ref":
+            return await tab.refs.interact(tab, action, attempt)
+        return await self._interact(tab, action, attempt)
+
+    @staticmethod
+    async def _snapshot(tab, action):
+        snapshot = await tab.snapshot(cursor=action.get("cursor"))
+        check_document(action, snapshot["documentId"])
+        return snapshot
 
     async def observe_region(self, name: str, original: dict) -> WebFrame:
         return await region.observe(self._bound(), name, original, self.identity, prepare=True)
