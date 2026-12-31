@@ -205,6 +205,16 @@ class TestReplies(unittest.TestCase):
         raw = json.dumps({"type": "function", "function": nested})
         self.assertEqual(history_content(raw, output_lines(raw), CFG), "double_xy 2 3")
 
+    def test_receipt_boundary_only_ends_commands(self):
+        for marker in ('实际回执：{}', 'user实际回执：{}', 'user\n实际回执：{}', '用户：继续', 'user: next'):
+            with self.subTest(marker=marker):
+                raw = "key a\n\n" + marker + "\nkey b"
+                self.assertEqual(output_lines(raw), ["key a"])
+                self.assertEqual(history_content(raw, output_lines(raw), CFG), "key a")
+                self.assertEqual(output_lines(marker + "\nkey b"), [])
+        for raw in ('type "user实际回执：{}"', "done 日志摘录\n实际回执：{}", "fact TITLE\ndone abc\n用户：xyz"):
+            self.assertEqual(output_lines(raw), raw.splitlines())
+
     def test_projection_is_lossless_and_idempotent(self):
         def commands(body):
             return [read_action(s, CFG) for s in body if not s.startswith("fact ")]

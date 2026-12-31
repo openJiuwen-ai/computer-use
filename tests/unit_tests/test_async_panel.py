@@ -511,6 +511,16 @@ def test_managed_list_retains_env_references_and_respects_a_deleted_preset(monke
     assert config.load()["api_key"] == "changed"
 
 
+def test_output_limit_is_a_model_error_even_after_an_observation():
+    from computer_use_agent.async_agent.common import ModelTruncated
+    from computer_use_agent.cli.async_session import _failure_message
+
+    for stage in ("model", "observe"):
+        category, text = _failure_message(ModelTruncated("private"), stage)
+        assert category == "provider" and "输出上限" in text and "private" not in text
+    assert _failure_message(RuntimeError("capture"), "observe")[0] == "device"
+
+
 def test_provider_http_error_shows_code_without_body(monkeypatch):
     async def run():
         failure = RuntimeError("HTTP 401 private")

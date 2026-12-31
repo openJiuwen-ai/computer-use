@@ -6,7 +6,7 @@ import sys
 from computer_use_agent.turn_updates import SPEECH, turn_updates
 
 from . import operand, windows
-from .common import pack
+from .common import ModelTruncated, pack
 from .device import Device, desktop_handles
 from .history import SUMMARY
 from .progress import Progress
@@ -81,6 +81,8 @@ def observation(frame, events, deep, previous=None):
             text = "用户：" + event.value["text"]
         elif event.kind == "receipt":
             text = "实际回执：" + event.data
+        elif event.kind == "model_error":
+            text = "模型调用失败：" + event.data
         elif event.kind == "observation_error":
             text = "观察失败：" + event.data
         elif event.kind in {"stopped", "error"}:
@@ -241,18 +243,16 @@ class Serial:
             # Never parse or dispatch an incomplete response.
             if cid < len(calls) and (calls[cid].get("status") is not None or calls[cid].get("body_sent") is not None):
                 call = calls[cid]
-                status = call.get("status") or "未收到"
-                text = call["text"]
                 self.history.commit(view, None, call.get("prompt_tokens"))
+                # The raw partial reply lives only in the trace. A failed
+                # generation has no device receipt or command to replay.
                 self.j.add(
                     view.actor,
-                    "receipt",
+                    "model_error",
                     call=cid,
-                    request=text,
-                    status="error",
+                    code="length" if isinstance(exc, ModelTruncated) else type(exc).__name__,
                     effect="none",
-                    reason=f"响应未完成（HTTP {status}，{type(exc).__name__}，"
-                    f"finish={call.get('finish')}），本次未派发任何操作。",
+                    reason="响应未完成，本次未派发任何操作。",
                 )
             raise
 
@@ -265,7 +265,14 @@ class Serial:
                 await self.updates.wait_ready()
                 if self.updates.changed:
                     continue
-            call = await self.decide(view)
+            try:
+                call = await self.decide(view)
+            except ModelTruncated:
+                if view.actor != "fast":
+                    raise
+                self.t.event("escalate", trigger="truncated", through=view.cut)
+                deep = True
+                continue
             if call is None:
                 # Keep the delivered baseline for native diffs and browser patches,
                 # but never replay generated fragments or treat them as actions.
@@ -277,7 +284,7 @@ class Serial:
             cid = call["id"]
             lines = output_lines(output)
             try:
-                deep, answer = await self.respond(view, cid, lines.copy(), output)
+                deep, answer = await self.respond(view, cid, lines.copy())
             finally:
                 self.commit(view, call, lines)
             if answer is not None:
@@ -300,7 +307,7 @@ class Serial:
             self.t.event("history_correction", call=call["id"], history_content=content)
         self.history.commit(view, content, call.get("prompt_tokens"))
 
-    async def respond(self, view, cid, lines, output):
+    async def respond(self, view, cid, lines):
         scoped = len(lines) == 1 and lines[0].startswith("browser_action ")
         if lines and lines[0].startswith("fact "):
             scope = answer_scope(lines, view.frame.web) if view.frame.web is not None else None
@@ -329,7 +336,7 @@ class Serial:
                 "receipt",
                 call=cid,
                 status="error",
-                request=output,
+                request="",
                 reason="没有可执行指令或最终答复",
                 effect="none",
             )
