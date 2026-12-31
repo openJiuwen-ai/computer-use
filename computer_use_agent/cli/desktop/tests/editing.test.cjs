@@ -34,3 +34,11 @@ test("IME keeps ownership until commit or blur and an old timer cannot resume an
   assert.equal(edit.active, false);
   assert.equal(idle, 0);
 });
+
+test("yielding a macOS panel relinquishes application focus without activating it again", () => {
+  const { yieldPanel } = require("../dist/editing.js");
+  const calls = [];
+  const win = { blur: () => calls.push("blur"), showInactive: () => calls.push("showInactive") };
+  yieldPanel(win, { hide: () => calls.push("yield") });
+  assert.deepEqual(calls, ["blur", "yield", "showInactive"]);
+});

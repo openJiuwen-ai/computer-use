@@ -40,7 +40,7 @@ def step(desktop, generate_commands):
 
 ## 按需观察与窗口范围
 
-[异步 Agent](../../computer_use_agent/async_agent/README.md) 设置 `interval=None, prefer_diff=True, action_gap=0.02`。原生截图流保持打开，调用 `observe` 时才采样前台树并选择画面。同一批输入结束后读一次反馈。需要独立新样本时传 `after=上次观察`，不带参数可复用覆盖最近回执的样本。
+[异步 Agent](../../computer_use_agent/async_agent/README.md) 设置 `interval=None, prefer_diff=True, action_gap=0.02`。原生截图流保持打开，调用 `observe` 时才采样前台树并选择画面。同一批输入结束后读一次反馈。macOS 全局鼠标点击后，紧接的键盘输入会补足从点击返回起算的 200 毫秒，给新窗口接收焦点的时间。后续观察和连续点击不受这项等待影响。需要独立新样本时传 `after=上次观察`，不带参数可复用覆盖最近回执的样本。
 
 `observation.state()` 返回本次应用、标题、原始树和图像尺寸。桌面模式还会尝试提供核对过的插入点或选区，位置从第 1 行、第 1 列开始。`observation.state(after=上次实际交付的观察)` 可返回相同窗口的未变化摘要或差异。Agent 以模型实际看到的观察为基准。换窗口或压缩历史后重新交付当前树。保留的原始观察和元素引用不受展示变化影响。
 

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from computer_use.errors import ComputerUseError
 from computer_use.realtime_interface import Event
 
 from computer_use_agent.async_agent import AsyncAgent
@@ -65,6 +66,18 @@ def run_turn(monkeypatch):
     asyncio.run(turn())
     assert not alerts
     return activity.folder, sent, screen.image.jpeg
+
+
+def test_failed_observation_keeps_sdk_code_and_effect_without_private_detail():
+    activity = desktop.Activity(uuid4().hex, "deepseek")
+    exc = RuntimeError("private observation")
+    exc.__cause__ = ComputerUseError({
+        "code": "stale_target", "effect": "none", "target": "private window", "detail": "private error",
+    })
+    activity.failed(exc, "device", "capture failed")
+    assert activity.failure["cause"]["code"] == "stale_target"
+    assert activity.failure["cause"]["effect"] == "none"
+    assert "private" not in pack(activity.failure)
 
 
 def test_public_requests_reconstruct_and_default_export_is_content_free(monkeypatch):

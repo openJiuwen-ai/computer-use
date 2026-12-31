@@ -28,3 +28,12 @@ export class EditActivity {
     this.composing = false;
   }
 }
+
+// On macOS a blurred panel can still own the active application. Return
+// keyboard ownership before the host samples AX, then show without activation.
+export function yieldPanel(win: Pick<import("electron").BrowserWindow, "blur" | "showInactive">,
+                           app: Pick<import("electron").App, "hide">) {
+  win.blur();
+  app.hide();
+  win.showInactive();
+}

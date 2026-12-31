@@ -5,7 +5,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Bridge, Frame } from "./bridge";
-import { EditActivity } from "./editing";
+import { EditActivity, yieldPanel } from "./editing";
 import { attachDropdown } from "./dropdown";
 import { macVoicePort } from "./mac-voice";
 import { nativePort, windowsVoicePort } from "./native";
@@ -78,7 +78,8 @@ function launch() {
     pending = undefined; // blur() can deliver the event synchronously.
     if (win.isFocused()) {
       lastBlur = performance.now();
-      if (overlay || wayland) win.blur();
+      if (mac && overlay) yieldPanel(win, app);
+      else if (overlay || wayland) win.blur();
       else {
         win.hide();
         win.showInactive();

@@ -157,6 +157,54 @@ class TestReplies(unittest.TestCase):
         for bad in (text[:-3], tag + "\n" + tag, tag + "\nclick 2"):
             self.assertTrue(output_lines(bad)[0].startswith("<"))
 
+    def test_named_calls_preserve_operands_and_canonicalize_history(self):
+        cases = (
+            ("click_xy", {"x": "2", "y": 3}, "click_xy 2 3"),
+            ("click", {"y": 3, "x": 2}, "click_xy 2 3"),
+            ("double", {"num": "7"}, "double 7"),
+            ("right_click", {"target": "7"}, 'right_click "7"'),
+            ("click", {"ref": 7, "button": "right"}, "right_click 7"),
+            ("scroll", {"ref": 7, "direction": "down", "pages": 0.25}, "scroll 7 down pages=0.25"),
+            ("scroll_xy", {"x": 2, "y": 3, "direction": "up"}, "scroll_xy 2 3 up"),
+            ("drag", {"x1": 2, "y1": 3, "x2": 1, "y2": 9}, "drag 2 3 1 9"),
+            ("replace", {"num": "7", "value": "  "}, 'replace 7 "  "'),
+            ("select", {"text": "x"}, 'select "x"'),
+            ("paste", {"text": "x\ny"}, 'paste "x\\ny"'),
+            ("type", {"text": "  x "}, 'type "  x "'),
+            ("key", {"keys": "cmd+a"}, "key cmd+a"),
+            ("open", {"handle": "W5"}, "open W5"),
+            ("open", {"app": "A B"}, 'open "A B"'),
+            ("wait", {"ms": "50"}, "wait 50"),
+            ("list_apps", {}, "list_apps"),
+            ("list_windows", {"query": "Ab"}, 'list_windows "Ab"'),
+        )
+        for op, params, expected in cases:
+            for raw in (json.dumps({"op": op, **params}), json.dumps({"name": op, "arguments": params})):
+                with self.subTest(raw=raw):
+                    lines = output_lines(raw)
+                    self.assertEqual(read_action(lines[0], CFG), read_action(expected, CFG))
+                    self.assertEqual(history_content(raw, lines, CFG), expected)
+        for args in ({"x": 1}, {"x": 1, "y": 2, "num": 3}, {"x": 3, "y": True},
+                     {"num": "1", "ref": 1}, {"num": "1 2"}, {"ref": 1, "extra": "x"}):
+            with self.assertRaises(ValueError):
+                read_action(json.dumps({"op": "click", **args}), CFG)
+        with self.assertRaises(ValueError):
+            read_action('{"op":"open","window":3}', CFG)
+
+
+    def test_one_envelope_keeps_order_but_broken_markup_is_one_error(self):
+        click = dsml("click", "num", "17")
+        text = dsml("type", "text", "  a\nb  ")
+        batch = (click + "\n" + text).replace("</｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ calls>", "")
+        self.assertEqual(output_lines(batch), ["click 17", 'type "  a\\nb  "'])
+        broken = batch.replace("</｜｜DSML｜｜ invoke>", "", 1)
+        self.assertEqual(output_lines(broken), [broken])
+        with self.assertRaisesRegex(ValueError, "plain text"):
+            read_action(broken, CFG)
+        nested = {"name": "double_xy", "arguments": '{"x":2,"y":3}'}
+        raw = json.dumps({"type": "function", "function": nested})
+        self.assertEqual(history_content(raw, output_lines(raw), CFG), "double_xy 2 3")
+
     def test_projection_is_lossless_and_idempotent(self):
         def commands(body):
             return [read_action(s, CFG) for s in body if not s.startswith("fact ")]
@@ -415,9 +463,11 @@ class DeviceLoop(unittest.IsolatedAsyncioTestCase):
     async def test_broad_native_change_returns_early_but_embedded_document_keeps_grace(self):
         async def frames(port, timer, clock):
             image = Image.new("RGB", SIZE, "white")
-            for ms in (25, 25 + QUIET, TRANSITION):
-                timer.image(image, timer.start + ms, timer.start + ms)
-                if timer.result(timer.start + ms):
+            # Anchor the quiet interval to the first frame, even with a fractional start.
+            first = timer.start + 25
+            for at in (first, first + QUIET, timer.start + TRANSITION):
+                timer.image(image, at, at)
+                if timer.result(at):
                     break
 
         for role, duration in (("window", 25 + QUIET), ("web area", TRANSITION)):
