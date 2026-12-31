@@ -24,11 +24,12 @@ from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
 from . import browser as browser_protocol
+from .background_click import CAPABILITY as BACKGROUND_CLICK
 from .instructions import CODE_DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
-from .session import ExecutionSession, clear_tree_baselines, unsent_script
+from .session import ExecutionSession, background_click_only, clear_tree_baselines, unsent_script
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -44,6 +45,7 @@ def capabilities():
         experimental={
             "computer-use-host": dict(version=1, platform=platform),
             **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
+            **({BACKGROUND_CLICK: {"version": 1}} if platform == "macos" else {}),
             "computer-use-preview": {"version": 2, "metadata": True},
             "computer-use-observation-history": {"version": 1},
             "computer-use-demo-foreground": dict(version=1),
@@ -204,6 +206,7 @@ class ComputerUseServer:
                 except Exception:
                     _LOG.debug("Progress notification could not be delivered.", exc_info=True)
 
+            click = background_click_only.set(metadata.get(BACKGROUND_CLICK) is True)
             token = clear_tree_baselines.set(metadata.get("computer-use-clear-baselines") is True)
             try:
                 result = await session.execute(
@@ -215,6 +218,7 @@ class ComputerUseServer:
                 )
             finally:
                 clear_tree_baselines.reset(token)
+                background_click_only.reset(click)
             return types.CallToolResult.model_validate(result)
 
     def _execution_session(self, context):
