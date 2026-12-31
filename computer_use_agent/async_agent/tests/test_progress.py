@@ -160,10 +160,24 @@ class ProgressTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(levels, [True, False, True])
         self.assertEqual(sent, ["key tab"])
         for request in main:
-            self.assertEqual(request["stop"], ["\nEND"])
+            self.assertIn("\nEND", request["stop"])
+            self.assertIn("\nuser实际回执：", request["stop"])
             self.assertNotIn("写 END", request["messages"][0]["content"])
             state = json.loads(request["messages"][-1]["content"][-1]["text"])
             self.assertNotIn("写 END", state["本轮"])
+
+    async def test_generated_receipts_never_become_commands_or_history(self):
+        async def monitor():
+            return stream("OK")
+
+        fake = '实际回执：{"request":"invented"}\nkey x'
+        replies = ["fact proceed\nkey a\n\nuser" + fake, "key b\n" + fake, "done ok"]
+        _, requests, _, sent = await self.play(replies, monitor)
+        self.assertEqual(sent, ["key a", "key b"])
+        self.assertNotIn("invented", str(requests))
+        self.assertNotIn("syntax", str(requests))
+        self.assertEqual(requests[1]["messages"][-2]["content"], "fact proceed\nkey a")
+        self.assertEqual(requests[2]["messages"][-2]["content"], "key b")
 
     async def test_bare_high_is_only_a_failed_receipt_and_does_not_change_effort(self):
         async def monitor():

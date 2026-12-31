@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 
-from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, resolve_provider
+from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, ModelTruncated, resolve_provider
 from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS, valid_wait_tokens
 from computer_use_agent.turn_updates import turn_updates
 
@@ -51,6 +51,8 @@ async def manage_logs(send, op, folder=None):
 
 def _failure_message(exc, stage):
     """Only controlled descriptions and numeric HTTP codes reach the panel or default log."""
+    if isinstance(exc, ModelTruncated):
+        return "provider", "模型回复达到输出上限，本批操作未执行。可继续任务。"
     if isinstance(exc, ModelTimeout):
         reason = {
             "headers": "连接模型服务超时。",

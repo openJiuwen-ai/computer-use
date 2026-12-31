@@ -59,6 +59,8 @@ def completion(provider, actor, messages):
         body.update(effort)
         if vendor in ("deepseek", "dashscope") and caps["vision"] == "supported":
             body["stop"] = ["\nEND"]
+            if actor in ("think", "fast"):
+                body["stop"].extend(["\nuser实际回执：", "\n实际回执：{"])
         if summary:
             body["max_completion_tokens" if vendor == "openai" else "max_tokens"] = SUMMARY_LIMIT
         return body
@@ -109,6 +111,10 @@ def _delta(text=None, reason=False, end=None, *, usage=None, model=None):
 
 def _responses(event):
     kind = event.get("type", "")
+    if kind == "response.incomplete":
+        response = event.get("response") or {}
+        if (response.get("incomplete_details") or {}).get("reason") == "max_output_tokens":
+            return _delta(end="length", usage=_usage(response.get("usage") or {}))
     if kind == "response.output_text.delta":
         return _delta(event["delta"])
     if kind.startswith("response.reasoning") and kind.endswith(".delta"):
@@ -162,6 +168,8 @@ def _anthropic(event, meta):
         usage["prompt_cache_hit_tokens"] = hit
         return _delta(usage=usage, model=message.get("model"))
     if kind == "message_stop":
+        if meta.get("stop_reason") == "max_tokens":
+            return _delta(end="length")
         if meta.get("stop_reason") not in ("end_turn", "stop_sequence"):
             raise ValueError("Incomplete message")
         return _delta(end="stop")
@@ -183,7 +191,8 @@ def _gemini(event):
             text.append(part["text"])
         elif set(part) != {"thoughtSignature"}:
             raise ValueError("Unexpected candidate part")
-    if item.get("finishReason") not in (None, "STOP"):
+    finish = item.get("finishReason")
+    if finish not in (None, "STOP", "MAX_TOKENS"):
         raise ValueError("Incomplete candidate")
     raw, usage = event.get("usageMetadata"), None
     if raw:
@@ -194,7 +203,7 @@ def _gemini(event):
             "completion_tokens_details": {"reasoning_tokens": raw.get("thoughtsTokenCount")},
             "total_tokens": raw.get("totalTokenCount"),
         }
-    end = "stop" if item.get("finishReason") else None
+    end = {"STOP": "stop", "MAX_TOKENS": "length"}.get(finish)
     return _delta("".join(text), reason, end, usage=usage, model=event.get("modelVersion"))
 
 

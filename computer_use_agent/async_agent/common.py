@@ -14,6 +14,10 @@ class ModelTimeout(TimeoutError):
     """The model stopped making observable progress. No unconfirmed decision can dispatch."""
 
 
+class ModelTruncated(RuntimeError):
+    """The provider ran out of output tokens before completing a decision."""
+
+
 @dataclass(frozen=True)
 class Provider:
     name: str

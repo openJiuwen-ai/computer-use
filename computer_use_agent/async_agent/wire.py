@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from .common import ModelTimeout, digest, pack
+from .common import ModelTimeout, ModelTruncated, digest, pack
 from .pictures import image_usage
 from .protocols import completion, stream_chunk
 from .providers import capabilities
@@ -293,8 +293,10 @@ class Trace(DeviceTrace):
                                 meta["finish"] = end
                 finally:
                     await response.aclose()
+            if meta.get("finish") == "length":
+                raise ModelTruncated("Incomplete response (length)")
             if meta.get("finish") != "stop":
-                raise RuntimeError(f"Incomplete response ({meta.get('finish')})")
+                raise RuntimeError("Incomplete response")
             journal.add(view.actor, "response", **link)
             return meta
         except (TimeoutError, httpx.TimeoutException) as exc:

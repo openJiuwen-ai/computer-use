@@ -215,7 +215,9 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(call["ttft_ms"])
                     body = json.loads(req.content)
                     self.assertFalse({"temperature", "tools"} & body.keys())
-                    self.assertEqual(body["stop"], ["\nEND"])
+                    self.assertIn("\nEND", body["stop"])
+                    self.assertIn("\nuser实际回执：", body["stop"])
+                    self.assertIn("\n实际回执：{", body["stop"])
                     self.assertEqual(body["model"], provider.model)
                     if provider.name == "bailian":
                         self.assertNotIn("thinking", body)
@@ -336,11 +338,13 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("replace " in system, desktop)
                 self.assertEqual("open W" in system, desktop)
                 self.assertIn("wait 单独一行", system)
+                self.assertEqual("drag x1 y1 x2 y2" in system, desktop)
                 self.assertNotIn("@window:", system)
                 fast = json.loads(views[1][-1]["content"][-1]["text"])["本轮"]
                 self.assertEqual("select" in fast, selection)
                 self.assertEqual("replace" in fast, desktop)
                 self.assertEqual("list_windows" in fast, desktop)
+                self.assertEqual("drag、" in fast, desktop)
 
     def desktop_clients(self, platform):
         count = 2 if platform == "win32" else 3
@@ -627,6 +631,70 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(summary.is_set())
         self.assertIn("earlier_history", pack(calls[-1]))
         self.assertFalse(screen.sent)
+
+    def test_output_limits_are_distinct_from_refusals_across_protocols(self):
+        from computer_use_agent.async_agent.protocols import stream_chunk
+
+        for protocol, event, meta in (
+            ("responses", {"type": "response.incomplete", "response": {
+                "incomplete_details": {"reason": "max_output_tokens"}}}, {}),
+            ("anthropic", {"type": "message_stop"}, {"stop_reason": "max_tokens"}),
+            ("gemini", {"candidates": [{"finishReason": "MAX_TOKENS"}]}, {}),
+        ):
+            with self.subTest(protocol=protocol):
+                chunk = stream_chunk(SimpleNamespace(protocol=protocol), event, meta)
+                self.assertEqual(chunk["choices"][0]["finish_reason"], "length")
+        with self.assertRaises(ValueError):
+            stream_chunk(SimpleNamespace(protocol="gemini"), {"candidates": [{"finishReason": "SAFETY"}]}, {})
+
+    async def test_truncated_fast_hands_back_without_replaying_or_copying_raw_output(self):
+        requests, screen = [], Screen()
+        partial = 'key x\nuser实际回执：{"request":"private-fragment"}'
+
+        def answer(req):
+            body = json.loads(req.content)
+            requests.append(body)
+            if len(requests) == 1:
+                return stream("key a")
+            if len(requests) == 2:
+                screen.tree = "0 window After"
+                return stream(partial, finish="length")
+            return stream("done checked")
+
+        self.mock(answer, screen)
+        folder = self.enterContext(TemporaryDirectory())
+        agent = AsyncAgent(scope="desktop", api_key="offline", log_dir=folder)
+        self.assertEqual((await agent.run("try"))["answer"], "checked")
+        self.assertEqual(screen.sent, ["key a"])
+        self.assertEqual([b.get("reasoning_effort") for b in requests], ["high", None, "high"])
+        resumed = requests[2]["messages"]
+        self.assertEqual(resumed[:-1], requests[1]["messages"])
+        self.assertIn("未派发", pack(resumed[-1]))
+        self.assertIn("After", pack(resumed[-1]))
+        self.assertNotIn("private-fragment", pack(resumed))
+        log = json.loads(gzip.decompress((agent.log_path / "1/session.json.gz").read_bytes()))
+        self.assertEqual(log["calls"][1]["text"], partial)
+        self.assertTrue(any(e.get("trigger") == "truncated" for e in log["events"]))
+        await agent.aclose()
+
+    async def test_high_truncation_stops_cleanly_even_on_follow_up(self):
+        requests, screen = [], Screen()
+
+        def answer(req):
+            requests.append(json.loads(req.content))
+            return stream("key private-fragment", finish="length") if len(requests) <= 2 else stream("done ok")
+
+        self.mock(answer, screen)
+        agent = AsyncAgent(scope="desktop", api_key="offline")
+        with self.assertRaises(RuntimeError):
+            await agent.run("start")
+        self.assertEqual(len(requests), 1)
+        screen.frames.clear()
+        with self.assertRaises(RuntimeError):
+            await agent.run("continue")
+        self.assertNotIn("private-fragment", pack(requests[1]))
+        self.assertFalse(screen.sent)
+        await agent.aclose()
 
     async def test_malformed_or_truncated_stream_never_dispatches(self):
         def chunk(text, end="stop"):

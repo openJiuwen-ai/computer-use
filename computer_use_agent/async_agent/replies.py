@@ -76,6 +76,19 @@ _RESULT = re.compile(
     r"|<tool_response>|<observation>)",
     re.IGNORECASE,
 )
+_TURN = re.compile(
+    r"^[ \t]*(?:(?:user[ \t]*)?实际回执[ \t]*[:：]|用户[ \t]*[:：]|user(?:[ \t]*[:：]|[ \t]*\r?$))",
+    re.MULTILINE | re.IGNORECASE,
+)
+_ANSWER = re.compile(r"\s*(?:fact[ :：][^\n]*\n\s*)?done(?:\s|[:：]|$)")
+
+
+def _decision(output):
+    """Only the command protocol has turn boundaries. Answers may quote a transcript."""
+    boundary = _TURN.search(output)
+    if boundary and not _ANSWER.match(output):
+        return output[:boundary.start()].rstrip()
+    return output
 
 
 def _unwrap(block):
@@ -150,6 +163,7 @@ class AnswerPreview:
 
 
 def output_lines(output):
+    output = _decision(output)
     # Unlike str.splitlines(), LF never splits a literal Unicode separator.
     lines = [s.strip() for s in output.split("\n") if s.strip()]
     if "END" in lines:
@@ -203,6 +217,7 @@ def output_lines(output):
 
 def history_content(output, lines, cfg):
     """Project this reply once, before it enters any model's history."""
+    output = _decision(output)
     skip = int(bool(lines and lines[0].startswith("fact ")))
     if not lines[skip:] or lines[skip].split()[0] in ("think", "done"):
         return output
