@@ -74,7 +74,7 @@ _FIND = r"""((x,y,token) => {
 
 
 async def find(tab, frame, point):
-    context = await changes._context(tab, frame)
+    context = await changes.observation_context(tab, frame)
     token = uuid4().hex
     args = json.dumps([*point, token])
     obj = await changes.evaluate(tab, context, _FIND.replace("ARGS", args), value=False)

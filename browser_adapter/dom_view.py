@@ -523,9 +523,11 @@ async def _supplement(tab, row):
     if role in (None, "none", "RootWebArea", "Iframe", "Canvas"):
         return None
     name = " ".join(node.get("name", {}).get("value", "").split())
-    props = {p["name"]: p["value"].get("value") for p in node.get("properties", ())
-             if p["name"] in {"disabled", "required", "readonly", "pressed", "checked", "expanded",
-                              "selected", "editable", "url"}}
+    props = {}
+    for prop in node.get("properties", ()):
+        if prop["name"] in {"disabled", "required", "readonly", "pressed", "checked", "expanded",
+                            "selected", "editable", "url"}:
+            props[prop["name"]] = prop["value"].get("value")
     if role == "generic" and not props.get("editable"):
         return None
     return [key, role, name, props, parent, container]

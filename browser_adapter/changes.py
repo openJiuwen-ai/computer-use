@@ -211,7 +211,7 @@ async def wait_scene(tab, token, final, node=None):
         raise
 
 
-async def _context(tab, frame):
+async def observation_context(tab, frame):
     """Recheck the grant after allocating a world, before installing any listeners."""
     world = await tab.session.send(
         "Page.createIsolatedWorld", {"frameId": frame["id"], "worldName": tab.observation_world}
@@ -226,7 +226,7 @@ async def _context(tab, frame):
 async def feed(tab, frame, mode):
     if mode not in ("start", "read", "stop"):
         raise ValueError("invalid DOM observation mode")
-    tab.observation_context = await _context(tab, frame)
+    tab.observation_context = await observation_context(tab, frame)
     result = await evaluate(tab, tab.observation_context, _FEED % mode)
     return result.get("value", {"active": False})
 
@@ -392,7 +392,7 @@ async def evaluate(tab, context, expression, *, value=True):
 async def arm(tab, frame):
     if not frame.get("id") or not frame.get("loaderId"):
         return None
-    context = await _context(tab, frame)
+    context = await observation_context(tab, frame)
     # A browser turn can include several seconds of inference. The isolated observer
     # must still confirm the document, focus and live state on every reuse.
     lifetime = 30.0
