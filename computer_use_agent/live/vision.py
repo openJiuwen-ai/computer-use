@@ -202,8 +202,9 @@ class FrameSampler:
 class ActionVision:
     """Track the latest candidate frame and sample the final state after an action."""
 
-    def __init__(self, sampler: FrameSampler):
+    def __init__(self, sampler: FrameSampler, *, continuous=True):
         self.sampler = sampler
+        self.continuous = continuous
         self.reference: Frame | None = None
         self.final_observed = False
 

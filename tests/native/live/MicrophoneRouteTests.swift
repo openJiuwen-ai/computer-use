@@ -5,13 +5,31 @@
 //   tests/native/live/MicrophoneRouteTests.swift -o /tmp/test-route && /tmp/test-route
 import AVFoundation
 
+// No output device is opened. Keep the in-memory replay payload for inspection.
+final class AVAudioPlayer {
+    static var played: [Data] = []
+    static var stops = 0
+    static var canPlay = true
+    let data: Data
+
+    init(data: Data) throws { self.data = data }
+    func play() -> Bool {
+        guard Self.canPlay else { return false }
+        Self.played.append(data)
+        return true
+    }
+    func stop() { Self.stops += 1 }
+}
+
 final class AVAudioEngine: NSObject {
     static var starts = 0
     static var active: AVAudioEngine?
+    static var device: (id: AudioDeviceID, name: String)? = (7, "USB 输入")
     let inputNode = Input()
     var isRunning = false
 
     final class Input {
+        let inputDevice = AVAudioEngine.device
         let format = AVAudioFormat(standardFormatWithSampleRate: starts == 0 ? 48000 : 16000, channels: 1)!
         var tap: AVAudioNodeTapBlock?
         func inputFormat(forBus: AVAudioNodeBus) -> AVAudioFormat { format }
@@ -60,6 +78,90 @@ final class AVAudioEngine: NSObject {
 
     enum Failure: Error { case noEngine, unexpectedError(String) }
 
+    static func checkMicTest() async throws {
+        let mic = Microphone(requestAccess: { $0(true) })
+        var frames = [[String: Any]]()
+        let test = MicrophoneTest(microphone: mic, gate: { samples, level in
+            precondition(samples == 1600 && abs(level - 0.25) < 0.001)
+            return 0.015
+        }) { frames.append($0) }
+        test.control("listen", capture: "a")
+        let engine = try await waitForEngine()
+        let source = mic.inputKey
+        precondition(!source.isEmpty)
+        engine.emit()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        test.control("replay", capture: "a")
+        test.control("mute", capture: "stale")
+        precondition(AVAudioPlayer.played.isEmpty && engine.isRunning)
+        // Queue more than five seconds before the main actor can drain the tap.
+        // stop() synchronously delivers the surplus PCM to the original callback.
+        for _ in 0..<53 { engine.emit() }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        precondition(!engine.isRunning && frames.count == 50)
+        var pcm = Data()
+        for (n, frame) in frames.enumerated() {
+            precondition(frame["type"] as? String == "mic_audio" && frame["capture"] as? String == "a")
+            precondition(frame["device"] as? String == "USB 输入")
+            precondition(frame["done"] as? Bool == (n == 49))
+            precondition(frame["gate"] as? Float == 0.015 && abs((frame["level"] as! Float) - 0.25) < 0.001)
+            let bytes = Data(base64Encoded: frame["pcm"] as! String)!
+            precondition(bytes.count == 3200)
+            pcm.append(bytes)
+        }
+        test.control("replay", capture: "stale")
+        precondition(AVAudioPlayer.played.isEmpty)
+        test.control("replay", capture: "a")
+        let wav = AVAudioPlayer.played[0]
+        precondition(wav.count == 44 + 160000 && wav.suffix(pcm.count) == pcm)
+        precondition(wav.prefix(4) == Data("RIFF".utf8) && wav[24..<28] == Data([128, 62, 0, 0]))
+        test.control("mute", capture: "a")
+        test.control("replay", capture: "a")
+        precondition(AVAudioPlayer.stops == 1 && AVAudioPlayer.played.count == 1 && !test.active)
+
+        test.control("listen", capture: "b")
+        let cancelled = try await waitForEngine()
+        precondition(mic.inputKey == source)
+        cancelled.emit()
+        test.control("mute", capture: "b")
+        precondition(frames.count == 50 && !cancelled.isRunning)
+        AVAudioEngine.device = (8, "头戴耳机")
+        test.control("listen", capture: "c")
+        let headset = try await waitForEngine()
+        precondition(mic.inputKey != source)
+        headset.emit()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        precondition(frames.count == 51 && frames.last?["device"] as? String == "头戴耳机")
+        headset.changeRoute()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        precondition(frames.last?["type"] as? String == "mic_sample" && frames.last?["error"] is String)
+        precondition(frames.last?["capture"] as? String == "c" && !test.active)
+
+        mic.start(onChunk: { _, _ in }, onError: { _ in }, onReady: {})
+        let speech = try await waitForEngine()
+        test.control("listen", capture: "busy")
+        test.stop()
+        precondition(frames.last?["error"] is String && frames.last?["capture"] as? String == "busy")
+        precondition(speech.isRunning)
+        mic.stop()
+
+        test.control("listen", capture: "replay-error")
+        let next = try await waitForEngine()
+        for _ in 0..<50 { next.emit() }
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        AVAudioPlayer.canPlay = false
+        test.control("replay", capture: "replay-error")
+        precondition(!test.active && frames.last?["error"] as? String == "无法回放录音，请检查声音输出设备。")
+        precondition(frames.last?["capture"] as? String == "replay-error")
+
+        test.control("listen", capture: "stalled")
+        let stalled = try await waitForEngine()
+        stalled.emit()
+        try await Task.sleep(nanoseconds: 4_500_000_000)
+        precondition(!test.active && !stalled.isRunning, "A stalled device must relinquish microphone ownership")
+        precondition(frames.last?["capture"] as? String == "stalled" && frames.last?["error"] is String)
+    }
+
     static func main() async throws {
         var permissions = 0
         let mic = Microphone(requestAccess: { permissions += 1; $0(true) })
@@ -71,12 +173,14 @@ final class AVAudioEngine: NSObject {
         }
         begin()
         let first = try await waitForEngine()
+        let firstFormat = mic.inputKey
         first.emit()  // Queued before the engine stopped, but delivered after the route was invalidated.
         first.changeRoute()
         first.changeRoute()
         try await Task.sleep(nanoseconds: 30_000_000)
         if let error = errors.first { throw Failure.unexpectedError(error) }
         let headset = try await waitForEngine()
+        precondition(mic.inputKey != firstFormat, "Input format change must reset speech level history")
         precondition(headset !== first && permissions == 1 && events.isEmpty)
         precondition(first.inputNode.tap == nil && headset.inputNode.format.sampleRate == 16000)
         headset.emit()
@@ -123,5 +227,6 @@ final class AVAudioEngine: NSObject {
         await Task.yield()
         precondition(events.dropFirst(prior) == ["pcm-3200"], "Stop discarded PCM captured before ready")
         precondition(AVAudioEngine.active == nil && short.inputNode.tap == nil)
+        try await checkMicTest()
     }
 }

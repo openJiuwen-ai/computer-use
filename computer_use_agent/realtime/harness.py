@@ -62,11 +62,9 @@ class RealtimeTool(Tool):
 class RealtimeTurn:
     def __init__(self, args, metrics, vision, check_target, tool_started, checking):
         self.runtime: RealtimeRuntime
-        self.revision = 0
         self.skipped = None
         self.remaining = args.max_calls
         self.pending = deque()
-        self.final_results = {}
         self.failure = None
         self.stopped = asyncio.Event()
         self.client_id = uuid4().hex
@@ -126,7 +124,6 @@ class RealtimeTurn:
         self._check_active()
         self.task = DesktopTask(self.executor, self.task.on_check)
         self.executor.start_follow_up()
-        self.final_results = {}
         await self.run(self.runtime, None)
 
     def _check_active(self):
@@ -158,32 +155,17 @@ class RealtimeTurn:
             self.failure = error
             raise
 
+    @property
+    def final_results(self):
+        return self.task.final_results
+
     async def _decision(self):
-        while True:
-            reply = await self.runtime.next_decision()
-            self._check_active()
-            if self.runtime.revision != self.revision:
-                self.revision = self.runtime.revision
-                self.executor.new_goal()
-            handled = await self.task.review(
-                self.runtime,
-                reply.calls,
-                remaining=self.remaining,
-                final_frame=bool(self.runtime.vision and self.runtime.vision.final_observed),
-            )
-            if not handled:
-                break
-            if self.task.outcome == "unverified" and await self.runtime.defer_limit(reply.calls):
-                self.task.outcome = None
-                continue
-            if self.task.outcome is not None:
-                accepted = self.task.outcome != "unverified"
-                receipt = json.dumps({"success": accepted, "status": self.task.outcome})
-                self.final_results = {call.call_id: receipt for call in reply.calls}
-                return AssistantMessageChunk(content=self.task.message or "结果未核实。", finish_reason="stop")
-        if any(call.name not in {tool.name for tool in self.executor.tools} for call in reply.calls):
+        actions = await self.task.next_calls(self.runtime, self.remaining, self._check_active)
+        if not actions:
+            return AssistantMessageChunk(content=self.task.message or "结果未核实。", finish_reason="stop")
+        if any(call.name not in {tool.name for tool in self.executor.tools} for call in actions):
             raise ValueError("Unknown realtime desktop tool")
-        self.pending.extend(enumerate(reply.calls))
+        self.pending.extend(enumerate(actions))
         self.skipped = None
         calls = [
             ToolCall(
@@ -193,7 +175,7 @@ class RealtimeTurn:
                 type="function",
                 arguments=json.dumps(c.arguments, ensure_ascii=False),
             )
-            for i, c in enumerate(reply.calls)
+            for i, c in enumerate(actions)
         ]
         return AssistantMessageChunk(content="", tool_calls=calls, finish_reason="tool_calls")
 

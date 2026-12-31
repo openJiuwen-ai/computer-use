@@ -7,7 +7,6 @@ import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .executor import DesktopExecutor
 from .session import FunctionCall, ToolSpec
 
 if TYPE_CHECKING:
@@ -65,13 +64,40 @@ _REMINDER = (
 class DesktopTask:
     """One controller per request, sharing a single correction allowance across all steps."""
 
-    def __init__(self, executor: DesktopExecutor, on_check: Callable[[], None]):
+    def __init__(self, executor, on_check: Callable[[], None]):
         self.executor = executor
         self.on_check = on_check
         self.outcome = None
         self.message = ""
         self.corrections = 0
         self._desktop_requested = False
+        self.revision = 0
+        self.final_results = {}
+
+    async def next_calls(self, runtime: "RealtimeRuntime", remaining, check_active=None):
+        """Both desktop protocols share speech revisions, retries, limits and final receipts."""
+        while True:
+            reply = await runtime.next_decision()
+            if check_active:
+                check_active()
+            if runtime.revision != self.revision:
+                self.revision = runtime.revision
+                self.executor.new_goal()
+            handled = await self.review(
+                runtime,
+                reply.calls,
+                remaining=remaining,
+                final_frame=bool(runtime.vision and runtime.vision.final_observed),
+            )
+            if not handled:
+                return reply.calls
+            if self.outcome == "unverified" and await runtime.defer_limit(reply.calls):
+                self.outcome = None
+                continue
+            if self.outcome is not None:
+                receipt = json.dumps({"success": self.outcome != "unverified", "status": self.outcome})
+                self.final_results = {call.call_id: receipt for call in reply.calls}
+                return ()
 
     def _evidence(self, quote, final_frame):
         if not isinstance(quote, str) or not quote.strip():
@@ -152,10 +178,7 @@ class DesktopTask:
                 "An unsuccessful lookup does not prove absence. Read again or explain the blocker."
             )
         elif calls:
-            # A fresh observation may allow a retry, but cannot make an external script eligible.
-            refusals = [self.executor.refusal(call) for call in calls]
-            first = next((i for i, item in enumerate(refusals) if item is None), len(calls))
-            requested = sum(item is None or item.kind != "script_policy" for item in refusals[first:])
+            requested, refusal = self.executor.review_batch(calls)
             if remaining is not None and requested > remaining:
                 self.outcome = "unverified"
                 self.executor.report.limit(remaining, requested)
@@ -164,8 +187,8 @@ class DesktopTask:
             if any(self.executor.would_replay(call) for call in calls):
                 reason = "An earlier action may already have taken effect. Inspect the destination before acting again."
                 rejection = "replay"
-            elif first == len(calls):
-                rejection, reason = refusals[0]
+            elif refusal:
+                rejection, reason = refusal
             else:
                 return False
 

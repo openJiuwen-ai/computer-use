@@ -7,23 +7,27 @@ enum DictationEvent {
     case activity(TimeInterval?, audible: Bool, confirmed: Bool)
     case pause(Int, endSample: Int)
     case finishing
-    case drained
+    case drained(limitReached: Bool)
     case transcript(String, final: Bool, endSample: Int? = nil, resetHypothesis: Bool = false)
     case turnEnd(String, endSample: Int)
     case progress(endSample: Int, resetHypothesis: Bool)
     case skipped(String, selectionFailed: Bool = false)
-    case failure(String)
+    case failure(String, draft: String? = nil, limitReached: Bool = false)
 }
 
 @MainActor protocol PanelMicrophone {
     var capturedAt: TimeInterval? { get }
+    var inputKey: String { get }
     func start(
         onChunk: @escaping (Data, Float) -> Void, onError: @escaping (String) -> Void, onReady: @escaping () -> Void)
     func flushAvailable()
     func stop()
 }
 
-extension PanelMicrophone { var capturedAt: TimeInterval? { nil } }
+extension PanelMicrophone {
+    var capturedAt: TimeInterval? { nil }
+    var inputKey: String { "" }
+}
 extension Microphone: PanelMicrophone {}
 
 /// Base64 may consist entirely of slashes. Avoid doubling a buffered audio frame on the wire.

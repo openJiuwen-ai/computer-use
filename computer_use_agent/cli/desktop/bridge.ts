@@ -35,6 +35,8 @@ export class Bridge {
     if (this.asyncAgent && !this.background) this.ports.passive?.(active);
   }
   private capture = "";
+  private micTest = "";
+  private drainingDraft = "";
   private preparing = false;
   private preparationText = "";
   private downloading = false;
@@ -84,7 +86,7 @@ export class Bridge {
     this.ports.host(message);
   }
 
-  private listen(error?: string) {
+  private listen(error?: string, draft?: string) {
     this.ports.view({
       type: "voice",
       active: !!this.capture && !this.preparing,
@@ -94,6 +96,7 @@ export class Bridge {
       text: this.text,
       preparationText: this.preparationText,
       error,
+      ...(draft ? { draft } : {}),
       remaining: this.waiting ? 5 : undefined,
     });
   }
@@ -121,8 +124,8 @@ export class Bridge {
     this.text = "";
   }
 
-  private cancelPreparation() {
-    // No audio is ready yet. Cancel only this opening and let older captures finish.
+  private discardCurrentCapture() {
+    // Drop only this recording. Older captures can still finish their own drains.
     const recording = this.recordings.get(this.capture);
     this.ports.native({ action: "mute", capture: this.capture });
     if (recording) void this.dictationEvent(recording, { type: "drained" });
@@ -180,7 +183,7 @@ export class Bridge {
       return;
     }
     const serial = ++this.pending;
-    const target = await this.ports.foreground();
+    const target = this.asyncAgent && !this.background ? {} : await this.ports.foreground();
     if (serial !== this.pending) return;
     this.write({ action: "start", id, kind, text, listening: !!this.capture, ...target });
   }
@@ -250,9 +253,26 @@ export class Bridge {
     this.ports.native({ action: "warm" });
   }
 
+  private testMicrophone(msg: Frame) {
+    const { request, op } = msg;
+    if ((!this.windows && this.realtime) || typeof request !== "string" || !request) return;
+    if (op === "start") {
+      if (this.busy || this.switching || this.capture || this.recordings.size || this.micTest) {
+        return this.ports.view({type: "mic_sample", capture: request, error: "请等待任务结束并关麦。"});
+      }
+      this.micTest = request;
+      this.ports.native({action: "listen", testMic: true, capture: request});
+    } else if (request === this.micTest && (op === "stop" || op === "replay")) {
+      if (op === "stop") this.micTest = "";
+      this.ports.native({action: op === "stop" ? "mute" : "replay", testMic: true, capture: request});
+    }
+  }
+
   command(msg: Frame) {
     const { action, request } = msg;
     switch (action) {
+      case "mic_test":
+        return this.testMicrophone(msg);
       case "voice_settings":
         return this.voiceCommand(msg);
       case "model_capabilities":
@@ -294,7 +314,8 @@ export class Bridge {
       case "test_model":
       case "default_model":
       case "delete_model": {
-        const management = action === "test_model" || action === "default_model" || action === "delete_model";
+        const saveProfile = this.asyncAgent && action === "save_model" && msg.protocol === "realtime";
+        const management = saveProfile || action === "test_model" || action === "default_model" || action === "delete_model";
         const type = management ? "model_result" : action === "new_session" ? "session" : "mode";
         if (this.busy || this.capture || this.recordings.size || this.switching || typeof request !== "string") {
           this.ports.view({ type, request, success: false, text: "请等待任务结束并关麦。" });
@@ -337,11 +358,17 @@ export class Bridge {
       case "stop":
         this.stop();
         break;
+      case "insert_quiet":
+        if (!this.realtime && this.capture && this.capture === msg.capture && !this.speaking)
+          this.discardCurrentCapture();
+        return;
       case "mic":
+        if (this.micTest) return;
         if (this.capture) {
           if (!this.background) this.ports.releaseFocus();
           if (this.realtime) return this.mute();
-          if (this.preparing) return this.cancelPreparation();
+          if (this.preparing) return this.discardCurrentCapture();
+          this.drainingDraft = this.capture;
           this.ports.native({ action: "drain", capture: this.capture });
           this.capture = this.text = "";
           this.preparing = this.speaking = this.waiting = false;
@@ -349,11 +376,12 @@ export class Bridge {
         }
         if (this.switching || this.downloading) return;
         if (!this.background) this.ports.releaseFocus();
+        this.drainingDraft = "";
         this.capture = randomUUID();
         this.preparing = this.windows;
         if (!this.realtime) {
           this.write({ type: "mic_open", capture: this.capture });
-          const recording = new LocalCapture(this.capture, this.dev, this.asyncAgent);
+          const recording = new LocalCapture(this.capture, this.dev);
           if (this.recordings.size || (this.busy && this.linked && !this.stopping)) {
             recording.guard(() => this.releaseGuard(recording));
             if (this.busy && !this.stopping) {
@@ -394,6 +422,10 @@ export class Bridge {
 
   private async dictationEvent(recording: LocalCapture, msg: Frame) {
     const active = recording.id === this.capture;
+    if (msg.type === "quiet_draft" || msg.type === "low_input") {
+      if (active || (msg.type === "quiet_draft" && recording.id === this.drainingDraft)) this.ports.view(msg);
+      return;
+    }
     if (msg.type === "preparing" && active) {
       this.preparing = true;
       return this.listen();
@@ -412,20 +444,29 @@ export class Bridge {
     }
     if (msg.type === "activity") recording.activity();
     const end = msg.type === "drained" || msg.type === "failure";
+    // Stop discards a particular utterance. A new capture can precede the next task.
+    const discarded = recording.discarded;
+    const draft = msg.type === "failure" && !discarded && (active || recording.id === this.drainingDraft)
+      && typeof msg.draft === "string" ? msg.draft.trim() : "";
     let error: string | undefined;
     if (msg.type === "transcript" || msg.type === "skipped" || msg.type === "pause" || msg.type === "progress" || end) {
-      const frame = recording.accept(msg);
+      const delivery = recording.accept(msg);
+      const frame = delivery?.frame;
       if (!frame && msg.type === "progress" && !msg.resetHypothesis) return;
-      // Retain the submitted prefix, but tell the user when the remaining audio was lost.
-      if (msg.selectionFailed && msg.error) error = String(msg.error);
-      else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
-      else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
-      if (frame && (!this.asyncAgent || frame.event === "final") &&
-          !this.stopping && (this.busy || (this.token && this.linked))) {
-        this.busy = this.linked = true;
-        const { text, capture, utterance } = frame;
-        this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
-        this.write({ ...frame, id: this.token });
+      if (!discarded) {
+        if ((msg.selectionFailed || end) && msg.error) error = String(msg.error);
+        else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
+        else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
+      }
+      if (delivery && !this.stopping && (this.busy || (this.token && this.linked))) {
+        // A model error may precede the final transcript. The host still needs
+        // the confirmation, but it won't run again or emit another terminal status.
+        if (this.busy || delivery.changed) {
+          this.busy = this.linked = true;
+          const { text, capture, utterance } = delivery.frame;
+          this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
+        }
+        this.write({ ...delivery.frame, id: this.token });
       } else if (frame?.text) await this.begin(String(frame.text), true, frame);
     }
     if (this.dev && this.busy && !this.stopping) {
@@ -442,22 +483,32 @@ export class Bridge {
       if (!this.busy && !this.recordings.size) this.linked = false;
     }
     if (active) {
-      this.text = this.dev || this.asyncAgent ? recording.draft : "";
+      this.text = this.dev ? recording.draft : this.asyncAgent ? recording.caption : "";
       this.speaking = recording.speaking;
       this.clearDeadline();
     }
-    if (active || error) this.listen(error);
+    if (active || error) this.listen(error, draft);
     if (end) this.flushText();
     if (!this.busy && this.linked && !this.stopping) this.followUp();
   }
 
   // Consume native messages in order, including buffered audio while resolving the initial foreground.
   async native(msg: Frame) {
+    // On Mac, losing the native helper also ends the test. Windows tests own a separate worker.
+    if (!this.windows && this.micTest && msg.type === "unavailable") {
+      this.ports.view({ type: "mic_sample", capture: this.micTest, error: "麦克风测试中断，请重试。" });
+      this.micTest = "";
+    }
+    if (msg.type === "mic_sample") {
+      if (!this.micTest || msg.capture !== this.micTest) return;
+      if (msg.error) this.micTest = "";
+      return this.ports.view(msg);
+    }
     if (msg.type === "voice_model") {
       if (!this.realtime) {
         this.downloading = msg.downloading === true;
         // A long download must not leave a pending request that opens the mic much later.
-        if (this.downloading && this.capture && this.preparing) this.cancelPreparation();
+        if (this.downloading && this.capture && this.preparing) this.discardCurrentCapture();
         this.ports.view(msg);
       }
       return;
@@ -574,10 +625,10 @@ export class Bridge {
       }
     }
     if (msg.generation !== this.generation) return;
-    if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id))
+    if ((msg.type === "mode" && msg.success) || (msg.type === "status" && !msg.id) || msg.type === "config") {
       this.asyncAgent = msg.asyncAgent === true;
-    if (this.asyncAgent && (msg.type === "mode" && msg.success || msg.type === "status" && !msg.id))
-      this.background = msg.executionMode === "background";
+      this.background = this.asyncAgent && msg.executionMode === "background";
+    }
     if (msg.type === "status" && !msg.id && msg.configured === false) {
       // The user may have submitted while the host was still constructing its first client.
       if (this.capture || this.recordings.size) this.mute();
@@ -616,6 +667,9 @@ export class Bridge {
         this.busy = false;
         if (this.realtime && this.capture) this.mute();
         else if (!this.stopping) {
+          // The host's physical stop shortcut bypasses command("stop"). Its late
+          // transcript must not restart the stopped instruction.
+          if (this.asyncAgent && !this.realtime && msg.outcome === "stopped") this.cancelLocal(true);
           this.linked = !!this.capture || !!this.recordings.size;
           this.followUp();
         }

@@ -8,6 +8,8 @@ import AppKit
     private let output: PanelOutput
     private let microphone = Microphone()
     private lazy var speech = VoiceCapture(microphone: microphone, send: send)
+    private var testPause = SpeechPause()
+    private lazy var micTest = MicrophoneTest(microphone: microphone, gate: testGate, send: send)
 
     private lazy var foreground = ForegroundTracker(
         panel: parentPID,
@@ -78,6 +80,7 @@ import AppKit
             free(line)
             fclose(stream)
             DispatchQueue.main.async {
+                service.micTest.stop()
                 service.speech.stop()
                 NSApp.terminate(nil)
             }
@@ -91,7 +94,20 @@ import AppKit
         if let data = panelFrame(event) { output.send(data) }
     }
 
+    private func testGate(samples: Int, level: Float) -> Float {
+        let onset = DictationStream.minimumOnset
+        _ = testPause.accept(samples: samples, rms: level, minimumOnset: onset)
+        return max(testPause.threshold, onset)
+    }
+
     private func receive(_ frame: [String: Any]) {
+        if frame["testMic"] as? Bool == true {
+            if let action = frame["action"] as? String, let key = frame["capture"] as? String {
+                if action == "listen" && !micTest.active { testPause = SpeechPause() }
+                micTest.control(action, capture: key)
+            }
+            return
+        }
         switch frame["action"] as? String {
         case "front":
             guard let request = frame["request"] as? String else { return }
@@ -110,6 +126,10 @@ import AppKit
         case "decoded": speech.decoded(frame)
         case "listen":
             if let key = frame["capture"] as? String {
+                guard !micTest.active else {
+                    send(["type": "failure", "capture": key, "error": "请先结束麦克风测试。"])
+                    return
+                }
                 speech.start(key, realtime: frame["realtime"] as? Bool == true, activeTask: frame["activeTask"] as? Bool == true)
             }
         case let action?:

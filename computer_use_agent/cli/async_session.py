@@ -16,6 +16,7 @@ import httpx
 
 from computer_use_agent.async_agent.common import PROVIDERS, ModelTimeout, resolve_provider
 from computer_use_agent.async_agent.history import DEFAULT_COMPACT_WAIT_TOKENS, valid_wait_tokens
+from computer_use_agent.turn_updates import turn_updates
 
 from . import config
 from .desktop_activity import Activity, DesktopInput, activity_root, clean_logs, export_activity, log_stats
@@ -375,6 +376,10 @@ class AsyncSession:
         elif kind == "model_progress" and self.phase.startswith("slow"):
             self.status("生成回复中", phase="answering")
         elif kind == "answer_delta" and self.answer_for == (self.revision, data.get("call")):
+            if self.inputs.blocked or self.inputs.unfinished:
+                # Once the prefix was withheld, only the complete answer is usable.
+                self.answer_for = None
+                return
             self.publish({"type": "answer_delta", "id": str(self.revision), "text": data["text"]})
         elif kind == "submitted":
             if (data.get("command") or {}).get("op") in ("list_apps", "list_windows"):
@@ -388,6 +393,7 @@ class AsyncSession:
 
     def _stop(self):
         self.pending.clear()
+        self.inputs.release()
         self.inputs = SpeechInput()
         self._cancel_timer()
         self.stopping = True
@@ -401,21 +407,52 @@ class AsyncSession:
         if text is None:
             self._stop()
             return
+        if not self.busy:
+            self.inputs = SpeechInput()
+        elif self.inputs.unfinished or self.inputs.changed:
+            self.inputs.append(text)
+            self.answer_for = None
+            self.status("已收到补充", phase="updated")
+            return
         self._append(text)
 
     async def receive(self, event):
         if event.get("type") == "desktop_input" and self.input_owner:
             self.input_owner.receive(event)
             return
-        # Dictation drafts can change before the final utterance.
-        if event.get("type") != "speech" or event.get("event") != "final":
+        if self.closed:
+            return
+        if event.get("type") == "speech_gate":
+            if not self.busy or event.get("id") != str(self.revision):
+                return
+            capture = event.get("capture")
+            if isinstance(capture, str) and capture:
+                self.inputs.gate(capture, event.get("waiting") is True)
+            return
+        if event.get("type") != "speech":
             return
         start = event.get("start") is True
-        if event.get("id") != str(self.revision + int(start)) or not self.inputs.receive(event):
+        if event.get("id") != str(self.revision + int(start)):
             return
         if start:
+            inputs = SpeechInput.start(event)
+            if inputs is None:
+                return
+            self.inputs = inputs
             self.revision += 1
-        self._append(event["text"].strip())
+        elif not self.revision or not self.inputs.receive(event):
+            return
+        # A correction replaces a phrase in the active snapshot. Sending its text as a
+        # separate user message would leave both the old and new instructions active.
+        if self.inputs.changed or self.inputs.held:
+            self.answer_for = None
+        if self.agent is None:
+            self.inputs = SpeechInput()
+            self.status("请先配置模型密钥。", "blocked")
+        elif not self.busy and self.inputs.changed:
+            self.worker = asyncio.create_task(self._consume())
+        elif self.busy and self.inputs.changed:
+            self.status("已收到补充", phase="updated")
 
     def _append(self, text):
         if self.agent is None:
@@ -431,21 +468,29 @@ class AsyncSession:
             self.worker = asyncio.create_task(self._consume())
 
     async def _consume(self):
-        if self.stopping and not self.pending:
+        if self.stopping and not self.pending and not self.inputs.changed:
             self.status(_STOPPED, "stopped")
-        while self.pending and not self.closed:
+        while (self.pending or self.inputs.changed) and not self.closed:
             self.stopping = False
+            await self.inputs.wait_ready()
+            if self.stopping and (self.pending or self.inputs.changed):
+                # A new task arrived before the stopped capture's wait unwound.
+                continue
+            if self.closed or self.stopping:
+                self.status(_STOPPED, "stopped")
+                return
             self.missing_ax = False
             self.turn += 1
             self.event_cursor = 0
             self.upload_slow = False
             self.activity.start(self.turn)
-            goal = "\n".join(self.pending)
+            goal = "\n".join(filter(None, [*self.pending, self.inputs.take()]))
             self.pending.clear()
             self.status("观察中", phase="observing")
             shortcut = None
             if sys.platform == "darwin" and os.getenv("COMPUTER_USE_MACOS_PASSIVE_WINDOW"):
                 shortcut = asyncio.create_task(_watch_escape(self._stop))
+            updates = turn_updates.set(self.inputs)
             try:
                 result = await self.agent.run(goal)
                 answer, outcome = result.get("answer"), "answered"
@@ -458,18 +503,20 @@ class AsyncSession:
                     answer += "已派发的操作可能生效，请核对窗口。"
                 outcome = "error"
             finally:
+                turn_updates.reset(updates)
                 if shortcut:
                     shortcut.cancel()
                     await asyncio.gather(shortcut, return_exceptions=True)
             self._cancel_timer()
             self.activity.finish(self.turn, outcome, self.event)
-            if not self.pending:
+            if not self.pending and not self.inputs.changed:
                 self.status(answer or _UNCONFIRMED, outcome if answer else "unverified")
 
     async def close(self):
         self._cancel_timer()
         self.closed = True
         self.pending.clear()
+        self.inputs.release()
         if self.agent:
             self.agent.stop()
             if self.worker:

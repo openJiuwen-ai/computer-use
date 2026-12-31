@@ -38,7 +38,7 @@ function inspectModel() {
   const request = modelSetup.request = crypto.randomUUID();
   window.clearTimeout(inspectTimer);
   element("capabilityHint").textContent = "";
-  if (!baseUrl || !model) return;
+  if (protocol === "realtime" || !baseUrl || !model) return;
   inspectTimer = window.setTimeout(() => {
     bridge.send({ action:"model_capabilities", request, baseUrl, model, protocol });
   }, 160);
@@ -79,7 +79,7 @@ function modelListView(deleting = "") {
       <div class="row">
         ${choice.editable ? button("edit-" + index, t("编辑"), t("编辑模型")) : ""}
         ${preferred ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
-        ${current ? "" : button("delete-" + index, t("删除"), t("删除模型"), "danger")}
+        ${current || settings.models.length === 1 ? "" : button("delete-" + index, t("删除"), t("删除模型"), "danger")}
       </div></section>`;
   }).join("");
 }
@@ -161,7 +161,11 @@ function syncProtocol() {
   modelInput("baseUrl").placeholder = workspace ? t("填写工作空间 ID 或完整地址") :
     realtime ? realtimeUrl : "https://example.com/v1";
   const hint = element("modelHint");
-  if (realtime) {
+  const saveOnly = realtime && settings.asyncAgent && modelSetup.editing?.id !== settings.current.id;
+  element("saveModel").textContent = saveOnly ? t("保存配置") : t("保存并使用");
+  if (realtime && settings.asyncAgent) {
+    hint.textContent = t("测试仅建立连接。开麦后会发送原始语音。前台使用全局键鼠，发送桌面截图和无障碍信息。后台共享目标窗口画面。");
+  } else if (realtime) {
     hint.textContent = t("测试仅建立实时连接。开麦后，所选服务会收到原始语音与共享画面。");
   } else if (settings.asyncAgent) {
     hint.textContent = t("测试发送合成图和文字。前台使用全局键鼠，执行时会发送指令、截图和无障碍信息。");
@@ -187,10 +191,10 @@ function openModelForm(choice?: ModelChoice) {
   modelInput("modelName").value = choice?.model ?? "";
   modelInput("modelLabel").value = choice?.label === choice?.model ? "" : choice?.label ?? "";
   const protocol = modelSelect("protocol");
-  protocol.disabled = settings.chatOnly;
+  protocol.disabled = settings.chatOnly || !!(choice && desktopRealtime(choice));
   for (const option of protocol.options) {
     option.hidden = settings.chatOnly ? option.value !== "chat_completions" :
-      settings.asyncAgent ? option.value === "realtime" : option.value === "auto";
+      settings.asyncAgent ? !!choice && !desktopRealtime(choice) && option.value === "realtime" : option.value === "auto";
   }
   protocol.value = settings.chatOnly ? "chat_completions" : choice?.protocol || (settings.asyncAgent ? "auto" : "chat_completions");
   modelSelect("region").value = choice?.region || "cn-beijing";
@@ -287,16 +291,22 @@ function modelAction(action: string) {
 function modelResult(event: PanelEvent) {
   if (!modelSetup.pending || event.request !== settings.switching) return;
   const connected = settings.asyncAgent && modelSetup.pending === "test_model" && event.success;
+  const saved = modelSetup.pending === "save_model";
   settings.switching = modelSetup.pending = "";
   if (event.success) {
     modelSetup.deleting = "";
     if (Array.isArray(event.models)) {
-      settings.models = event.models;
+      settings.models = event.models as ModelChoice[];
+      settings.current = settings.models.find(model => model.id === settings.current.id) ?? settings.current;
       for (const id of drafts.keys()) {
         if (!settings.models.some(m => m.id === id)) drafts.delete(id);
       }
     }
     if (typeof event.defaultModel === "string") settings.defaultModel = event.defaultModel;
+    if (saved && !settings.current.id) {
+      closeModelSettings();
+      ui.menu = "model";
+    } else if (saved) showModelList();
   }
   modelFeedback(connected ? t("连接成功") : hostText(event.text), !event.success);
 }
@@ -314,7 +324,7 @@ function bindModelForm() {
   const region = modelSelect("region");
   function preset(event: Event) {
     const wasRealtime = modelSetup.realtime;
-    if (event.target === provider && settings.asyncAgent && !settings.chatOnly) protocol.value = "auto";
+    if (event.target === provider && settings.asyncAgent && !settings.chatOnly && !wasRealtime) protocol.value = "auto";
     syncProtocol();
     // Chat Completions and Responses share connection fields.
     if (event.target === protocol && wasRealtime === modelSetup.realtime) return inspectModel();

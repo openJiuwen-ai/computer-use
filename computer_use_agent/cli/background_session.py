@@ -55,32 +55,9 @@ def background_settings(value):
     )
 
 
-class _FinalInputs(SpeechInput):
-    """The desktop panel only sends confirmed speech. Consume each update once, in arrival order."""
-
-    def append(self, text):
-        self.typed = "\n".join(filter(None, (self.typed, text)))
-        self.changed = True
-
-    def receive(self, event):
-        if event.get("event") != "final":
-            return None
-        accepted = super().receive(event)
-        if accepted:
-            phrase = self.phrases[event["capture"], event["utterance"]]
-            self.append(phrase.describe(len(self.phrases)))
-        return accepted
-
-    def take(self):
-        text, self.typed = self.typed, ""
-        self.changed = self.confirmed = False
-        return text
-
-
 class BackgroundSession(Session):
     scope_hint = "后台操作 · 禁止全局键鼠"
     execution_mode = "background"
-    input_type = _FinalInputs
 
     def __init__(self, agent, publish, *, settings, model, **options):
         from .desktop_activity import BackgroundActivity, sdk_log_root
@@ -134,7 +111,7 @@ class BackgroundSession(Session):
         # The physical shortcut has no corresponding Bridge revision.
         if self.current and not self.current.done() and not self.current.cancelling():
             self.inputs.release()
-            self.inputs = self.input_type()
+            self.inputs = SpeechInput()
             self.signal.set()
             self.current.cancel()
 
