@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from computer_use.browser.schema import INPUT_SCHEMA
+from computer_use_mcp.browser import project
 from openjiuwen.core.single_agent import create_agent_session
 
-from computer_use.browser.schema import INPUT_SCHEMA
 from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
-from computer_use_mcp.browser import project
 
 from .conftest import answer, tool_call
 
@@ -412,3 +412,199 @@ def test_zero_limit_named_query_explains_missing_rows():
 
     action = {"kind": "snapshot", "domWatch": "records", "recordQuery": {"limit": 0, "return": ["title"]}}
     assert "Omit limit" in query_guidance(action, {"status": "ok", "value": {"records": []}})
+
+
+def test_authorized_browser_is_local_exclusive_and_cannot_reset_into_unrestricted_tools(monkeypatch):
+    from computer_use import browser
+
+    from computer_use_agent import McpConfig
+
+    access = browser.BrowserAccess(
+        pages=("https://one.example/cart",), endpoint="ws://127.0.0.1:1234/devtools/browser/sensitive-endpoint"
+    )
+    config = AgentConfig(browser=True, browser_backend="cdp", browser_timeout_ms=60000)
+    calls, events = [], []
+
+    class Session:
+        def __init__(self, **options):
+            calls.append(options)
+
+        def perform(self, action, **options):
+            assert options["timeout_ms"] == 60000
+            calls.append(action)
+            return {"status": "ok", "value": "private observation", "attempts": []}
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(browser, "BrowserSession", Session)
+
+    async def run():
+        async with ComputerUseToolkit(config, access=access, on_event=lambda k, v: events.append(v)) as tools:
+            original = tools.connection
+            (card,) = (tool.card for tool in tools.tools)
+            assert card.name == "browser_action" and access.pages[0] in card.description
+            assert "sensitive-endpoint" not in str(card) + tools.system_prompt + repr(original.config)
+            assert "inspectImage" not in tools.system_prompt
+            with pytest.raises(ValueError, match="browser_action"):
+                await tools.call("computer_use", {"code": "pass"})
+            with pytest.raises(ValueError, match="browser_action"):
+                await original.call("computer_use_reset", {})
+            async with original.activity_turn() as turn:
+                request = {"kind": "navigate", "url": access.pages[0]}
+                result = await turn.run(tools.call(card.name, request, before_dispatch=lambda: False))
+                assert not result.success and not calls
+                result = await turn.run(tools.call(card.name, request, before_dispatch=lambda: True))
+                assert result.success and "private observation" in result.data["content"]
+            assert not (await tools.call(card.name, {"kind": "secret"})).success
+            assert calls[0]["access"] is access and calls[1] == request
+            assert (await tools.reset()).success
+            assert tools.connection is original
+            with pytest.raises(RuntimeError, match="closed"):
+                await original.start()
+        assert calls[-1] == "close" and len(calls) == 3
+        assert not any(s in str(events) for s in ("secret", "private observation", access.pages[0], access.endpoint))
+
+    asyncio.run(run())
+    for bad in (AgentConfig(), AgentConfig(browser=True),
+                AgentConfig(browser=True, browser_backend="cdp", browser_with_desktop=True),
+                AgentConfig(browser=True, browser_backend="cdp", mcp=McpConfig(command="custom")),
+                AgentConfig(browser=True, browser_backend="cdp", continuous_observation=True)):
+        with pytest.raises(ValueError):
+            ComputerUseToolkit(bad, access=access)
+
+
+def test_combined_browser_and_desktop_are_lazy_and_keep_separate_receipts(monkeypatch):
+    from types import SimpleNamespace
+
+    calls, events = [], []
+
+    class Session:
+        def __init__(self, **options):
+            calls.append(options)
+
+        def perform(self, action, **kwargs):
+            return {"status": "ok", "attempts": [], "value": "private webpage"}
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setitem(sys.modules, "computer_use.browser", SimpleNamespace(BrowserSession=Session))
+
+    async def run():
+        config = AgentConfig(browser=True, browser_backend="cdp", browser_with_desktop=True)
+        async with ComputerUseToolkit(config, on_event=lambda k, v: events.append(v)) as tools:
+            assert {t.card.name for t in tools.tools} >= {"computer_use", "computer_use_reset", "browser_action"}
+            assert "browser_action" in tools.system_prompt and "computer_use" in tools.system_prompt
+            assert not calls and tools.connection.session is None
+            read = await tools.call("browser_action", {"kind": "snapshot"})
+            assert read.success and read.data["receipt"]["value"] == "private webpage"
+            assert "private webpage" not in str(events)
+            assert tools.connection.session is None and len(calls) == 1
+            previous = tools.connection
+            assert (await tools.reset()).success
+            assert tools.connection is not previous and calls[-1] == "closed"
+            assert (await tools.call("browser_action", {"kind": "snapshot"})).success
+        assert len(calls) == 4 and calls[-1] == "closed"
+
+    asyncio.run(run())
+
+
+def test_agent_keeps_approved_pages_in_memory_and_sends_only_read_tools(model_server, tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    from computer_use import browser
+
+    pages = ("https://one.example/", "https://two.example/cart")
+    endpoint = "ws://127.0.0.1:1234/devtools/browser/secret"
+    access = browser.BrowserAccess(pages=pages, endpoint=endpoint)
+    server = model_server([_action("navigate", url=pages[1]), _action("snapshot"), answer("Found one product.")])
+    calls = []
+
+    class Session:
+        def __init__(self, **options):
+            assert options["access"] is access and not options["native"]
+
+        def perform(self, action, **kwargs):
+            calls.append(action)
+            return {"status": "ok", "value": "One product" if action["kind"] == "snapshot" else {}, "attempts": []}
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setattr(browser, "BrowserSession", Session)
+
+    async def run():
+        config = AgentConfig(browser=True, browser_backend="cdp", workspace=str(tmp_path), allow_global_input=False)
+        for extras in ({"enable_sys_operation": True}, {"tools": [object()]}, {"mcps": ["remote"]}):
+            with pytest.raises(ValueError):
+                create_agent(server.model(), config=config, access=access, **extras)
+        async with create_agent(
+            server.model(), config=config, access=access, tool_owner_id=uuid4().hex,
+            auto_create_workspace=False, enable_sys_operation=False,
+        ) as agent:
+            assert agent.request_images is None
+            await agent.invoke({"query": "What is in my shopping cart?"}, session=create_agent_session(card=agent.card))
+
+    asyncio.run(run())
+    assert calls == [{"kind": "navigate", "url": pages[1]}, {"kind": "snapshot"}, "closed"]
+    assert not server.replies
+    assert "One product" in json.dumps(server.requests[-1]["messages"])
+    for request in server.requests:
+        assert endpoint not in json.dumps(request)
+        assert [t["function"]["name"] for t in request["tools"]] == ["browser_action"]
+        assert all(page in request["tools"][0]["function"]["description"] for page in pages)
+
+
+def test_authorized_browser_cancellation_stops_worker_and_closes_once(monkeypatch):
+    import threading
+
+    from computer_use import browser
+
+    started = threading.Event()
+    stopped = threading.Event()
+    closes = []
+
+    class Session:
+        def __init__(self, **options):
+            pass
+
+        def perform(self, action, *, cancel, timeout_ms):
+            started.set()
+            if cancel.wait(5):
+                stopped.set()
+            return {"status": "cancelled", "attempts": []}
+
+        def close(self):
+            closes.append(stopped.is_set())
+
+    monkeypatch.setattr(browser, "BrowserSession", Session)
+
+    async def run():
+        access = browser.BrowserAccess(pages=("https://one.example/",))
+        config = AgentConfig(browser=True, browser_backend="cdp")
+        async with ComputerUseToolkit(config, access=access) as tools:
+            active = asyncio.create_task(tools.call("browser_action", {"kind": "snapshot"}))
+            assert await asyncio.to_thread(started.wait, 3)
+            await tools.connection.cancel_current()
+            with pytest.raises(asyncio.CancelledError):
+                await active
+            await tools.close()
+        assert closes == [True]
+
+    asyncio.run(run())
+
+
+def test_window_sharing_requires_desktop_tools_even_when_web_tools_are_enabled(model_server, tmp_path):
+    server = model_server([])
+
+    async def run():
+        for desktop in (False, True):
+            config = AgentConfig(
+                browser=True, browser_with_desktop=desktop, continuous_observation=True, workspace=str(tmp_path)
+            )
+            async with create_agent(server.model(), config=config) as agent:
+                assert (agent.request_images is not None) == desktop
+                assert agent.toolkit.connection.session is None
+
+    asyncio.run(run())

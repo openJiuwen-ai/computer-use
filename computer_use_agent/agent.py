@@ -21,6 +21,20 @@ from .realtime_context import Session
 from .toolkit import ComputerUseToolkit
 
 
+def _description(config, access):
+    if access is not None and access.interactive:
+        return "Search the approved site through visible controls."
+    if access is not None:
+        return "Read the authorized pages of the approved browser."
+    if config.browser_with_desktop:
+        return "Operate a browser session and desktop applications."
+    if config.browser:
+        return "Operate a browser session using structured and visual observations."
+    if config.mixed_browser:
+        return "Operate desktop applications and managed web pages."
+    return "Operate desktop applications using UI observations."
+
+
 class ComputerUseAgent(DeepAgent):
     """A DeepAgent with a conversation-scoped Computer Use toolkit.
 
@@ -33,6 +47,7 @@ class ComputerUseAgent(DeepAgent):
         model: Model,
         *,
         config: AgentConfig | None = None,
+        access=None,
         card: AgentCard | None = None,
         rails=None,
         realtime: Session | None = None,
@@ -48,18 +63,21 @@ class ComputerUseAgent(DeepAgent):
         if "window_scope" in kwargs:
             raise TypeError("ComputerUseAgent got an unexpected keyword argument 'window_scope'")
         config = config or AgentConfig()
-        card = card or AgentCard(
-            name="computer_use_agent",
-            description=(
-                "Operate a browser session using structured and visual observations."
-                if config.browser else "Operate desktop applications and managed web pages." if config.mixed_browser
-                else "Operate desktop applications using UI observations."
-            ),
-        )
+        if access is not None:
+            # The harness also accepts tools, MCPs, agents and system operations via **kwargs.
+            extras = kwargs.keys() - {"tool_owner_id", "auto_create_workspace", "enable_sys_operation"}
+            custom_tools = extras or kwargs.get("enable_sys_operation") or not include_desktop_tools
+            custom_execution = rails or tool_adapter is not None or realtime is not None
+            if custom_tools or custom_execution:
+                raise ValueError("Authorized browser tasks only support the built-in tools.")
+        card = card or AgentCard(name="computer_use_agent", description=_description(config, access))
         super().__init__(card)
-        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr)
-        local = config.continuous_observation and config.mcp is None and not config.browser
-        self.request_images = RequestImages() if local and realtime is None and not provider_managed_history else None
+        browser_options = {"access": access} if access is not None else {}
+        self.toolkit = ComputerUseToolkit(config, on_event=on_event, stderr=stderr, **browser_options)
+        desktop = not config.browser or config.browser_with_desktop
+        self._observe_desktop = desktop and config.continuous_observation and config.mcp is None
+        share = self._observe_desktop and realtime is None and not provider_managed_history
+        self.request_images = RequestImages() if share else None
         if realtime is not None:
             self.toolkit.realtime = RealtimeAdapter(realtime, self.toolkit.emit)
             rails = [*(rails or []), self.toolkit.realtime]
@@ -80,6 +98,8 @@ class ComputerUseAgent(DeepAgent):
                     )
                 ],
             )
+        if self.toolkit.browser_handoff is not None:
+            rails = [self.toolkit.browser_handoff, *(rails or [])]
         desktop_tools = self.toolkit.tools if include_desktop_tools else []
         if tool_adapter is not None:
             desktop_tools = [tool_adapter(tool) for tool in desktop_tools]
@@ -111,10 +131,9 @@ class ComputerUseAgent(DeepAgent):
     async def _observe(self):
         toolkit = self.toolkit
         toolkit.recovery.reset()
-        enabled = toolkit.config.continuous_observation and toolkit.config.mcp is None
         context = toolkit.realtime.turn(self.react_agent.context_engine) if toolkit.realtime else nullcontext()
         with context:
-            async with observe(toolkit.connection if enabled else None, toolkit.emit):
+            async with observe(toolkit.connection if self._observe_desktop else None, toolkit.emit):
                 yield
 
     async def invoke(self, inputs, session=None):
@@ -156,5 +175,6 @@ def create_agent(
     A realtime agent runs one turn at a time. The caller owns the session lifetime.
     For a host exposing only its own scoped tools, set include_desktop_tools=False.
     This controls the model tool list. The host remains responsible for enforcing access.
+    For approved read-only pages pass access=BrowserAccess(...) with browser=True and browser_backend="cdp".
     """
     return ComputerUseAgent(model, realtime=realtime, include_desktop_tools=include_desktop_tools, **kwargs)

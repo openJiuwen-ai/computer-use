@@ -866,6 +866,14 @@ class ExecutionSession:
         # A later script error leaves earlier captures in this worker.
         # Interrupted streams and Esc can instead replace or reorder blocks.
         if not interrupted and not pending["userStopped"]:
+            # The worker cannot attach this via stdout or result metadata. Match
+            # only the current command's native trace and its completed receipt.
+            evidence = pending["evidence"]
+            if (not result.get("isError") and evidence.page_click is not None
+                    and evidence.step_count == evidence.receipt_count == 1):
+                click = evidence.page_click.evidence()
+                if click is not None:
+                    result["_meta"]["computer-use"]["pageClick"] = click
             if not result.get("isError") and "observedWindow" in worker_meta:
                 for field in ("observedWindow", "observedImage"):
                     if field in worker_meta:

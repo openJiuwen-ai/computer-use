@@ -4,6 +4,8 @@
 
 import re
 
+from .browser_state import BrowserProgress
+
 STATE_MARK = "[computer-use task state]"
 _MAX_RECEIPTS = 8
 _MAX_FACTS = 12
@@ -98,18 +100,28 @@ class TaskState:
         self.surfaces = {}
         self.order = []
         self.progress = {}
+        self.browser = BrowserProgress()
+        self._desktop_effect = False
 
     def set_task(self, task):
         text = task.strip() if isinstance(task, str) else ""
         if not text or text == self.task:
             return
         self.task = text
+        self.browser = BrowserProgress()
+        self._desktop_effect = False
         goals = []
         goals.extend(_PATH.findall(text))
         goals.extend(_FILE.findall(text))
         goals.extend(_QUOTED.findall(text))
         self.goals = _unique(goals, _MAX_GOALS)
         self.progress = {goal: [] for goal in self.goals}
+
+    def observe_browser(self, args, receipt):
+        host = self.browser.observe(args, receipt, self.task)
+        for goal in self.goals:
+            if goal.lower() == host:
+                self._note_progress(goal, "browser host observed")
 
     def observe_tool(self, content, receipts=()):
         text = content if isinstance(content, str) else ""
@@ -119,6 +131,10 @@ class TaskState:
             status = receipt.get("status") or "unknown"
             target = receipt.get("target") or ""
             intent = receipt.get("intent") or ""
+            if status in ("verified", "dispatched") and intent in (
+                "insert", "paste", "replace", "key", "click", "drag",
+            ):
+                self._desktop_effect = True
             detail = receipt.get("detail") or ""
             line = " ".join(part for part in (status, intent, target, detail) if part)
             self._add_receipt(line)
@@ -146,8 +162,18 @@ class TaskState:
         if self.progress:
             lines.append("Progress:")
             for goal in self.goals:
-                notes = self.progress.get(goal) or ["not yet observed"]
+                missing = "no artifact evidence yet" if self.browser.facts else "not yet observed"
+                notes = self.progress.get(goal) or [missing]
                 lines.append(f"- {goal}: {'; '.join(notes)}")
+        if self.browser.facts:
+            if not self._desktop_effect:
+                lines.append(
+                    "No desktop write is evidenced in this task. Existing matching content may predate the task. "
+                    "Do not claim creation from reads. If a new item is required, create it and verify its contents. "
+                    "Never retry a write with unknown outcome."
+                )
+            lines.append("Browser history (last observed page, not proof of completion):")
+            lines.extend(f"- {fact}" for fact in self.browser.facts.values())
         if self.facts:
             lines.append("Observed facts:")
             lines.extend(f"- {fact}" for fact in self.facts[-_MAX_FACTS:])
@@ -285,7 +311,7 @@ class TaskState:
 
 def publish_state(messages, state):
     """Keep one task-state card at the end of the model context."""
-    if state is None or not (state.task or state.facts or state.receipts or state.surfaces):
+    if state is None or not any((state.task, state.facts, state.receipts, state.surfaces, state.browser.facts)):
         return False
     from openjiuwen.core.foundation.llm.schema.message import UserMessage
 

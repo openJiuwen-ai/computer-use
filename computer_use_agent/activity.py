@@ -2,6 +2,7 @@
 
 """Optional desktop idle checks at the Agent's tool dispatch boundary."""
 
+import ast
 import asyncio
 import ctypes
 import math
@@ -14,6 +15,72 @@ _RESUME_AFTER = 5.0
 _MAX_WAIT = 60.0
 _POLL_INTERVAL = 0.5
 _INPUT_INTENTS = frozenset(("click", "drag", "scroll", "key", "insert", "paste", "replace"))
+
+
+def _safe_call(expr):
+    if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Attribute):
+        return False
+    # Reject computed arguments and options that can activate a menu, window or user-defined SDK class.
+    return all(isinstance(arg, ast.Constant) for arg in expr.args) and all(
+        kw.arg not in (None, "allow_foreground", "menu_path", "app_class")
+        and isinstance(kw.value, ast.Constant) for kw in expr.keywords
+    )
+
+
+def _app_handle(expr):
+    if not _safe_call(expr) or expr.func.attr != "app":
+        return None
+    if not isinstance(expr.func.value, ast.Name) or expr.func.value.id != "computer":
+        return None
+    if any(kw.arg == "window_title" and isinstance(kw.value.value, str) for kw in expr.keywords):
+        return "window"
+    return "app"
+
+
+def _read_only(expr, apps):
+    if not _safe_call(expr):
+        return False
+    receiver, method = expr.func.value, expr.func.attr
+    if isinstance(receiver, ast.Name) and receiver.id == "computer":
+        return method in ("read", "list_apps", "list_windows", "wait_for_window")
+    # An unbound App.read() can launch a stopped application. Require an existing window.
+    handle = apps.get(receiver.id) if isinstance(receiver, ast.Name) else _app_handle(receiver)
+    if not handle or method != "read":
+        return False
+    # Match the SDK's zero-based integer references. The reader verifies the live binding.
+    for kw in expr.keywords:
+        if kw.arg == "window":
+            ref = kw.value.value
+            return type(ref) is int and ref >= 0
+    return handle == "window"
+
+
+def background_observation(code):
+    """Only bypass the idle wait for direct observations in a default SDK script.
+
+    A directed write may still activate its target. Unknown code, old aliases and
+    mixed read/write scripts must retain the usual guard. This is not a sandbox.
+    """
+    if not isinstance(code, str):
+        return False
+    try:
+        body = ast.parse(code).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    apps = {}
+    for statement in body:
+        if isinstance(statement, ast.Expr) and _read_only(statement.value, apps):
+            continue
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+            return False
+        target = statement.targets[0]
+        if not isinstance(target, ast.Name) or target.id == "computer":
+            return False
+        handle = _app_handle(statement.value)
+        if not handle:
+            return False
+        apps[target.id] = handle
+    return bool(body)
 
 
 def _macos_probe():
@@ -130,7 +197,7 @@ class DesktopPause:
     def _sample(self):
         return self._probe(), time.monotonic()
 
-    async def wait(self, emit):
+    async def wait(self, emit, *, page_check=None):
         """Return a model advisory when user activity supersedes the pending call."""
         idle = await self._idle()
         if idle is None:
@@ -148,6 +215,9 @@ class DesktopPause:
             if remaining <= 0:
                 return "The desktop is still busy. This call was not sent. Wait for the user before continuing."
             await asyncio.sleep(min(remaining, _POLL_INTERVAL))
+            if page_check is not None:
+                # Only sample the task page. Never hold the desktop lock during the idle wait.
+                await page_check()
             idle = await self._idle()
         if idle is None:
             return "The desktop was active and its activity can no longer be measured. This call was not sent."

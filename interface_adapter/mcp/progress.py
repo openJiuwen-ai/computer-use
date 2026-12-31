@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from computer_use.protocol.primitives import is_exact_type
 
+from .page_click import PageClick
 from .receipts import process_preparation, process_preparation_lines
 
 PROGRESS_HISTORY_LIMIT = 16
@@ -96,6 +97,7 @@ class ExecutionProgress:
         self.receipts = deque(maxlen=_TAIL)
         self.steps = deque(maxlen=_TAIL)
         self.omitted_posts = {}
+        self.page_click = PageClick.optional()  # Never included in progress history.
         # History is bounded independently of live SDK calls. A slow write can
         # outlive the whole tail while another controller finishes its work.
         self._draining = {}
@@ -169,6 +171,8 @@ class ExecutionProgress:
                 command = step.get("nativeRequest")
                 if command and command["traceId"] == event.get("traceId"):
                     if kind == "backend_diagnostic":
+                        if self.page_click is not None:
+                            self.page_click.record(command["traceId"], event.get("value"))
                         _returned_post(step, command, event.get("value"))
                         return
                     if event.get("stage") == "connection":

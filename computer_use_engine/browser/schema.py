@@ -7,6 +7,15 @@ from jsonschema import Draft202012Validator
 
 from computer_use.protocol.record_query import QUERY_SCHEMA
 
+READ_FIELDS = {
+    "navigate": ("url",),
+    "newPage": ("url",),
+    "tabs": (),
+    "switch": ("targetId",),
+    "snapshot": ("cursor", "targetId"),
+}
+
+
 _COORD = {"type": "integer", "minimum": 0}
 _LABEL = {"type": "string", "minLength": 1, "maxLength": 4096}
 _TARGET = {
@@ -112,8 +121,37 @@ def action_validator(schema):
     return Draft202012Validator({**_VALIDATOR.schema, "properties": schema["properties"]})
 
 
-def input_schema(*, headless, chooser_cancel=False, borrowed=False):
+def _access_schema(access):
+    if access.interactive:
+        from computer_use_browser.site import SITE_ACTIONS
+
+        fields = deepcopy(INPUT_SCHEMA["properties"])
+        fields["kind"]["enum"] = list(SITE_ACTIONS)
+        fields["url"]["enum"] = list(access.pages)
+        fields["text"]["maxLength"] = 256
+        target = fields["target"]["properties"]
+        target["by"]["enum"] = ["ref", "text"]
+        fields["target"]["properties"] = {k: target[k] for k in ("by", "ref", "snapshotId", "query")}
+        allowed = {"kind", *(k for keys in SITE_ACTIONS.values() for k in keys)}
+        return {**INPUT_SCHEMA, "properties": {k: v for k, v in fields.items() if k in allowed}}
+    if access.shared_cards is not None:
+        return {**INPUT_SCHEMA, "properties": {"kind": {"type": "string", "enum": ["snapshot"]}}}
+    fields = INPUT_SCHEMA["properties"]
+    return {
+        **INPUT_SCHEMA,
+        "properties": {
+            "kind": {"type": "string", "enum": list(READ_FIELDS)},
+            "url": {**fields["url"], "enum": list(access.pages)},
+            "targetId": fields["targetId"],
+            "cursor": fields["cursor"],
+        },
+    }
+
+
+def input_schema(*, headless, chooser_cancel=False, borrowed=False, access=None):
     """Expose only available observation modes, without changing the shared wire validator."""
+    if access is not None:
+        return _access_schema(access)
     if not headless and not chooser_cancel and not borrowed:
         return INPUT_SCHEMA
     schema = deepcopy(INPUT_SCHEMA)
