@@ -7,12 +7,12 @@ enum DictationEvent {
     case activity(TimeInterval?, audible: Bool, confirmed: Bool)
     case pause(Int, endSample: Int)
     case finishing
-    case drained
+    case drained(limitReached: Bool)
     case transcript(String, final: Bool, endSample: Int? = nil, resetHypothesis: Bool = false)
     case turnEnd(String, endSample: Int)
     case progress(endSample: Int, resetHypothesis: Bool)
     case skipped(String, selectionFailed: Bool = false)
-    case failure(String)
+    case failure(String, draft: String? = nil, limitReached: Bool = false)
 }
 
 @MainActor protocol PanelMicrophone {

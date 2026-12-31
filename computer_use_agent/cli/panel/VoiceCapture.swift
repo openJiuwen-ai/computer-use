@@ -121,10 +121,16 @@ import Foundation
                     "error": message, "utterance": utterance, "selectionFailed": selectionFailed,
                 ], for: key)
                 utterance = UUID().uuidString
-            case .failure(let message):
-                self.emit("failure", ["error": message], for: key)
+            case .failure(let message, let draft, let limitReached):
+                var fields: [String: Any] = ["error": message]
+                if limitReached || draft != nil { fields["utterance"] = utterance }
+                if let draft, !draft.isEmpty { fields["draft"] = draft }
+                if limitReached { fields["limitReached"] = true }
+                self.emit("failure", fields, for: key)
                 if active { self.clear() } else { self.emit("drained", for: key) }
-            case .drained: self.emit("drained", for: key)
+            case .drained(let limitReached):
+                self.emit("drained", limitReached ? ["utterance": utterance, "limitReached": true] : [:], for: key)
+                if active { self.clear() }
             case .finishing: break
             }
         }

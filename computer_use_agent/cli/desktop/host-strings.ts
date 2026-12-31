@@ -190,6 +190,7 @@ const hostEnglish: Record<string, string> = {
   "缺少文件 tokens.txt。": "Missing tokens.txt.",
   "tokens.txt 是空文件。": "tokens.txt is empty.",
   "听写未完成，已执行的操作可能生效。": "Dictation did not finish. Earlier actions may have taken effect.",
+  "录音已达一分钟，请核对转写后再发送。": "Recording reached one minute. Review the transcript before sending.",
   "听写模型准备中断，请重新开麦。": "Dictation setup was interrupted. Turn the microphone back on.",
   "本机语音组件不可用。": "Local voice components are unavailable.",
   "正在准备本机语音模型。": "Preparing the local speech model.",

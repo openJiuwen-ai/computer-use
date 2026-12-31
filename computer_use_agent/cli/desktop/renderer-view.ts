@@ -245,10 +245,11 @@ function issueView() {
   const warning = task?.warning && task.outcome !== "needs_input" ? task.phase : "";
   let text = error || (settings.switching ? t("正在开启会话…") : warning);
   let action = error ? "dismiss" : !settings.switching && !running() ? "clear" : "";
-  if (!text && voiceState.quietDraft) {
+  if ((!text || voiceState.draftNotice) && voiceState.quietDraft) {
+    const label = voiceState.draftNotice || t("轻声草稿");
     return `<div class="issue quietInput">${symbolPath("mic", 15)}
-      <span class="grow">${t("轻声草稿")} · ${escapeText(voiceState.quietDraft)}</span>
-      ${button("insertQuiet", t("填入"), t("填入输入框并关麦"))}${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
+      <span class="grow">${escapeText(label)} · ${escapeText(voiceState.quietDraft)}</span>
+      ${button("insertQuiet", t("填入"), voiceState.active ? t("填入输入框并关麦") : t("填入"))}${icon("dismissQuiet", "close", t("收起提示"))}</div>`;
   }
   if (!text && voiceState.lowInput) {
     const sample = voiceState.lowInput;

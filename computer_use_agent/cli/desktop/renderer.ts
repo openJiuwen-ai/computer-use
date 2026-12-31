@@ -531,7 +531,7 @@ function receive(message: PanelEvent) {
         activeTask.start = previous.start;
         activeTask.stepTitle = previous.stepTitle;
       }
-      clearQuietInput();
+      voiceUpdate(message);
       if (message.kind === "text") {
         if (submitted === editor.value) editor.value = "";
         submitted = "";

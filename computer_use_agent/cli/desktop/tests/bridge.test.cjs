@@ -437,7 +437,6 @@ test("no duplicate on final, and follow-up starts even when the model finished b
   await audio("transcript", { text: "继续！", final: false });
   bridge.host({ type: "status", id: "1", busy: false });
   await audio("transcript", { text: "继续。", final: true });
-  bridge.host({ type: "status", id: "1", busy: false });
   assert.equal(native.at(-1).action, "deadline");
   assert.deepEqual(
     host.map((m) => m.event),
@@ -507,6 +506,59 @@ test("losing audio during a rewrite never confirms the disputed instruction", as
         assert.equal(host.length, 3);
       }
     }
+  }
+});
+
+test("a clipped Mac recording preserves a review draft and cannot confirm a partial", async () => {
+  for (const submitted of [false, true]) {
+    const { bridge, host, audio, view } = setup();
+    bridge.host({ type: "status", configured: true, asyncAgent: true, executionMode: "foreground" });
+    if (submitted) {
+      await audio("transcript", { utterance: "u", text: "打开日历。" });
+      await audio("transcript", { utterance: "u", text: "打开日历，然后" });
+    }
+    const draft = "打开日历，然后新建";
+    const error = "录音已达一分钟，请核对转写后再发送。";
+    await audio("failure", { utterance: "u", limitReached: true, error, draft });
+    assert.deepEqual(host.map(m => m.event), submitted ? ["update", "failed"] : []);
+    assert.ok(!JSON.stringify(host).includes("新建"));
+    const voice = view.findLast(m => m.type === "voice");
+    assert.equal(voice.active, false);
+    assert.equal(voice.error, error);
+    assert.equal(voice.draft, draft);
+  }
+});
+
+test("stopping discards only the current recording's review draft", async () => {
+  const { bridge, audio, cmd, native, view } = setup();
+  bridge.host({ type: "status", configured: true, asyncAgent: true, executionMode: "foreground" });
+  await audio("transcript", { utterance: "u", text: "打开日历。" });
+  await audio("transcript", { utterance: "u", text: "打开日历。" });
+  cmd("stop");
+  bridge.host({ type: "status", id: "2", busy: false, outcome: "stopped" });
+  const limit = { type: "failure", limitReached: true, error: "录音已达一分钟，请核对转写后再发送。" };
+  await audio("failure", { ...limit, utterance: "u", draft: "旧句" });
+  assert.ok(!view.some(m => m.draft === "旧句"));
+  assert.ok(!view.some(m => m.error === limit.error));
+  cmd("mic");
+  await bridge.native({ ...limit, capture: native.at(-1).capture, draft: "新句" });
+  assert.equal(view.findLast(m => m.type === "voice").draft, "新句");
+});
+
+test("a recording limit or interruption after voice reselection never confirms the previous speaker", async () => {
+  for (const fields of [
+    { type: "drained", limitReached: true },
+    { type: "failure", limitReached: true, error: "有多人同时说话，请重说未听清的部分。" },
+    { type: "failure", error: "本机听写中断，请检查麦克风和语音组件后重新开麦。" },
+  ]) {
+    const { audio, host, view } = setup();
+    const send = fields => audio("transcript", { utterance: "u", text: "打开日历。", ...fields });
+    await send();
+    await send();
+    await send({ text: "", resetHypothesis: true });
+    await audio(fields.type, { utterance: "u", ...fields });
+    assert.deepEqual(host.map(m => m.event), ["update", "failed"]);
+    if (fields.error) assert.equal(view.findLast(m => m.type === "voice").error, fields.error);
   }
 });
 

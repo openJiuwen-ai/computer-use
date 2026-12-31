@@ -60,7 +60,7 @@ function stopMicTest() {
 }
 
 function clearQuietInput() {
-  voiceState.quietDraft = voiceState.quietCapture = "";
+  voiceState.quietDraft = voiceState.quietCapture = voiceState.draftNotice = "";
   voiceState.lowInput = undefined;
 }
 
@@ -169,11 +169,16 @@ let countdown = 0;
 function voiceUpdate(event: PanelEvent) {
   if (!voiceEnabled()) return;
   switch (event.type) {
+    case "started":
+      // A queued text request can start just as the previous recording drains.
+      if (event.kind !== "text" || !voiceState.draftNotice) clearQuietInput();
+      return;
     case "low_input":
       voiceState.lowInput = event;
       if (ui.folded) tell(lowInputHint(event));
       return;
     case "quiet_draft":
+      voiceState.draftNotice = "";
       voiceState.quietDraft = asText(event.text);
       voiceState.quietCapture = asText(event.capture);
       voiceState.lowInput = undefined;
@@ -203,6 +208,13 @@ function voiceUpdate(event: PanelEvent) {
   if (dev && !voiceState.active && text) editor.value = [editor.value, text].filter(Boolean).join("\n");
   // A failed model load can end a pending capture. Show the error only once.
   const error = hostText(event.error);
+  if (!voiceState.active && error && asText(event.draft)) {
+    voiceState.quietDraft = asText(event.draft);
+    voiceState.draftNotice = error;
+    settings.notice = "";
+    if (ui.folded) tell(error);
+    return;
+  }
   if (!voiceState.modelError || error !== voiceState.modelError) settings.notice = error;
 }
 

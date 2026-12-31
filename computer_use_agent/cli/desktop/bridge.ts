@@ -86,7 +86,7 @@ export class Bridge {
     this.ports.host(message);
   }
 
-  private listen(error?: string) {
+  private listen(error?: string, draft?: string) {
     this.ports.view({
       type: "voice",
       active: !!this.capture && !this.preparing,
@@ -96,6 +96,7 @@ export class Bridge {
       text: this.text,
       preparationText: this.preparationText,
       error,
+      ...(draft ? { draft } : {}),
       remaining: this.waiting ? 5 : undefined,
     });
   }
@@ -443,19 +444,29 @@ export class Bridge {
     }
     if (msg.type === "activity") recording.activity();
     const end = msg.type === "drained" || msg.type === "failure";
+    // Stop discards a particular utterance. A new capture can precede the next task.
+    const discarded = recording.discarded;
+    const draft = msg.type === "failure" && !discarded && (active || recording.id === this.drainingDraft)
+      && typeof msg.draft === "string" ? msg.draft.trim() : "";
     let error: string | undefined;
     if (msg.type === "transcript" || msg.type === "skipped" || msg.type === "pause" || msg.type === "progress" || end) {
-      const frame = recording.accept(msg);
+      const delivery = recording.accept(msg);
+      const frame = delivery?.frame;
       if (!frame && msg.type === "progress" && !msg.resetHypothesis) return;
-      // Retain the submitted prefix, but tell the user when the remaining audio was lost.
-      if (msg.selectionFailed && msg.error) error = String(msg.error);
-      else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
-      else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
-      if (frame && !this.stopping && (this.busy || (this.token && this.linked))) {
-        this.busy = this.linked = true;
-        const { text, capture, utterance } = frame;
-        this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
-        this.write({ ...frame, id: this.token });
+      if (!discarded) {
+        if ((msg.selectionFailed || end) && msg.error) error = String(msg.error);
+        else if (frame?.event === "failed") error = "听写未完成，已执行的操作可能生效。";
+        else if (msg.error && frame?.event !== "final" && frame?.event !== "update") error = String(msg.error);
+      }
+      if (delivery && !this.stopping && (this.busy || (this.token && this.linked))) {
+        // A model error may precede the final transcript. The host still needs
+        // the confirmation, but it won't run again or emit another terminal status.
+        if (this.busy || delivery.changed) {
+          this.busy = this.linked = true;
+          const { text, capture, utterance } = delivery.frame;
+          this.ports.view({ type: "resumed", id: this.token, text, capture, utterance });
+        }
+        this.write({ ...delivery.frame, id: this.token });
       } else if (frame?.text) await this.begin(String(frame.text), true, frame);
     }
     if (this.dev && this.busy && !this.stopping) {
@@ -476,7 +487,7 @@ export class Bridge {
       this.speaking = recording.speaking;
       this.clearDeadline();
     }
-    if (active || error) this.listen(error);
+    if (active || error) this.listen(error, draft);
     if (end) this.flushText();
     if (!this.busy && this.linked && !this.stopping) this.followUp();
   }

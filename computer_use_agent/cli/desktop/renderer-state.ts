@@ -90,6 +90,7 @@ const voiceState = {
   lowInput: undefined as PanelEvent | undefined,
   quietDraft: "",
   quietCapture: "",
+  draftNotice: "",
   active: false,
   preparing: false,
   preparationText: "",

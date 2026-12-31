@@ -1020,6 +1020,29 @@ test("quiet dictation is escaped and requires a click to insert without sending"
   assert.ok(!p.sent.some(msg => msg.action === "submit"));
 });
 
+test("a recording limit shows a reviewable draft without replacing or sending typed input", () => {
+  const p = dictationPanel();
+  p.editor.value = "已有内容";
+  p.voiceUpdate({ type: "voice", active: true });
+  p.voiceUpdate({ type: "voice", active: false, error: "录音已达一分钟，请核对转写后再发送。", draft: "打开<日历>" });
+  assert.match(p.issueView(), /录音已达一分钟.*打开&lt;日历&gt;.*填入/s);
+  assert.doesNotMatch(p.issueView(), /轻声/);
+  assert.equal(p.editor.value, "已有内容");
+  p.voiceAction("insertQuiet");
+  assert.equal(p.editor.value, "已有内容\n打开<日历>");
+  assert.equal(p.issueView(), "");
+  assert.deepEqual(p.sent, []);
+});
+
+test("queued text leaves the recording draft available, the next voice task clears it", () => {
+  const p = dictationPanel();
+  p.voiceUpdate({ type: "voice", active: false, error: "录音已达一分钟，请核对转写后再发送。", draft: "待核对" });
+  p.voiceUpdate({ type: "started", kind: "text" });
+  assert.match(p.issueView(), /待核对/);
+  p.voiceUpdate({ type: "started", kind: "voice" });
+  assert.doesNotMatch(p.issueView(), /待核对/);
+});
+
 test("reopening a warm Mac mic clears a drained draft, while a normal onset clears the level hint", () => {
   const p = dictationPanel();
   p.voiceUpdate({ type: "voice", active: true });

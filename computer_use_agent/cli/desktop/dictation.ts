@@ -113,8 +113,16 @@ export class Dictation {
     return this.version > 0;
   }
 
+  get submittedVersion() {
+    return this.version;
+  }
+
   get transcript() {
     return this.words;
+  }
+
+  interrupt(): Change {
+    return { event: this.submitted ? "failed" : undefined, draft: "", version: this.version };
   }
 
   advance(words: string, final: boolean, quietMs = 0): Change {
@@ -130,7 +138,7 @@ export class Dictation {
     if (!meaningful.test(key)) {
       // Missing audio cannot resolve a disputed prefix. Keep it on hold in
       // case a late transcript arrives for this same utterance.
-      if (final && this.held) return { event: "failed", draft: "", version };
+      if (final && this.held) return this.interrupt();
       if (final && this.submitted) {
         return { event: "final", text: this.sentText, draft: "", version: this.version };
       }
