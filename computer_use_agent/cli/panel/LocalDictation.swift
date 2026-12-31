@@ -6,11 +6,13 @@ import Foundation
 @MainActor final class LocalDictation {
     private let microphone: PanelMicrophone
     private let open: DictationStream.Open
+    private let send: (([String: Any]) -> Void)?
     private var queue = [(key: String, stream: DictationStream)]()
     private var current: DictationStream?
 
-    init(microphone: PanelMicrophone, open: @escaping DictationStream.Open) {
+    init(microphone: PanelMicrophone, send: (([String: Any]) -> Void)? = nil, open: @escaping DictationStream.Open) {
         self.microphone = microphone
+        self.send = send
         self.open = open
     }
 
@@ -27,13 +29,32 @@ import Foundation
             default: break
             }
         }, open: open)
+        if let send {
+            stream.review = { fields in
+                send(fields.merging(["type": "decode", "review": key]) { _, new in new })
+            }
+        }
         queue.append((key, stream))
         current = stream
         microphone.start(
             onChunk: { [weak self, weak stream] data, level in
                 stream?.append(data, level: level, capturedAt: self?.microphone.capturedAt)
-            }, onError: { [weak stream] in stream?.fail($0) }, onReady: { [weak stream] in stream?.ready() })
+            }, onError: { [weak stream] in stream?.fail($0) }, onReady: { [weak self, weak stream] in
+                stream?.ready(inputKey: self?.microphone.inputKey ?? "")
+            })
     }
+
+    func receiveReview(_ frame: [String: Any], for key: String) {
+        guard let head = queue.first, head.key == key, head.stream.review != nil else { return }
+        if let event = frame["event"] as? [String: Any], let type = event["type"] as? String,
+            type == "quiet_draft" || type == "low_input" {
+            send?(event.merging(["capture": key]) { _, new in new })
+            if type == "quiet_draft" { head.stream.cancelReviewUnlessDraining() }
+        }
+        if frame["done"] as? Bool == true { head.stream.reviewDone() }
+    }
+
+    func cancelReview() { current?.cancelReview() }
 
     func failAll(_ message: String) {
         // Fail the waiting captures first so none can be activated on a broken decoder.
@@ -87,8 +108,9 @@ import Foundation
 
     init(send: @escaping ([String: Any]) -> Void) { self.send = send }
 
-    func open(_ report: @escaping (DictationEvent) -> Void) -> SpeechPhrase {
+    func open(_ inputKey: String, _ report: @escaping (DictationEvent) -> Void) -> SpeechPhrase {
         let phrase = Phrase(send: send, report: report)
+        phrase.inputKey = inputKey
         active = phrase
         return phrase
     }
@@ -119,6 +141,7 @@ import Foundation
 
     @MainActor private final class Phrase: SpeechPhrase {
         let id = UUID().uuidString
+        var inputKey: String?
         let report: (DictationEvent) -> Void
         let send: ([String: Any]) -> Void
 
@@ -128,7 +151,10 @@ import Foundation
         }
 
         func append(_ data: Data, pause: Bool) {
-            send(["type": "decode", "phrase": id, "pcm": data.base64EncodedString(), "pause": pause])
+            var frame: [String: Any] = ["type": "decode", "phrase": id, "pcm": data.base64EncodedString(), "pause": pause]
+            frame["inputKey"] = inputKey
+            inputKey = nil
+            send(frame)
         }
 
         func finish() { send(["type": "decode", "phrase": id, "final": true]) }
@@ -153,7 +179,6 @@ struct SpeechPause {
     var audible: Bool { voiced > 0 }
     var belowFloor: Bool { previous < floor }
     var sustainedVoice: Bool { voiced >= 3200 }
-    var atLimit: Bool { samples >= 60 * 16000 }
 
     // Compare the tail with two adjacent speech chunks, not a single loud tap.
     // Cap the adjustment so a loud start does not mask softer words.
@@ -217,9 +242,11 @@ struct SpeechPause {
 /// Keep short leading audio, and queue the next words while DictationDecoder finalizes the previous phrase.
 /// Only transcript events reach the panel. Audio stays in memory for the current session.
 @MainActor final class DictationStream {
-    typealias Open = (@escaping (DictationEvent) -> Void) -> SpeechPhrase?
+    typealias Open = (String, @escaping (DictationEvent) -> Void) -> SpeechPhrase?
     // Require one chunk at -37 dBFS in a continuous 200 ms onset. Keep softer syllables on either side.
-    private static let minimumOnset: Float = pow(10, -37.0 / 20)
+    static let minimumOnset: Float = pow(10, -37.0 / 20)
+    private static let limitSeconds = 60
+    private static let timeoutSeconds = 4
     private let report: (DictationEvent) -> Void
     private let open: Open
     private var phrase: SpeechPhrase?
@@ -234,9 +261,15 @@ struct SpeechPause {
     private var blocked: Bool
     private var activity = SpeechPause()
     private var finishing = false
+    private var limitReached = false
+    private var draft = ""
     private var draining = false
     private var closed = false
     private var waitingSamples = 0
+    // Only the queue head may feed the decoder. Stop reviewing as soon as a real phrase starts.
+    var review: (([String: Any]) -> Void)?
+    private var inputKey = ""
+    private var reviewing = false
 
     init(blocked: Bool = false, report: @escaping (DictationEvent) -> Void, open: @escaping Open) {
         self.blocked = blocked
@@ -244,8 +277,9 @@ struct SpeechPause {
         self.open = open
     }
 
-    func ready() {
+    func ready(inputKey: String) {
         guard !closed, !draining else { return }
+        self.inputKey = inputKey
         report(.ready)
     }
 
@@ -257,7 +291,7 @@ struct SpeechPause {
     private func startPhrase() {
         let id = UUID()
         phraseID = id
-        phrase = open { [weak self] event in
+        phrase = open(inputKey) { [weak self] event in
             guard let self, self.phraseID == id else { return }
             self.receive(event)
         }
@@ -265,9 +299,20 @@ struct SpeechPause {
             fail("本机识别不可用，请改用文字输入。")
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+        watchPhrase(id, after: Self.limitSeconds)
+    }
+
+    // The wall clock cannot measure speech. Allow delayed microphone callbacks to
+    // catch up, and only diagnose a stalled recording if its PCM clock has stopped.
+    private func watchPhrase(_ id: UUID, after seconds: Int) {
+        let samples = pause.samples
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds)) { [weak self] in
             guard let self, self.phraseID == id, !self.finishing else { return }
-            self.fail("单句已达到一分钟上限，请核对转写后再发送。")
+            if self.pause.samples == samples {
+                self.fail("本机听写中断，请检查麦克风和语音组件后重新开麦。", draft: self.draft)
+            } else {
+                self.watchPhrase(id, after: Self.timeoutSeconds)
+            }
         }
     }
 
@@ -284,7 +329,7 @@ struct SpeechPause {
             enqueue(.audio(data, level))
             if finishing && !closed {
                 waitingSamples += data.count / 2
-                if waitingSamples >= 4 * 16000 { skip("未收到最终转写，本句未发送。") }
+                if waitingSamples >= Self.timeoutSeconds * 16000 { skip("未收到最终转写，本句未发送。") }
             }
             return
         }
@@ -306,12 +351,15 @@ struct SpeechPause {
         if phrase == nil {
             leadIn.append((data, level))
             if leadIn.count > 5 { leadIn.removeFirst() }
-            guard pause.heardSpeech else { return }
+            guard pause.heardSpeech else {
+                if let review {
+                    reviewing = true
+                    review(["pcm": data.base64EncodedString(), "inputKey": inputKey, "level": level,
+                            "gate": max(pause.threshold, Self.minimumOnset)])
+                }
+                return
+            }
             startBufferedPhrase()
-            return
-        }
-        guard !pause.atLimit else {
-            fail("单句已达到一分钟上限，请核对转写后再发送。")
             return
         }
         let quiet = pause.quiet
@@ -324,6 +372,13 @@ struct SpeechPause {
         let pcm = muteBackground ? Data(count: data.count) : data
         do { try phrase?.append(pcm, pause: shortPause) } catch {
             fail("无法处理麦克风音频。")
+            return
+        }
+        // A natural end exactly at the limit is a complete sentence. Otherwise
+        // flush the last frame for review without submitting a truncated command.
+        if !shouldFinish && pause.samples >= Self.limitSeconds * 16000 {
+            limitReached = true
+            finishPhrase()
             return
         }
         // The phrase clock is reset before replaying pre-roll, so it also covers
@@ -371,7 +426,7 @@ struct SpeechPause {
         waitingSamples = 0
         report(.finishing)
         phrase.finish()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Self.timeoutSeconds)) { [weak self] in
             guard let self, self.phraseID == id else { return }
             self.skip("未收到最终转写，本句未发送。")
         }
@@ -379,21 +434,46 @@ struct SpeechPause {
 
     private func receive(_ event: DictationEvent) {
         switch event {
-        case .transcript(let text, true, _, _):
-            if text.isEmpty { complete(.skipped("没有听清，请再说一次。")) }
-            else { complete(event) }
-        case .transcript(let text, false, _, _):
+        case .transcript(let text, let final, _, let reset):
+            if reset { draft = "" }
+            if text.contains(where: { $0.isLetter || $0.isNumber || $0.isSymbol }) { draft = text }
+            if limitReached {
+                guard final else { return }
+                if draft.isEmpty {
+                    // Sustained background noise can open the level detector indefinitely.
+                    // End this capture so it cannot immediately trigger another empty phrase.
+                    cancel()
+                    report(.drained(limitReached: true))
+                } else {
+                    fail("录音已达一分钟，请核对转写后再发送。", draft: draft)
+                }
+                return
+            }
+            if final {
+                if text.isEmpty { complete(.skipped("没有听清，请再说一次。")) }
+                else { complete(event) }
+                return
+            }
             let previousQuiet = pause.quiet
             pause.notePartial(text)
             if previousQuiet >= 3200 && pause.quiet == 0 { report(.pause(0, endSample: pause.samples)) }
             report(event)
-        case .skipped: complete(event)
-        case .failure(let message): skip(message)
+        case .turnEnd:
+            draft = ""
+            report(event)
+        case .progress(_, let reset):
+            if reset { draft = "" }
+            if !limitReached { report(event) }
+        case .skipped(let message, _):
+            if limitReached { fail(message) }
+            else { complete(event) }
+        case .failure(let message, _, _): skip(message)
         default: report(event)
         }
     }
 
     private func skip(_ message: String) {
+        if limitReached { return fail(message, draft: draft) }
         phraseID = nil
         phrase?.cancel()
         complete(.skipped(message))
@@ -403,6 +483,8 @@ struct SpeechPause {
         phraseID = nil
         phrase = nil
         finishing = false
+        limitReached = false
+        draft = ""
         pause.reset()
         activity = pause
         report(event)
@@ -410,6 +492,7 @@ struct SpeechPause {
     }
 
     private func startBufferedPhrase() {
+        cancelReview()
         let buffered = leadIn
         leadIn.removeAll()
         pause.reset()
@@ -436,19 +519,45 @@ struct SpeechPause {
         }
         guard draining, !finishing, !closed else { return }
         if hasAudio { finishPhrase() }
-        if !finishing && !closed {
-            closed = true
-            report(.drained)
+        guard !finishing, !closed else { return }
+        if reviewing, let review {
+            // Keep the capture routable until its final local draft has crossed the pipe.
+            review(["final": true])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.reviewing else { return }
+                self.fail("未收到最终转写，本句未发送。")
+            }
+        } else {
+            reviewDone()
         }
     }
 
-    func fail(_ message: String) {
+    func reviewDone() {
+        guard !closed, draining else { return }
+        review = nil
+        reviewing = false
+        closed = true
+        report(.drained(limitReached: false))
+    }
+
+    func cancelReviewUnlessDraining() {
+        if !draining { cancelReview() }
+    }
+
+    func cancelReview() {
+        if reviewing { review?(["cancel": true]) }
+        review = nil
+        reviewing = false
+    }
+
+    func fail(_ message: String, draft: String? = nil) {
         guard !closed else { return }
         cancel()
-        report(.failure(message))
+        report(.failure(message, draft: draft, limitReached: limitReached))
     }
 
     func cancel() {
+        cancelReview()
         closed = true
         phraseID = nil
         phrase?.cancel()

@@ -259,12 +259,18 @@ class ModelStore:
     def _visible_catalog(self):
         if not self.desktop or not self._full:
             return self._full
-        entries = {k: v for k, v in self._full.entries.items() if _available(self._full, k)}
+        entries = {
+            k: v for k, v in self._full.entries.items() if self._full.mode(k) == "realtime" or _available(self._full, k)
+        }
         if not entries:
             return None
-        default = self._full.default if self._full.default in entries else self._preferences.get("default_model")
-        if not isinstance(default, str) or default not in entries:
-            default = next(iter(entries))
+        # Prefer a startup model that works in both execution modes.
+        ordinary = [k for k in entries if self._full.mode(k) == "normal"]
+        default = self._full.default if self._full.default in ordinary else self._preferences.get("default_model")
+        if not ordinary:
+            default = self._full.default if self._full.default in entries else next(iter(entries))
+        elif default not in ordinary:
+            default = ordinary[0]
         return ModelCatalog(entries, default, self.common)
 
     def panel(self, selected):
@@ -284,7 +290,7 @@ class ModelStore:
                 hasKey=bool(_key_source(entry)),
                 editable=True,
             )
-            if self.desktop:
+            if self.desktop and item["mode"] == "normal":
                 with suppress(SelectionError):
                     item["capabilities"] = inspect_profile(item)
         return dict(result, **fields, defaultModel=self.catalog.default)
@@ -298,10 +304,9 @@ class ModelStore:
         key = event.get("modelId", "")
         previous = self._existing(key) if key != "" else {}
         protocol = event.get("protocol")
-        allowed = ("auto", "chat_completions", "responses") if self.desktop else (
-            "chat_completions", "responses", "realtime",
-        )
-        if protocol not in allowed:
+        if protocol not in ("chat_completions", "responses", "realtime") and not (self.desktop and protocol == "auto"):
+            raise SelectionError("请选择有效的模型协议。")
+        if self.desktop and previous and (protocol == "realtime") != (previous.get("protocol") == "realtime"):
             raise SelectionError("请选择有效的模型协议。")
         model = _text(event.get("model"), "模型名称", 512, required=True)
         label = _text(event.get("label", ""), "模型别名", 128)
@@ -374,6 +379,8 @@ class ModelStore:
 
     def set_default(self, key):
         self._existing(key)
+        if self.desktop and self.catalog.mode(key) == "realtime":
+            raise SelectionError("请选择普通模型作为默认模型。")
         self._write(self.catalog.entries, key)
 
     def delete(self, key, selected):
@@ -382,7 +389,10 @@ class ModelStore:
             raise SelectionError("请先切换到其他模型。")
         entries = self.catalog.entries.copy()
         del entries[key]
-        self._write(entries, selected if self.catalog.default == key else self.catalog.default)
+        default = self.catalog.default
+        if default == key:
+            default = selected if selected in entries else next(iter(entries))
+        self._write(entries, default)
         self._forget(key, previous)
 
     def set_asr_model_dir(self, directory: str | None):
@@ -422,7 +432,7 @@ class ModelStore:
             merged = {k: v for k, v in self._full.entries.items() if k not in visible or k in entries}
             merged.update(entries)
             entries = merged
-            if self._full.default not in visible:
+            if self._full.default in entries and not _available(self._full, self._full.default):
                 preferences["default_model"] = default
                 default = self._full.default
         document = dict(self._shared_common, models=entries, default_model=default)

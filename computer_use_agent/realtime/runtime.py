@@ -36,7 +36,7 @@ RULES = """
 Speech arrives in fragments of one request. Accumulate requirements, including corrections.
 While speaking, use computer_use for a clear, fully specified and authorized step even before sentence end.
 This includes irreversible actions ONLY with explicit authorization and known parameters. Do not bundle
-independently revisable steps in one script. Report any irreversible effect a later correction cannot undo.
+independently revisable steps in one call. Report any irreversible effect a later correction cannot undo.
 Never infer missing parameters or consent. Only during speech, for incomplete intent call update_intent WAIT
 with the explicit words heard so far in change. Do not wait for unrelated later details to do a clear step.
 When reviewing pending actions, return only update_intent. EXTEND preserves all pending steps.
@@ -182,7 +182,8 @@ class RealtimeRuntime:
             await self.commands.put(("image", image))
         if self.vision:
             await self._sample(force=True)
-            self._spawn(self._watch())
+            if self.vision.continuous:
+                self._spawn(self._watch())
 
     async def _watch(self):
         while True:
@@ -337,6 +338,9 @@ class RealtimeRuntime:
                 self._checked_end = False
                 if self.idle:
                     self._details = 0
+                    if self.vision and not self.vision.continuous:
+                        self._awaiting_first = True
+                        self._spawn(self._sample(force=True))
                 self.idle = False
                 self.utterance += 1
                 self.starts += int(data is not None)

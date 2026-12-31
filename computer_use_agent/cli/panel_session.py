@@ -33,8 +33,6 @@ def _terminal(text):
 class Session:
     """Keep one conversation and at most one running tool producer across updates."""
 
-    input_type = SpeechInput
-
     def __init__(
         self, agent, publish, *, report=None, trace=None, stream_text=True, require_completion=False
     ):
@@ -54,7 +52,7 @@ class Session:
         # A typed supplement may advance the panel id without replacing the running turn.
         self._task_revision = 0
         self.recovery = None
-        self.inputs = self.input_type()
+        self.inputs = SpeechInput()
         self._answer = None
         self._continues = 0
 
@@ -70,16 +68,11 @@ class Session:
         if self.closed:
             return
         if event.get("start") is True:
-            if event.get("id") != str(self.revision + 1) or event.get("event") not in ("update", "final"):
+            if event.get("id") != str(self.revision + 1):
                 return
-            inputs = self.input_type()
-            if not inputs.receive(event):
+            inputs = SpeechInput.start(event)
+            if inputs is None:
                 return
-            guards = event.get("guards", [])
-            if not isinstance(guards, list) or not all(isinstance(k, str) and k for k in guards):
-                return
-            for capture in guards:
-                inputs.gate(capture, True)
             self.submit("", inputs=inputs)
             return
         if event.get("id") != str(self.revision) or not self.revision:
@@ -120,7 +113,7 @@ class Session:
         self._answer = None
         self._continues = 0
         self.inputs.release()
-        self.inputs = inputs or self.input_type(text or "")
+        self.inputs = inputs or SpeechInput(text or "")
         self.pending = self.revision, text
         if self.current and not self.current.done() and not self.current.cancelling():
             self.signal.set()

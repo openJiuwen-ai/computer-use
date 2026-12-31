@@ -3,6 +3,7 @@
 
 import hashlib
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,13 @@ import pytest
 from computer_use.native import driver_exec
 
 from computer_use_agent import AgentConfig, McpConfig
+
+
+def test_desktop_includes_realtime_transport():
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = project["project"]["optional-dependencies"]
+    assert "openjiuwen-computeruse[realtime]" in extras["desktop"]
 
 
 @pytest.mark.parametrize("isolated", [False, True])

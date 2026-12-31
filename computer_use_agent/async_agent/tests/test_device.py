@@ -13,9 +13,8 @@ from PIL import Image
 
 from computer_use_agent.async_agent.commands import read_action
 from computer_use_agent.async_agent.common import PROVIDERS
-from computer_use_agent.async_agent.device import Device
+from computer_use_agent.async_agent.device import Device, has_menu
 from computer_use_agent.async_agent.journal import Journal
-from computer_use_agent.async_agent.react import has_menu
 from computer_use_agent.async_agent.replies import AnswerPreview, history_content, output_lines
 from computer_use_agent.async_agent.stability import HISTORY, LIMIT, QUIET, SIZE, TRANSITION, UNCHANGED, Stability
 from computer_use_agent.async_agent.targets import bounds, scroll_step

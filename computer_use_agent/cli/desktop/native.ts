@@ -88,11 +88,41 @@ export function windowsVoicePort(
   receive: (frame: Frame) => Promise<void>,
   dictationEnv: NodeJS.ProcessEnv = process.env,
 ) {
+  const voice = windowsWorker(python, receive, dictationEnv);
+  let testId: unknown;
+  const test = windowsWorker(python, async frame => {
+    if (frame.type === "mic_sample") return receive(frame);
+    if (frame.type === "failure" || frame.type === "unavailable" || frame.type === "voice_model") {
+      test.close();
+      return receive({type: "mic_sample", capture: testId, error: frame.error || "本机语音组件不可用。"});
+    }
+  }, dictationEnv, true);
+  return {
+    foreground: voice.foreground,
+    send(frame: Frame) {
+      if (!frame.testMic) return voice.send(frame);
+      if (frame.action === "listen") testId = frame.capture;
+      if (frame.capture !== testId) return;
+      if (frame.action === "mute") return test.close();
+      test.send(frame);
+    },
+    close() { test.close(); voice.close(); },
+  };
+}
+
+function windowsWorker(
+  python: string,
+  receive: (frame: Frame) => Promise<void>,
+  dictationEnv: NodeJS.ProcessEnv,
+  testOnly = false,
+) {
   let realtime = false;
   function start(streamAudio: boolean) {
     realtime = streamAudio;
     const worker = realtime ? "computer_use_agent.voice.native" : "computer_use_agent.cli.windows_voice";
-    const proc = spawn(python, ["-I", "-B", "-u", "-X", "utf8", "-m", worker], {
+    const args = ["-I", "-B", "-u", "-X", "utf8", "-m", worker];
+    if (testOnly) args.push("--mic-test");
+    const proc = spawn(python, args, {
       env: realtime ? process.env : dictationEnv,
       windowsHide: true,
       stdio: ["pipe", "pipe", "ignore"],
