@@ -78,7 +78,7 @@ function modelListView(deleting = "") {
     return `<section>${title}<div class="modelNote" title="${escapeText(details)}">${escapeText(details)}</div>
       <div class="row">
         ${choice.editable ? button("edit-" + index, t("编辑"), t("编辑模型")) : ""}
-        ${preferred || desktopRealtime(choice) ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
+        ${preferred ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
         ${current || settings.models.length === 1 ? "" : button("delete-" + index, t("删除"), t("删除模型"), "danger")}
       </div></section>`;
   }).join("");
@@ -282,7 +282,7 @@ function modelAction(action: string) {
   const choice = settings.models[Number(index)];
   if (!choice) return;
   if (command === "edit" && choice.editable) openModelForm(choice);
-  if (command === "default" && !desktopRealtime(choice)) modelCommand("default_model", choice.id);
+  if (command === "default") modelCommand("default_model", choice.id);
   if (choice.id === settings.current.id) return;
   if (command === "delete") modelSetup.deleting = choice.id;
   if (command === "confirmDelete" && modelSetup.deleting === choice.id) modelCommand("delete_model", choice.id);

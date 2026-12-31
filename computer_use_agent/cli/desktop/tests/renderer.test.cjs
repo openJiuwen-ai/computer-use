@@ -423,7 +423,7 @@ test("desktop can configure and select realtime in foreground without changing e
   assert.equal(element("apiKey").value, "");
   assert.equal(p.settings.current.id, "chat");
   assert.match(p.modelListView(), /live.*Realtime.*edit-1/s);
-  assert.doesNotMatch(p.modelListView(), /default-1/);
+  assert.match(p.modelListView(), /default-1/);
   assert.match(p.modelListView(), /delete-1/);
   p.ui.menu = "model";
   assert.match(p.popup(), /data-act="model-1"[^>]*>.*live/s);
@@ -434,6 +434,30 @@ test("desktop can configure and select realtime in foreground without changing e
   assert.equal(protocol.value, "realtime");
   assert.equal(sent.length, 1);
   assert.equal(p.settings.current.id, "chat");
+});
+
+test("setting a realtime default updates the marker without switching the session or execution mode", () => {
+  for (const executionMode of ["foreground", "background"]) {
+    const element = modelControls(), sent = [];
+    const p = panel(false, true, false, {
+      element, document: { getElementById: element }, crypto: require("node:crypto"),
+      window: { panel: { send: frame => sent.push(frame) } },
+    });
+    const models = [
+      {id:"chat", model:"普通", mode:"normal", protocol:"responses"},
+      {id:"voice", model:"语音", mode:"realtime", protocol:"realtime"},
+    ];
+    p.configure({asyncAgent:true, manageModels:true, models, executionMode, modelId:"chat", defaultModel:"chat"});
+    p.modelAction("manageModels");
+    p.modelAction("default-1");
+    assert.deepEqual(sent.map(m => [m.action, m.modelId]), [["default_model", "voice"]]);
+    p.modelResult({request:sent[0].request, success:true, models, defaultModel:"voice"});
+    assert.equal(p.settings.current.id, "chat");
+    assert.equal(p.settings.execution, executionMode);
+    assert.deepEqual(actions(p.modelListView()), ["default-0", "delete-1"]);
+    p.ui.menu = "model";
+    assert.match(p.popup(), /model-1.*语音.*<small>默认<\/small>/s);
+  }
 });
 
 test("saving the first realtime configuration opens the model picker without activating it", () => {

@@ -241,13 +241,59 @@ def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypa
             restored.save(dict(fields, modelId=selected))
 
 
+def realtime_connection():
+    return {"protocol": "realtime", "provider": "openai", "baseUrl": "", "model": "gpt-realtime", "apiKey": "rt-key"}
+
+
 def test_realtime_profiles_can_be_managed_before_first_selection():
     store = AsyncModels()
-    voice = {"protocol": "realtime", "provider": "openai", "baseUrl": "", "model": "voice", "apiKey": "rt-key"}
+    voice = realtime_connection()
     first = store.save(voice)
     second = store.save(dict(voice, model="voice-2"))
-    store.delete(first, "")
+    store.set_default(second)
     assert AsyncModels().catalog.default == second
+    store.delete(second, "")
+    assert AsyncModels().catalog.default == first
+
+
+def test_desktop_realtime_default_takes_effect_on_next_launch(monkeypatch):
+    store = AsyncModels()
+    chat = store.save(connection())
+    voice = store.save(realtime_connection())
+    assert store.catalog.default == chat
+    sent = []
+    event = {"action": "default_model", "modelId": voice, "request": "default"}
+    asyncio.run(live._model_action(store, event, chat, None, sent.append, execution="foreground"))
+    result = sent.pop()
+    assert result["success"] and result["modelId"] == chat and result["defaultModel"] == voice
+    assert result["executionMode"] == "foreground" and result["globalInput"]
+    assert config.read()["default_model"] == voice
+
+    @asynccontextmanager
+    async def channel(**options):
+        assert options["async_agent"] and options["realtime"]
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        yield reader, lambda data: sent.append(json.loads(data))
+
+    monkeypatch.setattr(live, "_panel_channel", channel)
+    assert live.main(["--async-agent"]) == 0
+    initial = sent[0]
+    assert initial["type"] == "config" and initial["configured"]
+    assert initial["modelId"] == initial["defaultModel"] == voice
+    assert initial["executionMode"] == "background" and not initial["globalInput"]
+    assert config.load()["model"] == connection()["model"]
+    AsyncModels().set_default(chat)
+    assert AsyncModels().catalog.default == chat
+
+
+def test_desktop_keeps_realtime_as_default_when_adding_an_ordinary_model():
+    store = AsyncModels()
+    voice = store.save(realtime_connection())
+    chat = store.save(connection())
+    assert AsyncModels().catalog.default == voice
+    store.delete(voice, chat)
+    assert AsyncModels().catalog.default == chat
 
 
 def test_desktop_realtime_turns_follow_the_selected_execution_mode(monkeypatch):
@@ -678,11 +724,10 @@ def test_chat_edits_and_keys_are_shared_but_desktop_permissions_are_not():
     assert config.load()["mcp"] == permissions["mcp"] and not config.load()["allow_global_input"]
 
 
-@pytest.mark.parametrize("default", ["responses", "voice"])
-def test_desktop_lists_realtime_and_keeps_full_protocol_default(default):
+def test_desktop_keeps_a_separate_default_when_the_shared_model_is_hidden():
     path = config.config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    hidden = {
+    entries = {
         "responses": {"protocol": "responses", "model": "vision", "api_key_env": "UNSET_RESPONSES_TEST_KEY"},
         "voice": {
             "protocol": "realtime",
@@ -691,16 +736,19 @@ def test_desktop_lists_realtime_and_keeps_full_protocol_default(default):
             "api_key_env": "UNSET_VOICE_TEST_KEY",
         },
     }
-    path.write_text(json.dumps({"models": hidden, "default_model": default}))
+    path.write_text(json.dumps({"models": entries, "default_model": "responses"}))
     desktop = AsyncModels()
     assert [item["id"] for item in desktop.panel("")["models"]] == ["voice"]
     first = desktop.save(connection(model="first", apiKey="first-key"))
     second = desktop.save(connection(model="second", apiKey="second-key"))
+    desktop.set_default("voice")
+    assert AsyncModels().catalog.default == "voice"
+    assert config.read()["default_model"] == "responses"
     desktop.set_default(second)
     document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["default_model"] == default and document["async_agent"]["default_model"] == second
+    assert document["default_model"] == "responses" and document["async_agent"]["default_model"] == second
     assert "models" not in document["async_agent"]
-    assert all(document["models"][name] == item for name, item in hidden.items())
+    assert all(document["models"][name] == item for name, item in entries.items())
     assert config.load(model_id=second)["api_key"] == "second-key"
     desktop = AsyncModels()
     assert desktop.catalog.default == second
@@ -710,12 +758,34 @@ def test_desktop_lists_realtime_and_keeps_full_protocol_default(default):
     desktop.delete(second, first)
     assert AsyncModels().catalog.default == first
     full = ModelStore(path, ModelCatalog.parse(config.read(path)))
-    assert full.catalog.default == default
-    assert set(full.catalog.entries) == {first, *hidden}
-    assert all(full.catalog.entries[name] == item for name, item in hidden.items())
+    assert full.catalog.default == "responses"
+    assert set(full.catalog.entries) == {first, *entries}
+    assert all(full.catalog.entries[name] == item for name, item in entries.items())
     desktop.delete("voice", first)
     assert "voice" not in config.read()["models"]
     assert AsyncModels().catalog.default == first
+
+
+def test_desktop_preserves_an_existing_override_when_realtime_becomes_available():
+    path = config.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = {
+        "voice": {"protocol": "realtime", "provider": "openai", "model": "voice"},
+        "chat": {"protocol": "chat_completions", "model": "chat", "api_base": "https://example.org/v1"},
+    }
+    path.write_text(json.dumps({"models": entries, "default_model": "voice", "async_agent": {"default_model": "chat"}}))
+    desktop = AsyncModels()
+    assert desktop.catalog.default == "chat"
+    other = desktop.save(realtime_connection())
+    assert config.read()["default_model"] == "voice"
+    desktop.set_default(other)
+    assert AsyncModels().catalog.default == other
+    assert config.read()["default_model"] == "voice"
+    full = ModelStore(path, ModelCatalog.parse(config.read()))
+    full.save(connection(modelId="chat", label="普通"))
+    assert AsyncModels().catalog.default == other
+    AsyncModels().set_default("voice")
+    assert AsyncModels().catalog.default == "voice"
 
 
 def test_imports_existing_desktop_presets_and_custom_urls(monkeypatch):

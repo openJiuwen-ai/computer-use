@@ -194,6 +194,8 @@ def inspect_profile(event):
 
 def _available(catalog, key):
     protocol = catalog.protocol(key)
+    if protocol == "realtime":
+        return True
     if protocol not in ("chat_completions", "responses"):
         return False
     entry = catalog.entries[key]
@@ -259,18 +261,13 @@ class ModelStore:
     def _visible_catalog(self):
         if not self.desktop or not self._full:
             return self._full
-        entries = {
-            k: v for k, v in self._full.entries.items() if self._full.mode(k) == "realtime" or _available(self._full, k)
-        }
+        entries = {k: v for k, v in self._full.entries.items() if _available(self._full, k)}
         if not entries:
             return None
-        # Prefer a startup model that works in both execution modes.
-        ordinary = [k for k in entries if self._full.mode(k) == "normal"]
-        default = self._full.default if self._full.default in ordinary else self._preferences.get("default_model")
-        if not ordinary:
+        # Older configurations may have a separate default for the desktop assistant.
+        default = self._preferences.get("default_model")
+        if not isinstance(default, str) or default not in entries:
             default = self._full.default if self._full.default in entries else next(iter(entries))
-        elif default not in ordinary:
-            default = ordinary[0]
         return ModelCatalog(entries, default, self.common)
 
     def panel(self, selected):
@@ -379,8 +376,6 @@ class ModelStore:
 
     def set_default(self, key):
         self._existing(key)
-        if self.desktop and self.catalog.mode(key) == "realtime":
-            raise SelectionError("请选择普通模型作为默认模型。")
         self._write(self.catalog.entries, key)
 
     def delete(self, key, selected):
@@ -426,27 +421,30 @@ class ModelStore:
 
     def _write(self, entries, default):
         preferences = self._preferences.copy()
+        desktop_default = preferences.pop("default_model", None)
         if self.desktop and self._full:
             # Apply just the visible edits, retaining hidden profiles and their order.
             visible = self.catalog.entries if self.catalog else {}
             merged = {k: v for k, v in self._full.entries.items() if k not in visible or k in entries}
             merged.update(entries)
             entries = merged
-            if self._full.default in entries and not _available(self._full, self._full.default):
-                preferences["default_model"] = default
-                default = self._full.default
+            # Keep an existing desktop override or a shared default hidden from this panel.
+            previous = self.catalog.default if self.catalog else None
+            if self._full.default in entries and self._full.default != previous:
+                desktop_default, default = default, self._full.default
+            else:
+                desktop_default = None
         document = dict(self._shared_common, models=entries, default_model=default)
         catalog = ModelCatalog.parse(document)
-        if _available(catalog, default):
-            preferences.pop("default_model", None)
-        else:
-            fallback = preferences.get("default_model")
-            if self._full and _available(self._full, self._full.default):
-                fallback = self._full.default
-            if isinstance(fallback, str) and fallback in entries and _available(catalog, fallback):
-                preferences["default_model"] = fallback
-            else:
-                preferences.pop("default_model", None)
+        # Editing a shared profile alone must not reset a separate desktop choice.
+        if not self.desktop and self._full and default != self._full.default:
+            if _available(catalog, default):
+                desktop_default = None
+            elif _available(self._full, self._full.default):
+                desktop_default = self._full.default
+        known = isinstance(desktop_default, str) and desktop_default in entries
+        if known and desktop_default != default and _available(catalog, desktop_default):
+            preferences["default_model"] = desktop_default
         if preferences:
             document["async_agent"] = preferences
         document.update(self._asr)

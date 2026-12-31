@@ -65,7 +65,6 @@ const hostEnglish: Record<string, string> = {
   "无法加载普通模式，请检查 Agent 模型配置。": "Could not load standard mode. Check the agent model settings.",
   "已删除模型。": "Model deleted.",
   "已保存实时模型，可在模型列表中选择。": "Realtime model saved. Select it from the model list.",
-  "请选择普通模型作为默认模型。": "Choose a standard model as the default.",
   "已设为默认模型，下次启动时生效。": "Default model saved. It will be used on the next launch.",
   "当前启动范围仅允许实时观察。": "This session only allows live observation.",
   "请先配置模型。": "Set up a model first.",
