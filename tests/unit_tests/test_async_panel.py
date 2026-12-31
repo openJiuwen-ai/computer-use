@@ -195,7 +195,7 @@ def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypa
         yield command(
             action="switch_execution", request="front", executionMode="foreground", generation=switched["generation"]
         )
-        assert not sent[-1]["success"] and sent[-1]["executionMode"] == "background"
+        assert sent[-1]["success"] and sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
         yield command(
             **dict(fields, apiKey="", model="updated"),
             action="save_model",
@@ -204,6 +204,11 @@ def test_desktop_realtime_edit_keeps_the_active_session_and_credentials(monkeypa
             generation=switched["generation"],
         )
         assert sent[-1]["type"] == "mode" and sent[-1]["success"] and sent[-1]["modelId"] == key
+        assert sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
+        yield command(
+            action="switch_execution", request="bg", executionMode="background", generation=sent[-1]["generation"]
+        )
+        assert sent[-1]["success"] and not sent[-1]["globalInput"]
         if selected:
             yield command(action="switch_model", request="back", modelId=selected, generation=sent[-1]["generation"])
             assert sent[-1]["success"] and sent[-1]["mode"] == "normal" and sent[-1]["executionMode"] == "background"
@@ -239,33 +244,57 @@ def test_realtime_profiles_can_be_managed_before_first_selection():
     assert AsyncModels().catalog.default == second
 
 
-def test_foreground_can_configure_but_cannot_select_realtime():
+def test_desktop_realtime_turns_follow_the_selected_execution_mode(monkeypatch):
+    from computer_use_agent.cli import realtime
+
     store = AsyncModels()
-    sent = []
+    sent, scopes = [], []
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def run_turn(args, metrics, **kwargs):
+        scopes.append((args.allow_global_input, args.input_mode, args.audio))
+        started.set()
+        await finish.wait()
+        metrics.outcome = "answered"
+        return "done"
+
+    monkeypatch.setattr(realtime, "run_turn", run_turn)
+    generation = None
+
+    def command(action, **fields):
+        return json.dumps(dict(action=action, generation=generation, **fields)).encode() + b"\n"
 
     async def lines():
-        yield b'{"action":"switch_execution","request":"front","executionMode":"foreground"}\n'
+        nonlocal generation
+        yield command("switch_execution", request="front", executionMode="foreground")
         assert sent[-1]["success"]
-        yield (
-            json.dumps(
-                dict(
-                    action="save_model",
-                    request="profile",
-                    protocol="realtime",
-                    provider="openai",
-                    model="voice",
-                    baseUrl="",
-                    apiKey="rt-key",
-                )
-            ).encode()
-            + b"\n"
+        yield command(
+            "save_model", request="profile", protocol="realtime", provider="openai", model="voice", apiKey="rt-key"
         )
         assert sent[-1]["executionMode"] == "foreground"
         (profile,) = sent[-1]["models"]
-        yield json.dumps(dict(action="switch_model", request="rt", modelId=profile["id"])).encode() + b"\n"
-        assert not sent[-1]["success"] and "后台" in sent[-1]["text"]
+        yield command("switch_model", request="rt", modelId=profile["id"])
+        assert sent[-1]["success"] and sent[-1]["mode"] == "realtime" and sent[-1]["globalInput"]
+        generation = sent[-1]["generation"]
+        yield command("start", id="voice", kind="voice", frontApp="Editor")
+        await asyncio.wait_for(started.wait(), 2)
+        yield command("switch_execution", request="busy", executionMode="background")
+        assert not sent[-1]["success"] and sent[-1]["executionMode"] == "foreground"
+        yield command("finish", id="voice")
+        finish.set()
+        await asyncio.sleep(0)
+        assert sent[-1]["type"] == "done"
+
+        for target in ("background", "foreground"):
+            yield command("switch_execution", request=target, executionMode=target)
+            assert sent[-1]["success"] and sent[-1]["executionMode"] == target
+            assert sent[-1]["globalInput"] == (target == "foreground")
+            yield command("start", id=target, kind="text", text="test", frontApp="Editor", globalInput=True)
+            await asyncio.sleep(0)
+            assert sent[-1]["type"] == "done" and sent[-1]["id"] == target
 
     asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
+    assert scopes == [(True, "foreground", "-"), (False, "default", None), (True, "foreground", None)]
 
 
 def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):

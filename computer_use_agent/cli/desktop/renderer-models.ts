@@ -61,7 +61,7 @@ function modelListView(deleting = "") {
     const current = choice.id === settings.current.id;
     const preferred = choice.id === settings.defaultModel;
     const name = escapeText(modelName(choice));
-    const tag = [current && t("当前"), preferred && t("默认"), backgroundOnly(choice) && t("仅后台")].filter(Boolean).join(" · ");
+    const tag = [current && t("当前"), preferred && t("默认")].filter(Boolean).join(" · ");
     const title = `<div class="row"><strong class="grow ellipsis" title="${name}">${name}</strong>
       <span class="accent-ink">${tag}</span></div>`;
     if (!current && deleting === choice.id) {
@@ -78,7 +78,7 @@ function modelListView(deleting = "") {
     return `<section>${title}<div class="modelNote" title="${escapeText(details)}">${escapeText(details)}</div>
       <div class="row">
         ${choice.editable ? button("edit-" + index, t("编辑"), t("编辑模型")) : ""}
-        ${preferred || backgroundOnly(choice) ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
+        ${preferred || desktopRealtime(choice) ? "" : button("default-" + index, t("设为默认"), t("启动时使用此模型"))}
         ${current || settings.models.length === 1 ? "" : button("delete-" + index, t("删除"), t("删除模型"), "danger")}
       </div></section>`;
   }).join("");
@@ -164,7 +164,7 @@ function syncProtocol() {
   const saveOnly = realtime && settings.asyncAgent && modelSetup.editing?.id !== settings.current.id;
   element("saveModel").textContent = saveOnly ? t("保存配置") : t("保存并使用");
   if (realtime && settings.asyncAgent) {
-    hint.textContent = t("实时模型仅支持后台操作。测试仅建立连接，开麦后会发送原始语音与共享画面。");
+    hint.textContent = t("测试仅建立连接。开麦后会发送原始语音。前台使用全局键鼠，发送桌面截图和无障碍信息。后台共享目标窗口画面。");
   } else if (realtime) {
     hint.textContent = t("测试仅建立实时连接。开麦后，所选服务会收到原始语音与共享画面。");
   } else if (settings.asyncAgent) {
@@ -191,10 +191,10 @@ function openModelForm(choice?: ModelChoice) {
   modelInput("modelName").value = choice?.model ?? "";
   modelInput("modelLabel").value = choice?.label === choice?.model ? "" : choice?.label ?? "";
   const protocol = modelSelect("protocol");
-  protocol.disabled = settings.chatOnly || !!(choice && backgroundOnly(choice));
+  protocol.disabled = settings.chatOnly || !!(choice && desktopRealtime(choice));
   for (const option of protocol.options) {
     option.hidden = settings.chatOnly ? option.value !== "chat_completions" :
-      settings.asyncAgent ? !!choice && !backgroundOnly(choice) && option.value === "realtime" : option.value === "auto";
+      settings.asyncAgent ? !!choice && !desktopRealtime(choice) && option.value === "realtime" : option.value === "auto";
   }
   protocol.value = settings.chatOnly ? "chat_completions" : choice?.protocol || (settings.asyncAgent ? "auto" : "chat_completions");
   modelSelect("region").value = choice?.region || "cn-beijing";
@@ -282,7 +282,7 @@ function modelAction(action: string) {
   const choice = settings.models[Number(index)];
   if (!choice) return;
   if (command === "edit" && choice.editable) openModelForm(choice);
-  if (command === "default" && !backgroundOnly(choice)) modelCommand("default_model", choice.id);
+  if (command === "default" && !desktopRealtime(choice)) modelCommand("default_model", choice.id);
   if (choice.id === settings.current.id) return;
   if (command === "delete") modelSetup.deleting = choice.id;
   if (command === "confirmDelete" && modelSetup.deleting === choice.id) modelCommand("delete_model", choice.id);

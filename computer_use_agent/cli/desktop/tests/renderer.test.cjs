@@ -391,7 +391,7 @@ test("only the chat-only desktop host constrains the editor protocol", () => {
   }
 });
 
-test("desktop can configure realtime in foreground while its dropdown entry stays disabled", () => {
+test("desktop can configure and select realtime in foreground without changing execution mode", () => {
   const element = modelControls(), sent = [];
   const p = panel(false, true, true, {
     element, document: { getElementById: element, querySelectorAll: () => [] }, fitWindow() {},
@@ -426,7 +426,9 @@ test("desktop can configure realtime in foreground while its dropdown entry stay
   assert.doesNotMatch(p.modelListView(), /default-1/);
   assert.match(p.modelListView(), /delete-1/);
   p.ui.menu = "model";
-  assert.match(p.popup(), /data-act="model-1"[^>]*disabled.*live.*仅后台/s);
+  assert.match(p.popup(), /data-act="model-1"[^>]*>.*live.*Realtime/s);
+  assert.doesNotMatch(p.popup(), /data-act="model-1"[^>]*disabled|仅后台/);
+  assert.equal(p.settings.execution, "foreground");
   p.modelAction("edit-1");
   assert.equal(element("modelName").value, "live");
   assert.equal(protocol.value, "realtime");
@@ -469,13 +471,14 @@ test("existing realtime profiles appear in the desktop dropdown on startup", () 
   assert.doesNotMatch(popup(), /data-act="model-1"[^>]*disabled/);
 });
 
-test("an active realtime model keeps foreground unavailable until a normal model is chosen", () => {
+test("an idle realtime model supports both execution modes and explains foreground input", () => {
   const {configure, ui, popup} = panel(false, true, true);
   configure({asyncAgent:true, manageModels:true, modelId:"voice",
     models:[{id:"voice", mode:"realtime", protocol:"realtime", model:"live"}]});
   ui.menu = "execution";
-  assert.match(popup(), /data-act="run-foreground"[^>]*disabled/);
-  assert.match(popup(), /请先选择普通模型/);
+  assert.match(popup(), /data-act="run-foreground".*全局键鼠/s);
+  assert.match(popup(), /data-act="run-background"/);
+  assert.doesNotMatch(popup(), /data-act="run-(foreground|background)"[^>]*disabled/);
 });
 
 test("model management keeps active, default and editable choices independent", () => {

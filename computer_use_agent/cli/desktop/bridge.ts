@@ -182,7 +182,7 @@ export class Bridge {
       return;
     }
     const serial = ++this.pending;
-    const target = await this.ports.foreground();
+    const target = this.asyncAgent && !this.background ? {} : await this.ports.foreground();
     if (serial !== this.pending) return;
     this.write({ action: "start", id, kind, text, listening: !!this.capture, ...target });
   }

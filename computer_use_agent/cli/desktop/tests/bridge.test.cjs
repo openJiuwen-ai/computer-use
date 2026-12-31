@@ -32,6 +32,31 @@ test("realtime-only startup keeps the desktop bridge in background mode", async 
   assert.equal(host.at(-1).action, "start");
 });
 
+test("realtime desktop releases focus and passes input through only in foreground", async () => {
+  const host = [], passive = [], view = [];
+  let releases = 0, lookups = 0;
+  const bridge = new Bridge({
+    host: m => host.push(m), view: m => view.push(m), native() {}, passive: value => passive.push(value),
+    releaseFocus() { releases++; }, foreground: async () => { lookups++; return {frontApp:"Editor"}; },
+  }, false, true);
+  bridge.host({type:"config", asyncAgent:true, configured:true, executionMode:"background"});
+  for (const executionMode of ["foreground", "background"]) {
+    bridge.command({action:"switch_execution", request:executionMode, executionMode});
+    assert.equal(host.at(-1).executionMode, executionMode);
+    bridge.host({type:"execution", request:executionMode, executionMode, success:true});
+    bridge.command({action:"submit", text:"test"});
+    await Promise.resolve();
+    assert.equal(host.at(-1).action, "start");
+    assert.equal(host.at(-1).frontApp, executionMode === "foreground" ? undefined : "Editor");
+    bridge.command({action:"switch_execution", request:"busy", executionMode:"background"});
+    assert.equal(view.at(-1).success, false);
+    bridge.host({type:"done", id:host.at(-1).id});
+  }
+  assert.equal(releases, 1);
+  assert.equal(lookups, 1);
+  assert.deepEqual(passive, [true, false]);
+});
+
 test("a failed model startup releases early input and allows repair", () => {
   const host = [], view = [];
   const bridge = new Bridge({

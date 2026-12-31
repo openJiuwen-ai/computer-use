@@ -469,14 +469,14 @@ function popup() {
       const disabled = !!sessionRestriction() || !!settings.switching;
       const mode = (key: string, label: string, description: string) => {
         const selected = settings.execution === key;
-        const blocked = key === "foreground" && isRealtime();
-        if (blocked) description = t("切换前台操作前，请先选择普通模型。");
         return button("run-" + key,
           `<span>${escapeText(label)}<small>${escapeText(description)}</small></span>${selected ? symbolPath("check", 14) : ""}`,
-          label, selected ? "option execution-choice on" : "option execution-choice", disabled || blocked);
+          label, selected ? "option execution-choice on" : "option execution-choice", disabled);
       };
-      body = mode("foreground", t("前台操作"), t("实时响应你的指令，适合需要快速操作和即时协作的任务。")) +
-        mode("background", t("后台操作"), t("尽可能在后台独立执行，适合耗时较长的复杂任务。"));
+      body = mode("foreground", t("前台操作"), isRealtime() ? t("使用全局键鼠，向模型发送桌面截图和无障碍信息。")
+        : t("实时响应你的指令，适合需要快速操作和即时协作的任务。")) +
+        mode("background", t("后台操作"), isRealtime() ? t("定向操作应用，关闭全局键鼠。")
+          : t("尽可能在后台独立执行，适合耗时较长的复杂任务。"));
       break;
     }
     case "reasoning": {
@@ -547,9 +547,8 @@ function popup() {
         .map((m, j) => {
           const name = names[j];
           const label = counts.get(name) === 1 ? name : `${name} · ${m.id}`;
-          const blocked = backgroundOnly(m) && settings.execution === "foreground";
-          const hint = blocked ? t("仅后台") : backgroundOnly(m) ? "Realtime" : settings.defaultModel === m.id ? t("默认") : "";
-          return option("model-" + j, label, hint, settings.current.id === m.id, blocked);
+          const hint = desktopRealtime(m) ? "Realtime" : settings.defaultModel === m.id ? t("默认") : "";
+          return option("model-" + j, label, hint, settings.current.id === m.id);
         })
         .join("");
       if (settings.manageModels) {

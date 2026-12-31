@@ -3,12 +3,13 @@
 import asyncio
 import base64
 import json
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import count
 
-from computer_use.realtime_interface import Observation
+from computer_use.realtime_interface import MENU_SETTLE_MS, Observation
 
 from computer_use_agent.turn_updates import turn_updates
 
@@ -51,6 +52,12 @@ def _input_evidence(impact, op):
         if not all(isinstance(status, str) for status in evidence["clipboard_restoration"]):
             raise TypeError("Invalid clipboard status")
     return evidence
+
+
+def has_menu(frame):
+    # AX role on a numbered tree line, never a match on a document title.
+    tree = frame.state().get("tree") or ""
+    return re.search(r"(?m)^[ \t]*\d+ menu item\b", tree)
 
 
 def desktop_handles(port):
@@ -274,6 +281,25 @@ class Device:
             self._record(actor, call, frame, line, command, receipt)
             failed = not receipt.ok
         await self.refresh()
+        return not failed
+
+    async def settle_menu(self, old):
+        new, trace = self.current, self.journal.trace
+        # A highlighted entry can outlive the input that accepted it. One
+        # extra sample only while both views show a menu, never a retry.
+        if not (has_menu(old) and has_menu(new)):
+            return
+        last = next(
+            (e["end"] for e in reversed(trace.log["events"]) if e["kind"] == "dispatch"),
+            None,
+        )
+        if last is None or last < old.observed_ms:
+            return
+        remaining = last + MENU_SETTLE_MS - trace.now()
+        if remaining > 0:
+            trace.event("menu_sample", frame=new.seq, delay_ms=remaining)
+            await asyncio.sleep(remaining / 1000)
+            await self.refresh()
 
     async def _wait(self, actor, call, frame, line, command):
         if "ms" in command:

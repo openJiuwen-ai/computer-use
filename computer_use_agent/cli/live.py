@@ -401,7 +401,7 @@ async def _model_action(store, event, selected, active, send, *, execution="back
         else:
             if action == "save_model":
                 await asyncio.to_thread(store.save, event)
-                text = "已保存实时模型，可在后台模式下选择。"
+                text = "已保存实时模型，可在模型列表中选择。"
             elif action == "delete_model":
                 await asyncio.to_thread(store.delete, key, selected)
                 text = "已删除模型。"
@@ -479,6 +479,13 @@ async def serve(
     ordinary_settings = None
     common = store.common if store else catalog.common if catalog else {}
 
+    def configure_realtime_input(stream):
+        if desktop:
+            stream.allow_global_input = execution == "foreground" and not restricted
+            stream.input_mode = "foreground" if stream.allow_global_input else "default"
+        else:
+            stream.allow_global_input = common.get("allow_global_input") is True and not restricted
+
     async def open_model(stack, key, send, *, draft=None, diagnostics=False, target=None):
         nonlocal ordinary_settings
         realtime = draft.get("protocol") == "realtime" if draft else modes.get(key) == "realtime"
@@ -514,8 +521,6 @@ async def serve(
             return await stack.enter_async_context(context)
         from .realtime_ui import Stream
 
-        if desktop and execution == "foreground":
-            raise SelectionError("实时模型仅支持后台操作。")
         if draft is None and key == selected and active is not None:
             # The previous turn has closed its socket. Keep the validated endpoint, never its media or callbacks.
             bridge = Stream(send, profile=active.profile)
@@ -526,7 +531,7 @@ async def serve(
                 entry = await asyncio.to_thread(catalog.realtime, key) if catalog else None
             bridge = Stream.prepare(send, realtime_config, entry=entry)
         bridge.dev = dev
-        bridge.allow_global_input = common.get("allow_global_input") is True and not restricted
+        configure_realtime_input(bridge)
         stack.push_async_callback(bridge.close)
         return bridge
 
@@ -640,13 +645,16 @@ async def serve(
                 reason = ""
                 if not isinstance(event.get("request"), str) or target not in ("background", "foreground"):
                     reason = "请选择前台或后台操作。"
-                elif mode == "realtime" and target == "foreground":
-                    reason = "切换前台操作前，请先选择普通模型。"
                 elif not configured:
                     # Remember the user's choice before the first connection is saved.
                     execution = target
                 elif active.busy:
                     reason = "请等待当前任务和语音处理结束。"
+                elif target != execution and mode == "realtime":
+                    # Realtime turns open a fresh session and device for the selected mode.
+                    execution = target
+                    configure_realtime_input(active)
+                    fields = panel_fields()
                 elif target != execution:
                     if standby is None:
                         ready, reason = await _switch(selected, active, partial(open_model, target=target), write)
@@ -665,7 +673,7 @@ async def serve(
                         "success": not reason,
                         "asyncAgent": True,
                         "executionMode": execution,
-                        "globalInput": configured and execution == "foreground",
+                        "globalInput": configured and fields["globalInput"],
                         "conversation": fields.get("conversation"),
                         "diagnostics": getattr(active, "diagnostics", False),
                         "text": reason,

@@ -262,7 +262,7 @@ def _record(error, metrics, args, *, outcome="error"):
         row["outcome"] = outcome
     if metrics.failure_kind in FAILURE_KINDS:
         row["failure_kind"] = metrics.failure_kind
-    if metrics.vision_mode in {"auto", "pinned", "off"}:
+    if metrics.vision_mode in {"auto", "pinned", "desktop", "off"}:
         row["vision_mode"] = metrics.vision_mode
     if metrics.vision_state in {"waiting", "capturing", "sent", "unavailable", "off"}:
         row["vision_state"] = metrics.vision_state

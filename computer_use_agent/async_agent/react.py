@@ -1,10 +1,7 @@
 """Serial P. High and Fast operate on one chronological public transcript."""
 
 import asyncio
-import re
 import sys
-
-from computer_use.realtime_interface import MENU_SETTLE_MS
 
 from computer_use_agent.turn_updates import SPEECH, turn_updates
 
@@ -17,9 +14,7 @@ from .replies import history_content, output_lines
 from .targets import evidence
 from .wire import Trace, View
 
-SYSTEM = {
-    "role": "system",
-    "content": """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
+COMMANDS = """你是操作电脑的助手。依据用户要求和已发生的真实记录完成任务。历史图均为过去，只用最后的当前观察定位。已派发表示输入已发出，效果以实际界面为准。保留用户已有的内容和约束。
 每轮输出能根据当前界面确定的一批操作，每行一项。需要看结果时结束本批。
 click_xy x y 或 double_xy x y，按当前截图左上角起算的原始整数像素，选控件中心。
 scroll_xy x y down，方向也可用 up left right。
@@ -28,12 +23,17 @@ key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按�
 wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
 只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
 scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
+禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。"""
+
+SYSTEM = {
+    "role": "system",
+    "content": COMMANDS
+    + """
 你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。
 每轮只选一种纯文本格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。
 快速档操作时可在首行写 fact 加简短笔记，随后每行一条命令。
 操作后默认快速档。快速档若需深入判断，单独写 think 加具体问题，暂不操作，以深度档继续。
-答复时只写 done 加给用户的准确回答。
-禁止做某件事不等于授权做相反的事。只有用户明确要求才丢弃工作，否则让成果保持可用。""",
+答复时只写 done 加给用户的准确回答。""",
 }
 
 PLATFORM = {
@@ -43,12 +43,14 @@ PLATFORM = {
 }
 
 
-def system_prompt(*, desktop, selection):
+def command_instructions(*, desktop, selection, template=COMMANDS):
     mac_desktop = desktop and sys.platform == "darwin"
-    control = SYSTEM["content"].format(
+    control = template.format(
         open_command=windows.CONTROL if desktop else "",
         type_verb="粘贴" if mac_desktop else "输入",
-        path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。" if sys.platform == "win32" else "",
+        path_hint="输入完整盘符路径时，type 后直接写原文，保留空格，不加引号、不转义。"
+        if sys.platform == "win32"
+        else "",
     )
     lines = [
         PLATFORM.get(sys.platform, ""),
@@ -62,7 +64,12 @@ def system_prompt(*, desktop, selection):
     lines.append(guide + "已选原文就是当前选区。要替换它直接 type，重新点击会改变选区。")
     if selection:
         lines.append(operand.CONTROL)
-    return {"role": "system", "content": "\n".join(filter(None, lines))}
+    return "\n".join(filter(None, lines))
+
+
+def system_prompt(*, desktop, selection):
+    content = command_instructions(desktop=desktop, selection=selection, template=SYSTEM["content"])
+    return {"role": "system", "content": content}
 
 
 def observation(frame, events, deep, previous=None):
@@ -97,12 +104,6 @@ def observation(frame, events, deep, previous=None):
         }
     )
     return {"role": "user", "content": parts}
-
-
-def has_menu(frame):
-    # AX role on a numbered tree line, never a match on a document title.
-    tree = frame.state().get("tree") or ""
-    return re.search(r"(?m)^[ \t]*\d+ menu item\b", tree)
 
 
 class Serial:
@@ -160,30 +161,13 @@ class Serial:
             self.history.request(self.system, current),
         )
 
-    async def settle_menu(self, old, new):
-        # A highlighted entry can outlive the input that accepted it. One
-        # extra sample only while both views show a menu, never a retry.
-        if not (has_menu(old) and has_menu(new)):
-            return
-        last = next(
-            (e["end"] for e in reversed(self.t.log["events"]) if e["kind"] == "dispatch"),
-            None,
-        )
-        if last is None or last < old.observed_ms:
-            return
-        remaining = last + MENU_SETTLE_MS - self.t.now()
-        if remaining > 0:
-            self.t.event("menu_sample", frame=new.seq, delay_ms=remaining)
-            await asyncio.sleep(remaining / 1000)
-            await self.device.refresh()
-
     async def next_view(self, deep):
         # Inputs and failures already refresh. First turn, handbacks and
         # expired waits may not. An identical view still has a new Frame.
         if self.device.current is self.previous:
             await self.device.refresh()
         elif self.previous is not None:
-            await self.settle_menu(self.previous, self.device.current)
+            await self.device.settle_menu(self.previous)
         if self.updates is not None:
             await self.updates.wait_ready()
             latest = self.updates.take()

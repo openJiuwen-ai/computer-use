@@ -107,7 +107,7 @@ const phases = new Map([
 ]);
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
 const isRealtime = () => settings.current.mode === "realtime";
-const backgroundOnly = (model: ModelChoice) =>
+const desktopRealtime = (model: ModelChoice) =>
   settings.asyncAgent && (model.mode === "realtime" || model.protocol === "realtime");
 const voiceEnabled = () => bridge.voice;
 const modelName = (model: ModelChoice) => model.label?.trim() || model.model || "—";

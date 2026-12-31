@@ -14,7 +14,7 @@ from . import realtime
 from .realtime_config import ProfileError, load_profile, profile_from_settings
 
 
-def options(request, *, profile=None, allow_global_input=False):
+def options(request, *, profile=None, allow_global_input=False, input_mode="default"):
     argv = []
     kind = request["kind"]
     if kind == "text" and request["text"].strip():
@@ -28,7 +28,10 @@ def options(request, *, profile=None, allow_global_input=False):
         argv.append("--allow-global-input")
     args = realtime.parse_args(argv, profile=profile)
     args.panel = True
-    args.auto_window = True
+    args.input_mode = input_mode
+    args.auto_window = input_mode != "foreground"
+    if not args.auto_window:
+        return args
     args.front_app = request.get("frontApp") or ""
     args.front_title = request.get("frontTitle") or ""
     args.front_pid = request.get("frontPid")
@@ -118,6 +121,7 @@ class Stream:
         self.token = None
         self.dev = False
         self.allow_global_input = False
+        self.input_mode = "default"
         self._voice = None
         self.metrics = None
         self.speech = None
@@ -164,8 +168,15 @@ class Stream:
 
     async def _run(self, request, voice):
         try:
-            args = options(request, profile=self.profile, allow_global_input=self.allow_global_input)
-            if sys.platform in {"win32", "linux"} and not args.front_app and not args.front_failure:
+            args = options(
+                request, profile=self.profile, allow_global_input=self.allow_global_input, input_mode=self.input_mode
+            )
+            if (
+                args.auto_window
+                and sys.platform in {"win32", "linux"}
+                and not args.front_app
+                and not args.front_failure
+            ):
                 from .desktop_focus import foreground
 
                 active = await asyncio.to_thread(foreground)
