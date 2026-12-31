@@ -90,11 +90,16 @@ def unchanged_summary(text: str) -> str:
     )
 
 
+def can_fold(age: float) -> bool:
+    """Check the shared delivery policy, independently of a producer's identity rules."""
+    return enabled() and 0 <= age < _TTL_S
+
+
 def from_baseline(previous: str, text: str, *, age: float) -> tuple[str, str]:
     """Select delivery for an explicitly acknowledged tree without publishing a read."""
     if not text.strip():
         return "full", text
-    if enabled() and age < _TTL_S and digest(previous) == digest(text):
+    if can_fold(age) and digest(previous) == digest(text):
         return "unchanged", unchanged_summary(text)
     rendered = patch.from_baseline(previous, text, age=age)
     if rendered and len(rendered) < len(text):

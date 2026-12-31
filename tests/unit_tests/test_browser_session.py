@@ -11,12 +11,13 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
+
 from computer_use.browser import BrowserSession
 from computer_use.browser import session as module
 from computer_use.browser.native import Blocked, Frame, _check_pixels, _check_viewport
 from computer_use.session.operations import current_operation_budget
 from computer_use.visual.rulers import MARGINS
-from PIL import Image
 
 IDENTITY = {"targetId": "tab", "documentId": "doc"}
 CLICK = {"kind": "click", "target": {"by": "role", "role": "button", "name": "navy"}}
@@ -198,3 +199,58 @@ def test_page_cursor_reaches_driver(session):
     session._adapter.perform.return_value = READ
     assert session.perform(action)["status"] == "ok"
     assert session._adapter.perform.await_args.args[0]["cursor"] == action["cursor"]
+
+
+def test_web_delta_requires_acknowledged_baseline_and_renews_snapshot(session):
+    text = "\n".join(f"[e{i}] button Choice {i}" for i in range(1, 21))
+
+    def read(number, body, base=None, **extra):
+        snap = dict(IDENTITY, text=body, snapshotId=str(number) * 32, truncated=False)
+        action = {"kind": "snapshot", **extra}
+        if base:
+            snap["_verifiedBase"] = action["afterSnapshotId"] = base * 32
+        session._adapter.perform.return_value = {**READ, "value": snap}
+        result = session.perform(action)["value"]
+        assert "_verifiedBase" not in result
+        return result
+
+    assert read(1, text)["text"] == text
+    same = read(2, text, "1")
+    assert same["delivery"] == "unchanged" and same["snapshotId"] == "2" * 32
+    changed = text.replace("Choice 8", "Choice 8 [disabled]")
+    delta = read(3, changed, "2")
+    assert delta["delivery"] == "patch" and "[e8]" in delta["text"] and "[e9]" not in delta["text"]
+    assert read(4, changed, "1")["text"] == changed
+    assert read(5, changed + "\nStatus", "4")["text"] == changed + "\nStatus"
+
+
+@pytest.mark.parametrize("extra", [{"cursor": "b" * 32}, {"mode": "vision"}, {"kind": "tabs"}])
+def test_incremental_web_snapshot_excludes_unrelated_modes(session, extra):
+    from computer_use.browser.schema import _VALIDATOR
+
+    action = {"kind": "snapshot", "afterSnapshotId": "a" * 32, **extra}
+    assert _VALIDATOR.is_valid({"kind": "snapshot", "afterSnapshotId": "a" * 32})
+    assert not _VALIDATOR.is_valid(action)
+    assert session.perform(action)["reason"] == "invalid_action"
+
+
+def test_web_snapshot_respects_shared_switches_and_does_not_diff_partial_views(monkeypatch):
+    from computer_use.browser.delivery import SnapshotDelivery
+
+    text = "\n".join(f"[e{i}] button Choice {i}" for i in range(1, 21))
+    first = dict(IDENTITY, snapshotId="a" * 32, text=text, truncated=False)
+    following = dict(first, _verifiedBase=first["snapshotId"], snapshotId="b" * 32)
+    request = {"afterSnapshotId": first["snapshotId"]}
+    delivery = SnapshotDelivery()
+    for field in ({"truncated": True}, {"documentId": "other"}, {"targetId": "another"}):
+        delivery.present({}, first)
+        assert delivery.present(request, {**following, **field})["text"] == text
+    delivery.present({}, dict(first, truncated=True))
+    assert delivery.present(request, following)["text"] == text
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_GATE", "0")
+    delivery.present({}, first)
+    assert delivery.present(request, following)["text"] == text
+    monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", "0")
+    delivery.present({}, first)
+    updated = text.replace("Choice 9", "Choice 9 [disabled]")
+    assert delivery.present(request, dict(following, text=updated))["text"] == updated

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+
 from computer_use_browser import BrowserAdapter
 from computer_use_browser.backends.cdp.driver import DirectDriver
 from computer_use_browser.backends.playwright.actions import interact
@@ -186,9 +187,9 @@ def test_snapshot_and_reference_use_same_page(backend):
     driver._bound = Mock(return_value=tab)
     driver._interact = AsyncMock()
     attempt = Attempt(monotonic() + 2)
-    action = {"kind": "snapshot", "cursor": "page"}
+    action = {"kind": "snapshot", "afterSnapshotId": "s", "focusRefs": ["e1"]}
     asyncio.run(driver._execute(action, attempt))
-    tab.snapshot.assert_awaited_once_with(cursor="page")
+    tab.snapshot.assert_awaited_once_with(cursor=None, after="s", focus=["e1"])
     click = {"kind": "click", "target": {"by": "ref", "ref": "e1", "snapshotId": "next"}}
     asyncio.run(driver._execute(click, attempt))
     tab.refs.interact.assert_awaited_once_with(tab, click, attempt)

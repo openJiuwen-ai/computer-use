@@ -16,7 +16,7 @@ from computer_use_agent.turn_updates import turn_updates
 from .archive import failure_details
 from .commands import decode
 from .targets import scroll_step
-from .wait import settle
+from .wait import changed, settle
 from .windows import Windows
 
 
@@ -107,6 +107,36 @@ class Device:
         self.current = None
         self.issued = 0
         self.last_dispatch = None
+
+    async def wait_scene(self, frame, *, final=False, raw=None):
+        try:
+            if frame.web is not None:
+                level = await self.web.wait_scene(frame.web, final=final, raw=raw)
+                if level == "pending":
+                    self.journal.trace.event("scene_pending", frame=frame.seq)
+                    # Never turn a scoped final check into an open-ended subscription.
+                    level = await self.web.wait_scene(frame.web, final=final, raw=raw)
+                    if final and level == "pending":
+                        return True
+                return level
+            return await changed(self.port, frame, self.journal.trace.now, final=final)
+        except Exception as exc:
+            # Optional signal loss must not submit inputs or leak private device details.
+            self.journal.trace.event("scene_unavailable", frame=frame.seq, error=type(exc).__name__)
+            if final:
+                raise RuntimeError("Scene verification failed before dispatch") from exc
+            return False
+
+    async def publish_scene(self, frame):
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+        if frame.web is None:
+            await self.refresh()
+        else:
+            receipt, image = await self.web.refresh(frame.web)
+            event = self.journal.add("observer", "observation", source="browser", status=receipt["status"])
+            self.current = Frame(event.seq, frame.view, image, self.journal.trace.now(), web=receipt)
+        self.journal.trace.event("scene_changed", previous=frame.seq, frame=self.current.seq)
 
     async def refresh(self):
         trace = self.journal.trace
@@ -226,17 +256,43 @@ class Device:
         )
         return True
 
-    async def _web_step(self, actor, call, frame, raw):
+    async def _ready_to_send(self, actor, call, frame, line, *, dispatched=False, raw=None):
+        acquire = getattr(self.port, "wait_for_input", None)
+        if acquire is not None:
+            await asyncio.to_thread(acquire, self.cancelled)
+        if line == "browser_action":
+            verify = frame.web is not None
+        else:
+            verify = dispatched or acquire is not None
+        updates = turn_updates.get()
+        while True:
+            if await self._skip(actor, call, frame, line):
+                return False
+            if not verify:
+                return True
+            if not await self.wait_scene(frame, final=True, raw=raw):
+                # A voice correction can arrive during the asynchronous scene check.
+                # If paused, wait for release and verify the scene again.
+                if updates is not None and updates.held:
+                    continue
+                return not await self._skip(actor, call, frame, line)
+            self.journal.add(
+                actor, "receipt", call=call, frame=frame.seq, request=line,
+                status="not sent", effect="none", reason="Scene changed before dispatch",
+            )
+            if frame.web is not None:
+                await self.publish_scene(frame)
+            return False
+
+    async def _web_step(self, actor, call, frame, raw, scoped):
         # Keep page text and arguments out of panel events. The decision frame holds the receipt.
         if await self._skip(actor, call, frame, "browser_action"):
             return
         command = {"op": "browser_action"}
         self.journal.add(actor, "submitted", call=call, frame=frame.seq, command=command, request="browser_action")
-        acquire = getattr(self.port, "wait_for_input", None)
-        if acquire is not None:
-            await asyncio.to_thread(acquire, self.cancelled)
-        # Both the submission callback and input handoff can stop or supersede this action.
-        if await self._skip(actor, call, frame, "browser_action"):
+        if not await self._ready_to_send(
+            actor, call, frame, "browser_action", raw=raw if scoped else None,
+        ):
             return
         receipt, image = await self.web.call(raw)
         status = receipt["status"]
@@ -248,15 +304,20 @@ class Device:
             actor, "receipt", call=call, frame=frame.seq, command=command, request="browser_action",
             status=status if status in ("ok", "needs_grounding") else "error", dispatch=effects,
         )
+        try:
+            receipt = await self.web.observe_after(receipt)
+        except Exception as exc:
+            # A failed follow-up read does not undo the action. Keep its receipt.
+            self.journal.trace.event("followup_unavailable", frame=frame.seq, error=type(exc).__name__)
         self.current = Frame(event.seq, frame.view, image, self.journal.trace.now(), web=receipt)
 
-    async def execute(self, actor, call, frame, lines):
+    async def execute(self, actor, call, frame, lines, *, scoped=False):
         if self.web is not None:
             if lines == ["desktop"]:
                 await self.refresh()
                 return
             if len(lines) == 1 and lines[0].startswith("browser_action "):
-                await self._web_step(actor, call, frame, lines[0].partition(" ")[2])
+                await self._web_step(actor, call, frame, lines[0].partition(" ")[2], scoped)
                 return
             if frame.web is not None or any(line.split()[0] in ("browser_action", "desktop") for line in lines):
                 self.journal.add(
@@ -267,7 +328,7 @@ class Device:
                 return
         failed = False
         updates = turn_updates.get()
-
+        dispatched = False
         for line in lines:
             if await self._skip(actor, call, frame, line, failed):
                 continue
@@ -313,6 +374,12 @@ class Device:
                 continue
             cancel = self.cancelled if updates is None else _DispatchGuard(self.cancelled, updates)
             self.journal.add(actor, "submitted", call=call, request=line, command=command, frame=frame.seq)
+            if not await self._ready_to_send(
+                actor, call, frame, line, dispatched=dispatched,
+            ):
+                failed = True
+                continue
+            dispatched = True
             task = asyncio.create_task(asyncio.to_thread(self.port.execute, sdk_line, frame=frame.view, cancel=cancel))
             try:
                 receipt = await asyncio.shield(task)

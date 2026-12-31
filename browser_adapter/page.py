@@ -7,7 +7,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .protocols import Attempt
+from . import changes, records
+from .prefetch import Prefetch, bind
+from .protocols import Attempt, Rejected
 from .refs import AXRefs
 
 if TYPE_CHECKING:
@@ -135,9 +137,6 @@ class BoundPage:
             await current.close(self)
 
     async def stop_observing(self):
-        from . import changes
-        from .protocols import Rejected
-
         await self._cancel_prefetch()
         if self.observing:
             try:
@@ -148,10 +147,6 @@ class BoundPage:
 
     async def snapshot(self, *, cursor=None, after=None, focus=None, watch=None, query=None) -> dict:
         """Return accessible names and roles without exporting password/form values."""
-        from . import changes, records
-        from .prefetch import Prefetch, bind
-        from .protocols import Rejected
-
         info = _target((await self.session.send("Target.getTargetInfo"))["targetInfo"])
         if self.prefetch:
             different_focus = watch != "read" and tuple(focus or ()) != self.prefetch.keys

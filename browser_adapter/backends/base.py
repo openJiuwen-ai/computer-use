@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Callable
 from time import monotonic
 
+from .. import changes
 from ..browser_driver import WebFrame
 from ..chrome import ManagedChrome
 from ..page import BoundPage
@@ -35,7 +36,9 @@ class ChromiumDriver:
         return self._tab
 
     async def close(self) -> None:
-        """Disconnect from the bound browser. Only terminate a private Chrome."""
+        """Stop observation before disconnecting. Only terminate a private Chrome."""
+        if self._tab is not None and getattr(self._tab, "observing", False) is True:
+            await self._tab.stop_observing()
         self._tab = self._pid = None
         self._openers.clear()
         browser, self._browser = self._browser, None
@@ -48,6 +51,23 @@ class ChromiumDriver:
 
     async def identity(self) -> dict:
         return await self._bound().identity(self._pid)
+
+    async def wait_scene(
+        self, snapshot: str, records: bool, *, final: bool = False, ref: str | None = None
+    ) -> bool | str:
+        tab = self._bound()
+        if not tab.observing or getattr(tab, "grant", None):
+            return False
+        token = snapshot if records else tab.refs.scene_token(snapshot)
+        if not token:
+            return False
+        node = None
+        if final and ref and not records:
+            try:
+                node = ref if ref in ("@main", "@title") else tab.refs.node_id(ref)
+            except KeyError:
+                return True
+        return await changes.wait_scene(tab, token, final, node)
 
     async def viewport_png(self) -> bytes:
         """Capture only the bound document for comparison with a native window."""
@@ -95,7 +115,9 @@ class ChromiumDriver:
 
     @staticmethod
     async def _snapshot(tab, action):
-        snapshot = await tab.snapshot(cursor=action.get("cursor"))
+        names = {"afterSnapshotId": "after", "focusRefs": "focus", "recordQuery": "query", "domWatch": "watch"}
+        options = {name: action[key] for key, name in names.items() if key in action}
+        snapshot = await tab.snapshot(cursor=action.get("cursor"), **options)
         check_document(action, snapshot["documentId"])
         return snapshot
 

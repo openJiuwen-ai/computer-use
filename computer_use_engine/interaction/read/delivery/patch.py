@@ -46,6 +46,11 @@ _MAX_SHARE = 0.4
 _LAST: dict[tuple, tuple[float, str, list[str]]] = {}
 
 
+def small_change(touched: int, previous_count: int) -> bool:
+    """Accept bounded changes only after the producer has verified row identity."""
+    return 0 < touched <= _MAX_CHANGES and touched <= _MAX_SHARE * previous_count
+
+
 def enabled() -> bool:
     """Whether changed-lines-only delivery is switched on for this process.
 
@@ -107,9 +112,13 @@ def patch(key: tuple, text: str, *, now: float | None = None) -> str | None:
     return _render(retained[1], retained[2], text)
 
 
+def within_lifetime(age: float) -> bool:
+    return enabled() and 0 <= age < _TTL_S
+
+
 def from_baseline(previous: str, text: str, *, age: float) -> str | None:
     """Compare against a consumer-owned baseline without updating the SDK cache."""
-    if not enabled() or age >= _TTL_S or not acceptable(previous):
+    if not within_lifetime(age) or not acceptable(previous):
         return None
     return _render(header_of(previous), lines_of(previous), text)
 
@@ -141,7 +150,7 @@ def _render(previous_header: str, baseline: list[str], text: str) -> str | None:
     if not touched:
         # Byte-identical element lines: nothing to patch, the caller may still fold it whole.
         return None
-    if touched > _MAX_CHANGES or touched > _MAX_SHARE * len(previous):
+    if not small_change(touched, len(previous)):
         return None
     body = [f"~ {line.strip()}" for line in changed]
     body += [f"+ {line.strip()}" for line in added]
