@@ -117,8 +117,24 @@ def test_background_must_be_positively_established_for_same_window(foreground):
         guard.verify_owner({**catalogue, "session": "other"}, "id")
 
 
+def test_zero_element_cannot_launch_an_unbound_app(monkeypatch):
+    from computer_use import Computer
+    from computer_use_mcp.background_click import execute
+
+    with Computer(allow_global_input=False) as computer:
+        app = computer.app("Editor")
+        run = {"backgroundClick": "deferred"}
+        dispatch = AsyncMock(side_effect=AssertionError("unbound application"))
+        monkeypatch.setattr(app._controller, "run", dispatch)
+        with pytest.raises(ComputerUseError):
+            execute("app.element(0).click()", {"app": app, "computer": computer}, computer, run)
+        dispatch.assert_not_awaited()
+        assert run["backgroundClick"] == "deferred"
+
+
+@pytest.mark.parametrize("ref", [0, 42])
 @pytest.mark.parametrize("foreground", [False, True])
-def test_sync_worker_retains_constraint_on_sdk_session_thread(monkeypatch, foreground):
+def test_sync_worker_retains_constraint_on_sdk_session_thread(monkeypatch, foreground, ref):
     from computer_use import Computer
     from computer_use.interaction.agent.requests import ActOnElement, ResolveElement
     from computer_use.native.scopes import RunningApplication
@@ -134,6 +150,7 @@ def test_sync_worker_retains_constraint_on_sdk_session_thread(monkeypatch, foreg
 
     async def respond(request):
         if isinstance(request, ResolveElement):
+            assert type(request.target) is int and request.target == ref
             return {"binding": command.target}
         assert isinstance(request, ActOnElement)
         resolved = SimpleNamespace(bound=SimpleNamespace(operation="write"), target=SimpleNamespace(facts=facts))
@@ -147,7 +164,7 @@ def test_sync_worker_retains_constraint_on_sdk_session_thread(monkeypatch, foreg
         app._executor.call(setattr, controller.state(app), "running", RunningApplication("id", "Editor", "session"))
         monkeypatch.setattr(controller, "run", respond)
         monkeypatch.setattr(controller.reader.directory, "window_catalogue", AsyncMock(return_value=catalogue))
-        scripted = ("computer.app('Editor').element(42).click()", {"computer": computer}, computer)
+        scripted = (f"computer.app('Editor').element({ref}).click()", {"computer": computer}, computer)
         run = {"backgroundClick": "deferred"}
         if foreground:
             with pytest.raises(ComputerUseError):

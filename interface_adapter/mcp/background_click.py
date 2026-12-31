@@ -27,7 +27,7 @@ def request(code):
     if not _call(element, "element", 1) or not isinstance(element.args[0], ast.Constant):
         return None
     ref = element.args[0].value
-    if type(ref) is not int or ref <= 0:
+    if type(ref) is not int or ref < 0:
         return None
     app = element.func.value
     if isinstance(app, ast.Name):

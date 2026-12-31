@@ -35,7 +35,8 @@ def test_background_click_has_no_global_wait_for_qualified_delivery(monkeypatch)
 
 @pytest.mark.parametrize("code", [
     "app.click(at=(1,2))", "computer.click(at=(1,2))", "app.element(guess()).click()",
-    "a.element(True).click()", "a.element(-1).click()", "e.click()", "app.element(1).paste()",
+    "a.element(True).click()", "a.element(False).click()", "a.element(0.0).click()",
+    "a.element(-1).click()", "e.click()", "app.element(1).paste()",
     _CODE + "; computer.press_key('Esc')", "app.element(3).click(observe=False)",
     "computer.app('Editor', app_class=Other).element(1).click()",
 ])
@@ -47,6 +48,7 @@ def test_explicit_config_preserves_defaults():
     assert not AgentConfig().background_clicks
     with pytest.raises(ValueError, match="no global input"):
         AgentConfig(background_clicks=True, pause_on_user_input=True)
+    assert request("notes.element(0).click()") == ("notes", None, 0)
     assert request("notes.element(5).click()") == ("notes", None, 5)
     assert request(_CODE) == (None, "Editor", 42)
 
