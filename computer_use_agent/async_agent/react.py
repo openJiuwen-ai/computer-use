@@ -59,6 +59,7 @@ def command_instructions(*, desktop, selection, template=COMMANDS):
         control,
     ]
     if desktop:
+        lines.append('drag x1 y1 x2 y2 从当前截图的起点像素拖到终点像素。')
         lines.append('整栏改写用 replace 编号 "单行新值"，指定控件并替换全部内容。type 在当前焦点输入。')
         if sys.platform == "win32":
             lines.append('open "应用名" 使用开始菜单名称。无障碍信息不可用时只根据当前截图定位。')

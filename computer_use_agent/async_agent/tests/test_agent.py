@@ -338,11 +338,13 @@ class Entry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("replace " in system, desktop)
                 self.assertEqual("open W" in system, desktop)
                 self.assertIn("wait 单独一行", system)
+                self.assertEqual("drag x1 y1 x2 y2" in system, desktop)
                 self.assertNotIn("@window:", system)
                 fast = json.loads(views[1][-1]["content"][-1]["text"])["本轮"]
                 self.assertEqual("select" in fast, selection)
                 self.assertEqual("replace" in fast, desktop)
                 self.assertEqual("list_windows" in fast, desktop)
+                self.assertEqual("drag、" in fast, desktop)
 
     def desktop_clients(self, platform):
         count = 2 if platform == "win32" else 3

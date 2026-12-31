@@ -69,7 +69,7 @@ class Progress:
 
     def __init__(self, trace, journal, *, desktop, selection):
         self.grammar = GRAMMAR.format(
-            windows="open、list_windows、browser_action、desktop、" if desktop else "",
+            windows="open、list_windows、browser_action、desktop、drag、" if desktop else "",
             select="select、" if selection else "",
             replace="replace、" if desktop else "",
         )
