@@ -232,6 +232,9 @@ class Screen:
 
     def close(self):
         self.display = None
+        self._close_stream()
+
+    def _close_stream(self):
         stream, self.stream = self.stream, None
         pool, self._resize_pool = self._resize_pool, None
         self.previous = None
@@ -267,7 +270,16 @@ class Screen:
         if windows_stream and timed and previous.confirmed_at < floor:
             # WGC may already be copying a sample taken after the UIA read.
             # Filter on its actual confirmation before copying a stale slot.
-            return self.stream._wait(0.25, utc_floor=floor)  # pylint: disable=protected-access
+            try:
+                return self.stream._wait(0.25, utc_floor=floor)  # pylint: disable=protected-access
+            except ComputerUseError as exc:
+                # A lost Windows producer can fail confirm before the wait expires.
+                # The protocol maps native observation_unavailable to execution_failed.
+                if exc.effect != "none" or exc.code not in {
+                    "stale_target", "execution_failed", "observation_unavailable",
+                }:
+                    raise
+                return None
         frame = self.stream.latest(timeout=2)
         deadline = time.monotonic() + 0.1
         if frame.confirmed_at < floor and frame.confirmed_monotonic_ns is not None:
@@ -286,8 +298,8 @@ class Screen:
             self.start()
             frame = self._latest(floor)
             if frame is None or frame.confirmed_at < floor:
-                # A backed-up ring can repeatedly return an old slot after an input.
-                self.close()
+                # Renew the same display once. Never relax the post-input timestamp.
+                self._close_stream()
                 self.start()
                 frame = self.stream.latest(timeout=2)
                 if frame.confirmed_at < floor:

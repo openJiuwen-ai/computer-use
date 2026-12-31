@@ -231,8 +231,11 @@ class Activity:
 
     def failed(self, exc, category, reason):
         self.failure = dict(failure_details(exc), category=category, reason=reason, stage=self.stage, **self.current)
-        if exc.__cause__ is not None:
-            self.failure["cause"] = failure_details(exc.__cause__)
+        cause = exc.__cause__
+        if cause is not None:
+            self.failure["cause"] = failure_details(cause)
+            if category == "device":
+                self.failure["cause"].update(labels(vars(cause), "code effect"))
 
     def finish(self, revision, outcome, notify):
         log, self.trace = self.trace or {}, None
