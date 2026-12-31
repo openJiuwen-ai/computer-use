@@ -25,7 +25,8 @@ def _fingerprints(action, receipt):
     # Checking that the original tab AND document are still bound is a different
     # operation from asking what is on the current page. Count both independently.
     guarded_read = action["kind"] == "snapshot" and bool(action.get("targetId") and action.get("documentId"))
-    key = _digest((action["kind"], action.get("mode", "dom"), target, cursor, guarded_read))
+    catalogue = action.get("domWatch") == "records" and action.get("recordQuery") == {"limit": 0}
+    key = _digest((action["kind"], action.get("mode", "dom"), target, cursor, guarded_read, catalogue))
     value = receipt.get("value")
     if isinstance(value, dict):
         value = {k: v for k, v in value.items() if k not in {"snapshotId", "nextCursor"}}
@@ -94,6 +95,9 @@ class ObservationProgress:
 
         self._repeats[key] += 1
         if self._repeats[key] < _REPEAT_LIMIT:
+            if (receipt["status"] == "ok" and action.get("domWatch") == "records"
+                    and action.get("recordQuery") == {"limit": 0}):
+                return {**receipt, "catalogueUnchanged": True}
             return receipt
 
         # Only project bounded, known labels. Do not echo page text, queries, error details or frames.

@@ -11,7 +11,14 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from openjiuwen.core.foundation.tool import Tool, ToolCard
+from openjiuwen.core.foundation.tool.base import render_payload_text
+from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_content
+from openjiuwen.core.foundation.tool.schema import ToolOutput
+from openjiuwen.core.runner.runner import Runner
+
 from computer_use.browser.schema import input_schema as browser_input_schema
+from computer_use.browser.schema import normalize_action
 from computer_use.protocol.primitives import is_exact_type
 from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
 from computer_use_mcp.browser import description as browser_description
@@ -23,13 +30,9 @@ from computer_use_mcp.progress import (
     post_notice,
     unconfirmed_posts,
 )
-from openjiuwen.core.foundation.tool import Tool, ToolCard
-from openjiuwen.core.foundation.tool.base import render_payload_text
-from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_content
-from openjiuwen.core.foundation.tool.schema import ToolOutput
-from openjiuwen.core.runner.runner import Runner
 
 from .activity import DesktopPause, build_idle_probe
+from .browser_guidance import TableLayout, query_guidance, table_preview
 from .compact import compact_blocks
 from .config import AgentConfig
 from .connection import McpConnection
@@ -37,7 +40,7 @@ from .diagnosis import terminal_diagnostic
 from .dispatch import ToolDispatch, not_dispatched
 from .history import observation_marks, observed_text
 from .outcome import annotate_result, execution_facts, script_not_dispatched, unconfirmed_input, user_stopped
-from .prompt import BROWSER_INSTRUCTIONS, MIXED_INSTRUCTIONS, system_prompt
+from .prompt import BROWSER_INSTRUCTIONS, LOCAL_QUERY_INSTRUCTIONS, MIXED_INSTRUCTIONS, system_prompt
 from .recovery import WindowRecovery
 from .routing import (
     GUI_FALLBACK_ID,
@@ -343,6 +346,7 @@ class ComputerUseToolkit:
     def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
+        self._table_layout = TableLayout()
         mcp = self.config.mcp_config()
         self.connection = McpConnection(mcp, stderr=stderr, browser=self.config.browser)
         self.on_event = on_event
@@ -408,11 +412,13 @@ class ComputerUseToolkit:
         headless = config.browser_headless or (config.mixed_browser and not config.allow_global_input)
         schema = browser_input_schema(headless=headless, chooser_cancel=chooser)
         fields = dict(schema["properties"])
+        if not config.browser_local_query:
+            fields.pop("recordQuery", None)
         return DesktopTool(
             self, name=BROWSER_TOOL,
             description=browser_description(
                 headless=headless, backend="cdp" if config.mixed_browser else config.browser_backend,
-                chooser_cancel=chooser,
+                chooser_cancel=chooser, local_query=config.browser_local_query,
             ),
             properties=fields, required=schema["required"],
         )
@@ -457,7 +463,7 @@ class ComputerUseToolkit:
     @property
     def system_prompt(self):
         if self.config.browser:
-            return BROWSER_INSTRUCTIONS
+            return BROWSER_INSTRUCTIONS + (LOCAL_QUERY_INSTRUCTIONS if self.config.browser_local_query else "")
         has_routes = bool(self.routing.registry.all()) if self.routing is not None else False
         prompt = system_prompt(
             routing=self.routing is not None,
@@ -521,6 +527,8 @@ class ComputerUseToolkit:
         )
         if self.config.mixed_browser:
             prompt += MIXED_INSTRUCTIONS
+            if self.config.browser_local_query:
+                prompt += LOCAL_QUERY_INSTRUCTIONS
         return prompt
 
     def emit(self, kind, data):
@@ -557,6 +565,10 @@ class ComputerUseToolkit:
             raise ValueError("Only browser_action is available in browser mode.")
         if name == BROWSER_TOOL and not (self.config.browser or self.config.mixed_browser):
             return not_dispatched("Browser actions are unavailable on this host.")
+        if name == BROWSER_TOOL and not self.config.browser_local_query and "recordQuery" in inputs:
+            return not_dispatched("Local record queries are disabled. Use a regular snapshot.")
+        if name == BROWSER_TOOL:
+            inputs = normalize_action(inputs)
         return await self._tracked_call(self._call, name, inputs, before_dispatch=before_dispatch)
 
     async def _tracked_call(self, execute, name, inputs, *, before_dispatch=None):
@@ -672,6 +684,24 @@ class ComputerUseToolkit:
                 if metadata.get("superseded") is True:
                     item["superseded"] = True
         text = render_payload_text(data) or "Execution returned no text."
+        if name == BROWSER_TOOL and self.config.browser_local_query:
+            receipt = result.structuredContent or {}
+            preview = table_preview(inputs, receipt, self._table_layout)
+            guidance = query_guidance(inputs, receipt)
+            if receipt.get("catalogueUnchanged") and inputs.get("recordQuery") == {"limit": 0}:
+                text = "Table discovery unchanged. Reuse the previous columns. This is not a data query."
+            elif preview:
+                text = json.dumps(preview, ensure_ascii=False, separators=(",", ":"))
+                guidance = (
+                    "Only one sample row is shown. For pending UI steps use the controls in this snapshot. "
+                    "After an edit, use a plain snapshot for fresh controls. "
+                    "For data on that view, call snapshot with domWatch=records and recordQuery. "
+                    "With recordSchema, skip discovery and use its labels in filter/min/max/return. "
+                    "Check stats.inspected against the expected page size and verify stats.columns. "
+                    "Never count sample rows. For full AX use domWatch=start. Do not use this preview as a patch base."
+                )
+            if guidance:
+                text += "\n\nBrowser guidance: " + guidance
         data = {**data, "content": text, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
         if sample_gui and not result.isError:
@@ -853,6 +883,7 @@ class ComputerUseToolkit:
             await self.connection.close()
             self.connection = McpConnection(self.config.mcp_config(), stderr=self.connection.stderr, browser=True)
             return ToolOutput(success=True, data={"content": "Browser session closed."})
+        self._table_layout = TableLayout()
         # Host cleanup is independent of a model decision, including after a stop or a closed session.
         return await self._call("computer_use_reset", {})
 

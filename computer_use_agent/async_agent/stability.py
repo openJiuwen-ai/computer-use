@@ -68,12 +68,14 @@ class Stability:
         playing = self.changed is not None and at - self.changed < QUIET
         self.displaced = sum(stable.tobytes()) >= (0.005 if playing else 0.001) * AREA
 
-    def result(self, now):
+    def result(self, now, *, continuous=False):
         # Elapsed wall time alone cannot confirm a quiet display.
         quiet = self.confirmed is not None and self.confirmed >= (self.motion or self.start) + QUIET
         stable = quiet and self.displaced
         if stable and (not self.guard or self.confirmed >= self.earliest):
             return "settled"
+        if continuous:
+            return None
         # A missing change is inconclusive. Never renew this budget on motion.
         idle = TRANSITION if self.guard else UNCHANGED
         moving_input = self.local and self.motion is not None and not quiet

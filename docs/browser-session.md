@@ -1,14 +1,25 @@
 # 浏览器会话（实验功能）
 
-参考入口为 [BrowserSession](../computer_use_engine/browser/session.py)，选路发生在 SDK 内。桌面任务可在同一轮对话中切换到独立浏览器。先在隔离测试环境使用，暂不用于交易或共享个人浏览器。
+支持独立浏览器任务和桌面任务中的网页步骤。参考入口为 [BrowserSession](../computer_use_engine/browser/session.py)，选路发生在 SDK 内。普通 Agent 的内置桌面 MCP 默认启用 `--with-browser`，同时提供桌面工具和 `browser_action`。设置 `browser_auto=false` 可关闭该扩展。自定义 MCP 保持原工具集。全桌面 [AsyncAgent](../computer_use_agent/async_agent/README.md) 在进程内复用同一 BrowserWorker 实现。两种混合入口由模型选择网页动作，首次使用时启动临时 CDP 会话，不自动接管个人标签页。先在隔离测试环境使用，暂不用于交易或共享个人浏览器。
 
 新增具名图片只读裁图 `inspectImage` 和数量框替换。详见[从委托到驱动的示例](design/browser-unified-execution.md)和[字段说明](design/browser-agent-interface.md)。
 
-## 观察与执行
+## 前后台共同维护入口
 
-桌面 Agent 通过 MCP 调用 `browser_action`，异步 Agent 直接调用 SDK 的 [BrowserWorker](../computer_use_engine/browser/worker.py)。两条入口复用动作校验、会话调度和观察回执处理。每个 Worker 管理自己的会话。Playwright 和直连 CDP 共用 [Chromium 动作分发](../browser_adapter/backends/base.py)，各自负责标签页绑定和底层操作。
+前台 AsyncAgent 和后台 ComputerUseAgent 各自保留对话及浏览器会话。两边共用网页动作协议、校验、执行与观察实现。关闭全局输入的混合模式使用无头 Chrome，不提供原生窗口操作。
 
-新网页任务默认优先使用独立浏览器。已有登录态、指定标签页和未保存的表单需要保留原窗口上下文。切回桌面后重新观察，网页引用和桌面编号不能混用。
+| 改动范围 | 维护位置 |
+| --- | --- |
+| 前台命令解析、桌面交接 | [WebSession](../computer_use_agent/async_agent/web.py)、[Device](../computer_use_agent/async_agent/device.py) |
+| 后台工具声明、MCP 接入 | [Toolkit](../computer_use_agent/toolkit.py)、[Server](../interface_adapter/mcp/server.py) |
+| 两端共用的动作校验、串行执行和回执 | [BrowserWorker](../computer_use_engine/browser/worker.py)、[BrowserSession](../computer_use_engine/browser/session.py) |
+| 页面观察、引用和变更监听 | [BoundPage](../browser_adapter/page.py)、[AXRefs](../browser_adapter/refs.py)、[changes](../browser_adapter/changes.py)、[records](../browser_adapter/records.py) |
+
+两端的网页动作都通过 SDK。前台直接调用内部的 `computer_use.browser.worker.BrowserWorker`，后台经 [MCP 协议转换](../interface_adapter/mcp/browser.py) 调用同一个类。动作参数和能力范围由 [schema.py](../computer_use_engine/browser/schema.py) 定义，重复观察由 [progress.py](../computer_use_engine/browser/progress.py) 判断。Worker 返回 SDK 字典，MCP 再封装为工具结果。两个入口各自持有会话、编号和取消状态。
+
+SDK 的同步公开入口仍是 `BrowserSession.perform()`。它提交 `BrowserAction` 到 `SessionPipeline`，由 [BrowserPipeline](../computer_use_engine/interaction/browser.py) 调用 `BrowserSession.execute()`。SDK 管理操作预算、派发状态、视觉回退和快照交付。独立的 `browser_adapter` 包实现浏览器驱动，CDP 和 Playwright 共用 [ChromiumDriver](../browser_adapter/backends/base.py) 的目标和文档校验、快照参数映射、编号操作、标签页分发及会话清理。驱动分别实现连接、切换和输入等底层操作。
+
+网页采集和动作优化放在共用层，两个入口只处理各自的命令、交接和展示。普通快照优先走 [DOM 采集](../browser_adapter/dom_view.py)，记录查询直接走 DOM。改动后可运行 `python -m pytest tests/unit_tests/agent/test_mixed_browser.py computer_use_agent/async_agent/tests/test_web.py` 验证两个入口，再运行 `python tests/manual/async_browser.py` 统计真实 Chrome 的 AX 调用。
 
 ## 在当前源码上运行
 
@@ -50,6 +61,56 @@ with BrowserSession(headless=True, backend="cdp") as session:
 
 新结构快照替换原编号表。禁止把旧编号与新快照拼接。编号只接受 locate、waitFor、click、type。节点更换、语义不一致、页面或帧身份变化会拒绝旧引用。编号不能作为视觉输入的依据。需要回读时先核实派发状态，再重新观察。
 
+### 按需比较网页快照
+
+第一次调用 `{"kind":"snapshot"}`，保存完整的 `value.text` 和 `value.snapshotId`。
+仅在仍持有上一次完整视图时，才在下一次结构快照中传入 `afterSnapshotId`，值为上一次的
+`snapshotId`。不要与 `cursor` 或视觉模式混用。未指定时仍返回常规快照。
+
+- 返回 `delivery=unchanged` 时复用上一份文本。
+- 返回 `delivery=patch` 时，按首行以下的 `行号: 新行内容` 替换原文对应行（从 1 开始，只去掉行号、冒号及紧随的一个空格）。
+- 这两种模式都要核对 `baseSnapshotId`，保存重建后的完整视图，后续动作一律使用**新** `snapshotId`。
+  基线丢失时重新请求不带 `afterSnapshotId` 的快照。没有 `delivery` 时按常规快照处理，包括分页检查。
+
+自有 HTTP(S) 页面默认优先读取 DOM。首次快照在隔离环境中建立当前文档的节点映射并启动 MutationObserver。普通文本、嵌套按钮、图片链接、常用 ARIA 角色和标签、表格及原生下拉框可直接生成快照。具名图片使用独立的 i 编号。表单值与可编辑区内容不进入快照。编号仍绑定在当前标签页和文档，执行时按原节点重新核验名称、状态和目标，不按文本重找同名节点。
+
+复读时先处理未交付的变更。纯文本变动可更新对应行，结构和属性改变则在页面内重建视图。每次读取复核可见性及勾选等实时状态。基线一致且行数相同时，隔离环境只返回改动行。页面内部仍有样式和状态检查，不能把零行变化当作业务完成。调用方无需传入增量参数即可使用这条采集路径。
+
+默认路径允许在 DOM 结果中补充少量叶控件。名称或角色无法可靠解析时，使用该节点的后端标识调用 `Accessibility.getPartialAXTree`，关闭关联节点展开。只接收目标节点的角色、名称和允许的状态字段。每次快照最多补读 8 个节点，补读后复核事件版本和文档身份。叶控件在再次观察或执行时重新核验。页面未变化时可复用首次投影，同时更新快照编号和分页凭证。
+
+兜底条件包括局部证据不足、超出补读预算、画布、子框架、开放的 Shadow DOM、结构超限和隔离环境不可用。这些情况沿用原有 AX 快照路径。借用的标签页不会自动安装监听。普通快照会在需要时重新启动监听，显式的 `domWatch=stop` 会使该监听生成的 DOM 引用失效。运行 `python tests/manual/dom_first.py` 可在两种后端复验增量行数、失效引用和 AX 回退。
+
+以下规则控制返回给调用方的文本。静态文本和已编号控件可以按行替换，行数或控件映射发生变化时交付完整视图。仅在同一文档、控件映射稳定且两次视图完整时尝试缩短交付。
+网页与桌面共用交付开关、过期时间和变化规模限制。分页、画布与身份不确定的情况保留常规交付。
+
+在已经回退到 AX 的页面上，复用 AX 基线并局部刷新需要开启 `COMPUTER_USE_TREE_INCREMENTAL=1` 并保持 Tree Cache 开启。桌面和网页共用缓存容量管理、过期、写入代次、强制刷新及探测预算，按来源分开淘汰。网页以标签页绑定为边界，缓存只保留生成快照需要的 AX 字段，不保留表单值。浏览器观察的有效期为 30 秒，期限内收到可定位事件会从事件起延长 30 秒，最迟在首次采集后 150 秒失效。桌面窗口的有效期不变。监听不可用、已过期、全局变更或验证失败时，旧内容不能直接复用。
+
+AX 回退路径首次采集按完整 AX 节点数分流。少于 512 个节点时直接全量读取，超过 8192 个节点时不保留基线。中间范围内允许缓存完整的内部语义树，即使输出已分页。分页仍需核验前缀，不能使用交付补丁。
+
+MutationObserver 汇总文本、子列表、显隐和控件状态变化，合并包含关系和附近的小型兄弟分支。单批最多验证 8 个区域，任一区域失败都丢弃整批。局部 AX 验证祖先路径，补读缺少的子节点，重新生成编号。隐藏分支需从父节点确认移除。在有效期内没有待处理变更时，核对焦点、视口、页面可见性、勾选及选中状态等证据，复用已采集的树并重新生成引用。静态复用不会延长监听期限。缺少明确的稳定信号或局部变化证据、根节点变化、复杂模态框、树不完整或超出预算时重新读取全树。局部读取不替代写操作前的目标校验。CSS、Shadow DOM 或脚本静默修改其他属性可能无法被观察到，默认关闭。
+
+直连 CDP 的普通 `waitFor` 在首次查找失败后，会在隔离环境中短暂监听主文档变化。
+事件只触发重新查找。属性赋值、布局和绘制变化可能不产生 DOM 事件，因此保留限时复查。
+Playwright 的普通定位仍使用其原生等待，旧引用不会自动重绑。
+
+### 持续观察 DOM 和回读任务控件
+
+在自有标签页或通过 CDP 明确授权的现有标签页内，使用 `{"kind":"snapshot","domWatch":"start"}` 返回快照并启动当前主文档的持续观察。重复 start 返回当前累计值。监听在隔离环境内运行，记录属性、文本、子列表及输入事件计数，不保存事件历史和输入值。支持独立于 Tree Cache 使用。
+
+- `{"kind":"snapshot","domWatch":"read"}` 仅读取累计变化批次 `revision`、分类计数和距离最近事件的 `quietMs`，不采集 AX 树。比较同一文档同一监听期间的结果。静默时间不能证明业务已完成。
+- `{"kind":"snapshot","domWatch":"stop"}` 停止监听。切换绑定、文档离开或正常关闭会话也结束该监听。新文档需重新启动。
+- `{"kind":"snapshot","afterSnapshotId":"<最近快照 ID>","focusRefs":["e1","e2"]}` 仅读取已知的 1 至 8 个控件。即使最近快照分页，也可使用已返回的编号。不支持与 cursor 或视觉模式混用。多个控件交叉复读，身份、状态或文档不确定时回退常规快照或拒绝过期引用。
+- `scope=controls` 仅代表指定控件，不能据此推断页面其他内容。仅使用这次返回的编号及新 snapshotId。局部结果不进入全页补丁基线。较小的 AX 页面回退常规快照，`scope=full` 时仍需检查分页。
+
+### 事件驱动的控件预采集（可选）
+
+1. 首次读取 `{"kind":"snapshot","domWatch":"start"}`，选择需要反复验证的控件。
+2. 发送 `{"kind":"snapshot","domWatch":"prefetch","focusRefs":["e1","e2"],"afterSnapshotId":"<当前 ID>"}`。该请求只启动监听，沿用原快照 ID。仅适用于非小型页面。借用标签页时，后台读取同样核验授权的目标、浏览器上下文、文档、主框架和来源。导航后必须重新授权，原控件编号失效。
+3. 控件、后代和关联标签发生变化时，后台合并 45 ms 内的事件，预读所选控件。两次前台观察之间最多预读三批，只保留最新一批。使用同一组 focusRefs 和最近的 afterSnapshotId 回读。命中后仍实时复核所有控件，结果带 `prefetched=true`。单控件本来只读一次，预采集主要用于多控件交叉验证。
+4. 控件版本、引用、文档、写入代次或当前状态不一致时不使用旧结果。预读证据最多保留五个窗口期限。读取新全页、切换关注范围或停止监听会取消旧任务。使用 `{"kind":"snapshot","domWatch":"stop"}` 停止。
+
+预采集不会执行输入或替换前台引用。动态页面上后台请求可能增加总开销，按需开启。事件静默不代表网络请求或页面业务已完成。
+
 ### 多块画布与实时表单
 
 网页快照可附带根元素 CSS 配色方案 `rootColorScheme`。`normal` 不能单独证明浅色背景。直连普通控件及编号填写已存在的相同非空值，可能返回 `value_already_set` 和 `notDispatched`。应核对输出，不能据此断言业务结果已经完成。
@@ -70,7 +131,7 @@ with BrowserSession(headless=True, backend="cdp") as session:
 |---|---|
 | navigate / newPage | url 使用 HTTP(S)。newPage 可省略地址。打开新页只能由新动作发起 |
 | tabs / switch / closePage | switch 需要 targetId。closePage 只关闭本次显式打开且有可返回原页的标签 |
-| snapshot | 默认返回 AX 文本、页面标识和 documentId。原生窗口输入可用时 mode=vision 返回定向窗口截图 |
+| snapshot | 默认返回结构化页面文本、页面标识和 documentId。原生窗口输入可用时 mode=vision 返回定向窗口截图 |
 | locate / waitFor | 通过 target 获取文字、值、区域，或等待出现。区域使用网页坐标，不可直接用于原生操作 |
 | type | target 和 text，使用表单填入语义。登录、验证码等交还用户。声明 sensitive 时返回 grant_required，暂未开放凭证写入 |
 | click / drag | target，拖动另需 to。普通点击也支持本次快照的 ref。其他目标支持 role + name、text + query、selector + query 或已观察的视觉点 |
@@ -121,3 +182,56 @@ if seen["status"] == "ok":
 ```
 
 暂停撤销尚未派发的视觉定位，拒绝本会话所有 perform 请求。忙时返回 session_busy，并未交接。默认五分钟有效，ttl_ms 由宿主控制。恢复只在原标签原文档执行一次结构化读取，不恢复任何点击或授权。错误票据、取消、超时、刷新或跳转均保持暂停。票据过期由宿主 close 清理。需要跨文档登录回跳时，当前版本结束该次自动续跑。不得重开同网址声称恢复成功。任务队列、用户身份、敏感信息过滤、业务授权和持久对账由宿主管理。此控制面限 Python SDK，未通过 MCP 暴露。
+
+### 结构化记录观察
+
+使用 `{"kind":"snapshot","domWatch":"records"}` 读取当前主文档中可见列表、表格行、文章和重复卡片的文本片段。返回的 `records` 包含 `id`、`kind`、`fields`，以 `order` 排序。记录 ID 仅在该观察期内标识 DOM 元素，不能作为操作引用，也不能作为商品等业务对象的永久 ID。
+
+下一次携带上次的 `afterSnapshotId`。仅在 `patch=true` 时按 ID 更新记录、删除 `removed` 并采用新顺序，其他情况整体替换。监听沿用隔离环境中的 MutationObserver，合并 150 ms 内的变化。文本变化更新相应记录，结构或属性变化重新发现容器。停止监听或更换文档后重新建立基线。
+
+此模式不读取表单值，不能与 cursor、focusRefs 或视觉模式合用。最多返回 300 条、每条 64 个片段及 1200 个文本字符，记录总序列化长度限制为 48000 个 UTF-16 代码单元。遇到截断、空结果、虚拟滚动、跨帧或只有图像的内容时需补读。结果不代表页面全部数据，也不证明价格、库存或操作成功。
+
+### 浏览器内查询
+
+已知列名时，可以在同一个 `recordQuery` 中直接使用表头。下面的查询筛选库存大于零的记录，返回价格最低的一行和匹配数量。
+
+```json
+{"kind":"snapshot","domWatch":"records","recordQuery":{"table":0,"filter":{"库存":{">":0}},"min":"单价","return":["名称","单价"],"count":true}}
+```
+
+商品卡片可用 `{"min":"price","return":["title","price"],"count":true}`。字段有 `title`、`price`、`text`、`status`、`number`。查询表格建议明确给出 `table`，尤其在有多张表或表头与卡片字段同名时。只有一张表且请求含非卡片字段时会自动选表。名称按当前表头匹配，忽略大小写和多余空白。缺失或重名会返回 `stats.error`，可改用列号。
+
+`filter` 最多包含八个条件，条件之间取交集，支持 `=`、`!=`、`<`、`<=`、`>`、`>=` 和 `contains`。数值排名用 `min` 或 `max`，默认返回一条，可用正整数 `limit` 取前若干条。排名时 `stats.count` 为可排名条数，`stats.skipped` 为缺少可解析数值而排除的条数。只需数量时使用 `count:true` 并省略返回字段和排名。只覆盖当前已加载的记录，须检查截断、单位、缺失值和页面范围。不要与 `where/select/sort/aggregate` 混写。
+
+给 `domWatch=records` 添加可选的 `recordQuery`。查询按页面当前主文档的表和列从 0 开始编号。示例先取表头，再筛选库存至少为 1 的记录，计算全部匹配项的数量与均值，返回第 2 列数值最高的三行。
+
+```json
+{"kind":"snapshot","domWatch":"records","recordQuery":{"table":0,"limit":0}}
+```
+
+```json
+{
+  "kind": "snapshot",
+  "domWatch": "records",
+  "recordQuery": {
+    "table": 0,
+    "where": [{"field": 1, "op": "gte", "value": 1}],
+    "sort": {"field": 2, "direction": "desc"},
+    "select": [0, 2],
+    "limit": 3,
+    "aggregate": {"field": 2, "op": "mean"}
+  }
+}
+```
+
+- 表格按单元格提取，保留空列；非表格的数值索引指向文本片段。可按 kind 限定 row、item 或 article。语义字段支持 title（标题或首个片段）、text、status、price（唯一带货币符号的金额候选）和 number（唯一独立数值片段）。无法识别的值返回 null。价格不代表最终可支付价格。
+- where 中的条件同时生效，支持 eq、contains、lt、lte、gt、gte。数值支持英文千分位、小数点、Unicode 负号、尾部数字脚注和百分点。排序为数值排序，缺失值排在末尾。聚合可用 sum、mean、min、max，按筛选后、截取前的有效数值计算，使用 JS Number 精度。请检查 stats 中的 inspected、count、aggregate.valid 和 units。不同单位不能直接聚合。
+- 同一查询允许使用 afterSnapshotId 增量读取。改变查询会刷新基线。每次返回最新统计，即使前三行没变。limit 仅控制返回行数。truncated、混合单位、跨行跨列、虚拟列表及未加载的分页需要进一步核验，不能用当前结果推断全站数据。
+
+### 普通 Agent 自主选择
+
+普通 Agent 在 `AgentConfig(browser=True)` 下默认开启 `browser_local_query`。模型根据用户意图和当前证据选择结构快照、视觉或本地查询，不额外调用分类模型。桌面模式不会因为看见某个浏览器进程而自动接管网页。若使用自定义 MCP 服务，应核对它支持相同的 browser_action 协议。设置 `browser_local_query=false` 会在该 Agent 的工具定义和提示词中去掉查询，普通快照和已有 records 观察仍可用。
+
+表格目录请求为 `{"kind":"snapshot","domWatch":"records","recordQuery":{"limit":0}}`。它返回 `stats.tables` 中的表索引、可见行数（包括表头）、列名和样例。表索引按文档顺序分配，隐藏表格可能造成跳号。最多预览 12 张表、每张前 20 列、每个字段前 64 个字符。目录不返回可操作引用，不能据此确定完整结果。表头和数据分离时，应根据样例核对列的含义。目录读取会清除先前记录的交付基线。
+
+模型选定目标后发出新的 records 查询，统计值在 limit 截取之前计算。排除条件可用 ne。统计任务应核对可见页范围、是否截断和聚合有效样本数；发现结构不明、单位混合或结果不足时回到常规观察。工具结果中页面文字始终视为不可信数据。

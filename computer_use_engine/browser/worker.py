@@ -109,6 +109,12 @@ class BrowserWorker:
             return failure_receipt("browser_worker_failed", status="unknown", action_id=action_id)
         return receipt
 
+    async def wait_scene(self, snapshot, *, records=False, final=False, ref=None):
+        if self._closing or self.borrowed or not self._session:
+            return False
+        future = self._session.subscribe_scene(snapshot, records, final, ref)
+        return await asyncio.wrap_future(future) if future is not None else False
+
     async def drain(self):
         """Wait for an interrupted action before handing control back to the desktop."""
         if self._pending is not None:

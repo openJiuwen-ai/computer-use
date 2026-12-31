@@ -15,9 +15,11 @@ from uuid import uuid4
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.requests import BrowserAction
 from computer_use.protocol.primitives import is_exact_type
+from computer_use.protocol.record_query import valid_query
 from computer_use.session.operations import cancellation_scope, current_operation_budget, operation_budget
 
 from .chooser import check_chooser, valid_check
+from .delivery import SnapshotDelivery
 from .native import Blocked, BrowserDesktop, Frame, capture, dispatch
 
 if TYPE_CHECKING:
@@ -121,6 +123,30 @@ def _valid_reference(action: dict, target: dict) -> bool:
     )
 
 
+def _valid_observation(action):
+    if "recordQuery" in action and (action.get("domWatch") != "records" or not valid_query(action["recordQuery"])):
+        return False
+    if "focusRefs" not in action and "domWatch" not in action:
+        return True
+    if action["kind"] != "snapshot" or action.get("mode") == "vision" or "cursor" in action:
+        return False
+    if "domWatch" in action and action["domWatch"] not in ("start", "read", "stop", "prefetch", "records"):
+        return False
+    if action.get("domWatch") == "records":
+        return "focusRefs" not in action
+    if action.get("domWatch") in ("read", "stop"):
+        return "focusRefs" not in action and "afterSnapshotId" not in action
+    if "focusRefs" not in action:
+        return action.get("domWatch") != "prefetch"
+    keys = action["focusRefs"]
+    return (
+        "afterSnapshotId" in action and isinstance(keys, list) and 1 <= len(keys) <= 8
+        and all(isinstance(k, str) and 2 <= len(k) <= 9 and k[0] == "e" and k[1] != "0"
+                and k[1:].isascii() and k[1:].isdigit() for k in keys)
+        and len(set(keys)) == len(keys)
+    )
+
+
 class BrowserSession:
     """One actor per browser session. The host may cancel from another thread via an Event."""
 
@@ -152,8 +178,17 @@ class BrowserSession:
         self._previous: Pending | None = None
         self._cancel: threading.Event | _CancellationPair | None = None
         self._used = set()
+        self._delivery = SnapshotDelivery()
         self._handoff: _Handoff | None = None
         self._closed = False
+
+    def subscribe_scene(self, snapshot, records, final, ref):
+        """Return a cancellable scene check for an active, privately owned browser."""
+        if self._closed or self._handoff:
+            return None
+        if self._config["endpoint"] or not self._adapter:
+            return None
+        return self._computer.subscribe(self._adapter.wait_scene(snapshot, records, final=final, ref=ref))
 
     def __enter__(self):
         return self
@@ -278,8 +313,12 @@ class BrowserSession:
                     return _failed(receipt, "blocked", "chooser_unavailable")
                 if not valid_check(action):
                     return _failed(receipt, "error", "invalid_target")
-            if "cursor" in action:
-                cursor = action["cursor"]
+            if not _valid_observation(action):
+                return _failed(receipt, "error", "invalid_action")
+            if "cursor" in action and "afterSnapshotId" in action:
+                return _failed(receipt, "error", "invalid_action")
+            if "cursor" in action or "afterSnapshotId" in action:
+                cursor = action.get("cursor", action.get("afterSnapshotId"))
                 if action["kind"] != "snapshot" or mode == "vision" or not isinstance(cursor, str):
                     return _failed(receipt, "error", "invalid_action")
                 if len(cursor) != 32 or any(c not in "0123456789abcdef" for c in cursor):
@@ -479,6 +518,8 @@ class BrowserSession:
         attempt.update(dispatch=result["dispatch"], reason=result.get("reason"))
         receipt["targetId"] = result.get("targetId")
         if result["status"] == "ok":
+            if kind == "snapshot":
+                return {**receipt, "status": "ok", "value": self._delivery.present(action, result.get("value"))}
             if kind == "inspectImage":
                 image = dict(result["value"])
                 png = image.pop("png")
