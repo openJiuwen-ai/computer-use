@@ -64,7 +64,8 @@ def _progress(receipts, dispatched, *, success=None):
         for item in receipts
         if item["status"] in {"requested", "dispatched", "verified"}
     ]
-    failed = next((item for item in receipts if "effect" in item), None)
+    # Skips and actual SDK refusals can both have effect="none". Only the latter are failures.
+    failed = next((item for item in receipts if item["status"] != "not sent" and "effect" in item), None)
     # A failed read or cancellation can interrupt execute before it returns a batch result.
     if success is None:
         success = failed is None
@@ -75,7 +76,7 @@ def _progress(receipts, dispatched, *, success=None):
         "receiptCount": len(actions),
         "dispatchCount": dispatched,
     }
-    if failed is not None:
+    if not success and failed is not None:
         progress["failure"] = {"code": failed.get("code"), "effect": failed["effect"]}
     return progress
 

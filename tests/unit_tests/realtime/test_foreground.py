@@ -6,7 +6,7 @@ import json
 from base64 import b64decode
 from dataclasses import replace
 from io import BytesIO
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from computer_use import ComputerUseError
@@ -17,7 +17,7 @@ from computer_use_agent.async_agent import agent
 from computer_use_agent.async_agent.tests.fixtures_async import Screen
 from computer_use_agent.cli import realtime
 from computer_use_agent.live.vision import MODEL_IMAGE
-from computer_use_agent.realtime.foreground import _wire_jpeg
+from computer_use_agent.realtime.foreground import _progress, _wire_jpeg
 
 
 class DesktopReads(Screen):
@@ -108,6 +108,31 @@ def test_sdk_permission_failure_after_partial_batch_is_not_retried(monkeypatch, 
     assert not outputs and screen.attempts == 2 and screen.sent == ["key tab"]
     assert "权限不足" in event["text"] and "已派发" in event["text"] and "按键已派发" in event["detail"]
     assert record["reason"] == "permission_required" and record["dispatch_count"] == 1
+
+
+def test_scene_change_before_second_input_does_not_turn_a_read_failure_into_a_tool_error(monkeypatch, tmp_path):
+    screen = DesktopReads(None, RuntimeError("PRIVATE"), TimeoutError("PRIVATE"))
+    monkeypatch.setattr("computer_use_agent.realtime.foreground.Device.wait_scene", AsyncMock(return_value=True))
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, "key tab\nkey enter")
+    assert screen.sent == ["key tab"] and not outputs
+    assert record["failure_kind"] == "observation_failed" and record["dispatch_count"] == 1
+    assert "按键已派发" in event["detail"] and "未能读取桌面" in event["detail"]
+    assert "桌面工具返回错误" not in event["detail"]
+
+
+@pytest.mark.parametrize("success", [True, None])
+def test_skipped_command_is_not_a_failed_receipt(success):
+    progress = _progress([{"status": "not sent", "effect": "none"}], 0, success=success)
+    assert not progress["isError"] and "failure" not in progress
+    assert not progress["receipts"] and progress["dispatchCount"] == 0
+
+
+@pytest.mark.parametrize("effect", ["none", "partial", "possible"])
+def test_skipped_command_does_not_hide_an_actual_failure(effect):
+    skipped = {"status": "not sent", "effect": "none"}
+    error = {"status": "error", "code": "input_unavailable", "effect": effect}
+    progress = _progress([skipped, error], 0)
+    assert progress["isError"] and progress["failure"] == {"code": "input_unavailable", "effect": effect}
 
 
 @pytest.mark.parametrize("command, sent", [("key enter", True), ("bad_command", False)])
