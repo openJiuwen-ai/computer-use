@@ -19,7 +19,7 @@ GRAMMAR = (
     "操作首行 fact 加空格和简短笔记，随后每行一条命令。"
     "命令首词只用 {windows}click、double、right_click、scroll、click_xy、double_xy、right_click_xy、"
     "scroll_xy、key、type、{select}{replace}wait。"
-    "引用控件直接写数字。答复只写 done 加空格和内容。末行只写 END，观察由系统提供。"
+    "引用控件直接写数字。答复只写 done 加空格和内容。观察由系统提供。"
 )
 VERIFY = (
     "深度档。由你直接处理。对照目标和实际变化，重新核实先前判断。"

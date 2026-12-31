@@ -12,6 +12,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.frames import ring
 from computer_use.frames.ring import FrameRing, new_ring_name
 from computer_use.frames.stream import FrameStream
+from computer_use.protocol.session import failure_error
 from computer_use.realtime_interface import desktop as interface
 from computer_use.realtime_interface.desktop import Screen
 
@@ -174,6 +175,60 @@ def test_screen_accepts_in_flight_confirmation_without_copying_the_stale_slot(wg
         assert frame.captured_at == 11 and frame.confirmed_at == 12
         assert frame.confirmed_monotonic_ns == 120 < frame.read_started_monotonic_ns
         assert clock.now < 0.025
+    finally:
+        screen.close()
+
+
+@pytest.mark.parametrize("code,fresh", [
+    ("observation_unavailable", True), ("stale_target", True), ("execution_failed", True), ("execution_failed", False),
+])
+def test_screen_recovers_failed_confirmation_on_original_display(wgc, code, fresh):
+    writer, _ = wgc
+    starts = []
+
+    def confirm(_mark, _deadline):
+        # The public exception has already passed through the native protocol decoder.
+        raise failure_error("frameStream", {
+            "code": code, "target": "request", "effect": "none", "detail": "frame stream ended",
+        })
+
+    def watch_display(display, _fps):
+        starts.append(display)
+        if len(starts) == 2 and fresh:
+            writer.publish(b"B" * 8, captured_ns=13_000_000_000, confirmed_monotonic_ns=200)
+        return FrameStream(FrameRing.open(writer.name), lambda: None, confirm=confirm)
+
+    screen = Screen(SimpleNamespace(_watch_display=watch_display), 200)
+    screen.display = {"id": "display-2"}
+    try:
+        screen.read(0)
+        if fresh:
+            assert screen.read(12).frame.confirmed_at == 13
+        else:
+            with pytest.raises(RuntimeError, match="required at least"):
+                screen.read(12)
+        assert starts == ["display-2", "display-2"]
+    finally:
+        screen.close()
+
+
+@pytest.mark.parametrize("code,effect", [("permission_required", "none"), ("execution_failed", "possible")])
+def test_failed_confirmation_does_not_mask_denial_or_uncertain_effect(wgc, code, effect):
+    writer, _ = wgc
+    error = failure_error("frameStream", {
+        "code": code, "target": "request", "effect": effect, "detail": "not a stream loss",
+    })
+
+    def confirm(_mark, _deadline):
+        raise error
+
+    stream = FrameStream(FrameRing.open(writer.name), lambda: None, confirm=confirm)
+    screen = Screen(SimpleNamespace(watch=lambda fps: stream), 200)
+    try:
+        screen.read(0)
+        with pytest.raises(ComputerUseError) as caught:
+            screen.read(12)
+        assert caught.value is error
     finally:
         screen.close()
 

@@ -44,6 +44,7 @@ def test_foreground_uses_short_commands_and_observes_the_result(monkeypatch, voi
             assert set(tools["computer_use"]["parameters"]["properties"]) == {"commands"}
             assert "computer_use_reset" not in tools
             assert 'open "应用名"' in session["instructions"]
+            assert "不要调用工具" not in session["instructions"]
             assert "browser_action" not in session["instructions"]
             assert len(screen.frames) == 1
             screen.tree = "0 window Visual Studio Code"

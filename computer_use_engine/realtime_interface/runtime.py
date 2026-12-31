@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 import traceback
@@ -18,6 +19,7 @@ from .desktop import Desktop, Observation, Screenshot
 from .protocol import lines, parse
 
 MENU_SETTLE_MS = 330
+_CLICK_FOCUS_SECONDS = 0.20
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,7 @@ class Runtime:
         self._published_epoch = -1
         self._floor = 0.0
         self._ready = 0.0
+        self._keyboard_ready = 0.0
 
     def __enter__(self):
         with self._state:
@@ -332,7 +335,10 @@ class Runtime:
                 lookup = command.op in {"list_apps", "list_windows"}
                 if not lookup:
                     with self._state:
-                        self._wait(lambda: self._closed, self._ready - time.perf_counter())
+                        ready = self._ready
+                        if command.op in {"type", "paste", "key"}:
+                            ready = max(ready, self._keyboard_ready)
+                        self._wait(lambda: self._closed, ready - time.perf_counter())
                         self._active()
                 with self._desktop.prepare(command, frame) as (send, feedback):
                     with self._state:
@@ -389,7 +395,12 @@ class Runtime:
                     menu_click = command.op == "click" and not command.button and feedback.get("role") == "menu_item"
                     if menu_click and status in {"verified", "dispatched"}:
                         gap = max(gap, MENU_SETTLE_MS / 1000)
-                    self._ready = time.perf_counter() + gap
+                    now = time.perf_counter()
+                    self._ready = now + gap
+                    # A global click may have returned before AppKit installs the new key receiver.
+                    # Charge only the unelapsed part to keyboard input, never to reads or more clicks.
+                    if sys.platform == "darwin" and not self._app and command.op in {"click", "double", "right_click"}:
+                        self._keyboard_ready = now + _CLICK_FOCUS_SECONDS
                     self._floor = time.time()
                 receipt = Receipt(
                     line,

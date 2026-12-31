@@ -581,6 +581,26 @@ class Entry(unittest.IsolatedAsyncioTestCase):
         for text in ("click_xy 1", "not sent", "key a", "syntax"):
             self.assertIn(text, current)
 
+        messages = bodies[-1]["messages"]
+        self.assertEqual(messages[:-1], bodies[0]["messages"])
+        self.assertIn("直接输出纯文本命令", messages[0]["content"])
+        self.assertIn("不要调用工具", messages[0]["content"])
+
+    async def test_partial_batch_keeps_action_and_receipts(self):
+        bodies = []
+
+        def answer(req):
+            bodies.append(json.loads(req.content))
+            return stream("click 2\nclick_xy 1" if len(bodies) == 1 else "done ok")
+
+        screen = Screen()
+        self.mock(answer, screen)
+        await AsyncAgent(scope="desktop", api_key="offline").run("try")
+        self.assertEqual(screen.sent, ["click 2"])
+        self.assertEqual(bodies[1]["messages"][-2]["role"], "assistant")
+        self.assertIn("click 2", bodies[1]["messages"][-2]["content"])
+        self.assertIn("syntax", pack(bodies[1]["messages"][-1]))
+
     async def test_summary_and_supervisor_outputs_never_dispatch(self):
         calls = []
         summary = asyncio.Event()
