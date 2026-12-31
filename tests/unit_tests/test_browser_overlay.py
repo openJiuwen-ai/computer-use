@@ -79,11 +79,8 @@ def test_overlay_ref_is_local_and_bound_to_the_original_icon(monkeypatch):
         assert browser._adapter._bound().refs._dom
         assert "Iframe Banner" in snap["text"] and "Canvas Graph [within=" in snap["text"]
         assert click("e1")["value"]["opensNewTab"]
-        async def read_rows():
-            return await browser._adapter._bound().snapshot(watch="records", query={"kind": "row"})
-
-        rows = browser._computer.run_on_session(read_rows)
-        assert rows["records"][0]["fields"] == ["Company", "Example Tag"]
+        rows = browser.perform({"kind": "snapshot", "domWatch": "records", "recordQuery": {"kind": "row"}})
+        assert rows["value"]["records"][0]["fields"] == ["Company", "Example Tag"]
 
         evaluate("""document.body.innerHTML = `
             <ul role="tree"><li role="treeitem"><a href="#details">Details</a></li></ul>`""")
@@ -95,5 +92,5 @@ def test_overlay_ref_is_local_and_bound_to_the_original_icon(monkeypatch):
         shadow = browser.perform({"kind": "snapshot"})["value"]
         assert browser._adapter._bound().refs._dom and "button Before" in shadow["text"]
         evaluate("panel.shadowRoot.firstChild.textContent='After'")
-        refreshed = browser.perform({"kind": "snapshot"})["value"]
+        refreshed = browser.perform({"kind": "snapshot", "afterSnapshotId": shadow["snapshotId"]})["value"]
         assert "After" in refreshed["text"]

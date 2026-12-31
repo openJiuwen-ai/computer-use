@@ -5,6 +5,8 @@ import asyncio
 from dataclasses import dataclass
 from io import BytesIO
 
+from PIL import Image, ImageChops, ImageFilter
+
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.execution import execution_scope, session_executor
 from computer_use.diagnostics import local_failure
@@ -13,7 +15,6 @@ from computer_use.interaction.write.routes.native_unit.dispatch import before_na
 from computer_use.session.events import listen_to_actions
 from computer_use.session.operations import current_operation_budget
 from computer_use.visual.rulers import MARGINS
-from PIL import Image, ImageChops, ImageFilter
 
 
 class Blocked(Exception):
@@ -60,6 +61,10 @@ class BrowserDesktop:
 
     def run_on_session(self, operation):
         return self._executor.run(operation)
+
+    def subscribe(self, operation):
+        """Attach a cancellable read to the existing Chromium loop, outside the input lane."""
+        return asyncio.run_coroutine_threadsafe(operation, self._executor.loop)
 
     def submit(self, request):
         return self._controller.run(request)

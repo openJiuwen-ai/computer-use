@@ -135,6 +135,23 @@ def test_capture_omits_editor_values_and_rejects_broken_branches():
     assert refs.subtree.capture([_row(1, "", "list", childIds=["9"])]) is None
 
 
+def test_verified_static_text_patch_respects_shared_policy(monkeypatch):
+    from computer_use.browser.delivery import SnapshotDelivery
+
+    old = "\n".join(f"  StaticText Row {i}" for i in range(24))
+    value = {"targetId": "tab", "documentId": "doc", "text": old, "snapshotId": "a", "truncated": False}
+    new = dict(value, text=old.replace("Row 12", "Updated"), snapshotId="b", _verifiedBase="a")
+    delivery = SnapshotDelivery()
+    for switch in ("1", "0"):
+        monkeypatch.setenv("COMPUTER_USE_DELIVERY_PATCH", switch)
+        delivery.present({}, value)
+        result = delivery.present({"afterSnapshotId": "a"}, new)
+        if switch == "1":
+            assert result["delivery"] == "patch" and "13:   StaticText Updated" in result["text"]
+        else:
+            assert result["text"] == new["text"]
+
+
 @pytest.mark.parametrize("ignored", [True, False])
 def test_hidden_dialog_requires_evidence_for_reparented_node(ignored):
     root = _row(1, "", "RootWebArea", childIds=["2"])
@@ -274,6 +291,33 @@ def test_feed_read_and_stop_do_not_recapture(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("extra,valid", [
+    ({"domWatch": "start"}, True),
+    ({"domWatch": "read", "afterSnapshotId": "a" * 32}, False),
+    ({"domWatch": "stop", "mode": "vision"}, False),
+    ({"focusRefs": ["e1"]}, False),
+    ({"focusRefs": ["e1", "e1"], "afterSnapshotId": "a" * 32}, False),
+    ({"focusRefs": ["e2"], "afterSnapshotId": "a" * 32}, True),
+])
+def test_observation_wire_matches_sdk(extra, valid):
+    from computer_use.browser.schema import _VALIDATOR
+    from computer_use.browser.session import _valid_observation
+
+    action = {"kind": "snapshot", **extra}
+    assert _VALIDATOR.is_valid(action) is valid
+    assert _valid_observation(action) is valid
+
+
+def test_borrowed_session_offers_observation_without_navigation():
+    from computer_use.browser.schema import input_schema
+    from computer_use_mcp.browser import description
+
+    fields = input_schema(headless=True, borrowed=True)["properties"]
+    assert "domWatch" in fields and "focusRefs" in fields
+    assert "domWatch" in description(headless=True, borrowed=True)
+    assert set(fields["kind"]["enum"]).isdisjoint({"navigate", "tabs", "switch", "newPage", "closePage"})
+
+
 def test_dom_wait_does_not_block_foreground_and_routes_replies():
     import json
 
@@ -316,6 +360,16 @@ def test_prefetch_version_and_token_are_required():
             await worker.close(tab)
 
     asyncio.run(run())
+
+
+def test_prefetch_requires_explicit_refs():
+    from computer_use.browser.schema import _VALIDATOR
+    from computer_use.browser.session import _valid_observation
+
+    action = {"kind": "snapshot", "domWatch": "prefetch", "afterSnapshotId": "a" * 32}
+    assert not _VALIDATOR.is_valid(action) and not _valid_observation(action)
+    action["focusRefs"] = ["e2", "e4"]
+    assert _VALIDATOR.is_valid(action) and _valid_observation(action)
 
 
 def test_borrowed_observer_rechecks_document_before_installing():

@@ -5,6 +5,8 @@ from copy import deepcopy
 
 from jsonschema import Draft202012Validator
 
+from computer_use.protocol.record_query import QUERY_SCHEMA
+
 _COORD = {"type": "integer", "minimum": 0}
 _LABEL = {"type": "string", "minLength": 1, "maxLength": 4096}
 _TARGET = {
@@ -53,6 +55,11 @@ INPUT_SCHEMA = {
             ],
         },
         "url": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "focusRefs": {"type": "array", "items": {"type": "string", "pattern": "^e[1-9][0-9]{0,7}$"},
+                      "minItems": 1, "maxItems": 8, "uniqueItems": True},
+        "recordQuery": QUERY_SCHEMA,
+        "domWatch": {"enum": ["start", "read", "stop", "prefetch", "records"]},
+        "afterSnapshotId": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
         "cursor": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
         "actionId": _LABEL,
         "targetId": _LABEL,
@@ -73,9 +80,32 @@ INPUT_SCHEMA = {
 # The hosted tool card only preserves the object schema. Keep cross-field rules in the wire validator.
 _VALIDATOR = Draft202012Validator({
     **INPUT_SCHEMA,
-    "if": {"required": ["cursor"]},
+    "allOf": [
+        {"if": {"required": ["recordQuery"]},
+         "then": {"required": ["domWatch"], "properties": {"domWatch": {"const": "records"}}}},
+        {"if": {"required": ["domWatch"], "properties": {"domWatch": {"const": "prefetch"}}},
+         "then": {"required": ["focusRefs"]}},
+        {"if": {"required": ["domWatch"], "properties": {"domWatch": {"const": "records"}}},
+         "then": {"not": {"required": ["focusRefs"]}}},
+        {"if": {"required": ["focusRefs"]}, "then": {"required": ["afterSnapshotId"]}},
+        {"if": {"required": ["domWatch"]}, "then": {
+            "properties": {"kind": {"const": "snapshot"}, "mode": {"const": "dom"}},
+            "not": {"required": ["cursor"]},
+        }},
+        {"if": {"required": ["domWatch"], "properties": {"domWatch": {"enum": ["read", "stop"]}}},
+         "then": {"not": {"required": ["afterSnapshotId"]}}},
+    ],
+    "if": {"anyOf": [{"required": ["cursor"]}, {"required": ["afterSnapshotId"]}]},
+    "not": {"required": ["cursor", "afterSnapshotId"]},
     "then": {"properties": {"kind": {"const": "snapshot"}, "mode": {"const": "dom"}}},
 })
+
+
+def normalize_action(action):
+    """Both agent interfaces accept a record query as an implicit records observation."""
+    if action.get("kind") == "snapshot" and "recordQuery" in action and "domWatch" not in action:
+        return {**action, "domWatch": "records"}
+    return action
 
 
 def action_validator(schema):

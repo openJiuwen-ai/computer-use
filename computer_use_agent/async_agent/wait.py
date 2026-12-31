@@ -1,4 +1,4 @@
-"""Sample only for an explicit wait. Intermediate observations never enter the transcript."""
+"""Share pixel sampling across waits and decisions without recording intermediate observations."""
 
 import asyncio
 import re
@@ -7,7 +7,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .stability import LIMIT, SIZE, Stability
+from .stability import AREA, LIMIT, SIZE, Stability, changes
 
 
 def thumbnail(image):
@@ -28,19 +28,40 @@ def sample(port, last):
     return stamp, thumbnail(image)
 
 
-async def monitor(port, state, clock):
+async def monitor(port, state, clock, *, continuous=False):
     stamp = None
-    while not state.result(clock()):
+    while not state.result(clock(), continuous=continuous):
         start = clock()
         stamp, rgb = await asyncio.to_thread(sample, port, stamp)
         now = clock()
         if rgb is not None:
             confirmed = now if stamp is None else now - (time.time() - stamp) * 1000
             state.image(rgb, confirmed, now)
-            if state.result(now):
+            if state.result(now, continuous=continuous):
                 return
         period = 60 if stamp is None else 30
+        if continuous:
+            period = 100
         await asyncio.sleep(max(0.005, (period - clock() + start) / 1000))
+
+
+async def changed(port, frame, clock, *, final=False):
+    if not callable(getattr(port, "latest_image", None)):
+        return False
+    if frame.view.image is None:
+        # Skip passive sampling, but require a fresh frame before sending input.
+        return final
+    base = thumbnail(frame.view.image)
+    if final:
+        _, current = await asyncio.to_thread(sample, port, None)
+        diff = changes(base.convert("L"), current.convert("L"))
+        return sum(diff.tobytes()) >= 0.001 * AREA
+    start = clock()
+    state = Stability(start)
+    state.image(base, start - 1, start - 1)
+    await monitor(port, state, clock, continuous=True)
+    diff = changes(state.base, state.previous)
+    return True if sum(diff.tobytes()) >= 0.02 * AREA else "pending"
 
 
 _WEB = re.compile(r"(?im)(?:\b(?:root|ax)?web\s*area\b|(?:^|\|)\s*(?:region:\s*)?\d+ (?:document|link)\b)")
