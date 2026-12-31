@@ -3,7 +3,7 @@
 import json
 import re
 
-from .commands import PAGE_NUMBER, read_action, unique
+from .commands import PAGE_NUMBER, click_line, read_action, unique
 from .common import pack
 
 _OPEN = "<｜｜DSML｜｜ calls>"
@@ -54,6 +54,7 @@ def tool_rows(block):
 # Only whole, unambiguous commands. In particular, "click 2 END" can be a
 # literal label, "key END" is a real key, and bare text may end in " END".
 _CLOSED = (
+    r'(?:click [0-9]+|click_xy [0-9]+ [0-9]+) (?:button=)?right|'
     r"(?:open W[0-9]+|wait(?: [0-9]+)?|(?:click|double|right_click)_xy [0-9]+ [0-9]+"
     rf"|(?:scroll [0-9]+|scroll_xy [0-9]+ [0-9]+) (?:up|down|left|right)(?: pages={PAGE_NUMBER})?"
     r'|(?:type|open|select|replace [1-9][0-9]*) "(?:[^"\\\n]|\\.)*")'
@@ -69,11 +70,26 @@ _ECHO = re.compile(
     r"((click_xy|double_xy|right_click_xy) ([0-9]+) ([0-9]+))<tool_call>\s*"
     r"<function=\2>\s*<parameter=\3,\s*\4[>}]\s*</parameter>\s*</function>\s*</tool_call>"
 )
+_ARROWS = {"key 上": "key up", "key 下": "key down", "key 左": "key left", "key 右": "key right"}
 _RESULT = re.compile(
     r"(?:(?:观察(?:结果)?|observation|tool result)\s*[:：。.]?\s*<tool_call>"
     r"|<tool_response>|<observation>)",
     re.IGNORECASE,
 )
+
+
+def _explicit(row):
+    """Accept only exact right-click pixel calls. AX labels (even digits) stay strings."""
+    if isinstance(row, dict):
+        args = row.keys() - {"op"}
+        right = (row["op"] == "right_click_xy" and args == {"x", "y"}) or (
+            row["op"] == "click_xy" and args == {"x", "y", "button"} and row["button"] == "right"
+        )
+        if right and all(
+            type(row[k]) in (int, str) and re.fullmatch(r"0|[1-9][0-9]{0,8}", str(row[k])) for k in ("x", "y")
+        ):
+            return f'right_click_xy {row["x"]} {row["y"]}'
+    return pack(row)
 
 
 def _unwrap(block):
@@ -85,8 +101,7 @@ def _unwrap(block):
         try:
             rows = tool_rows(block)
             if len(rows) == 1:
-                # No numeric coercion. JSON goes through the usual action decoder.
-                return pack(rows[0])
+                return _explicit(rows[0])
         except (ValueError, RecursionError):
             pass
     return None
@@ -183,7 +198,17 @@ def output_lines(output):
     match = re.fullmatch(f"({_CLOSED})[ \t]+END", body[-1])
     if match:
         body[-1] = match[1]
-    return note + body
+    # Repeated arrow names are separate strokes, never a single chord.
+    # Preserve the modifier on each stroke and the normal per-input receipts.
+    result = list(note)
+    for line in body:
+        repeated = re.fullmatch(r"key ((?:shift\+)?(left|right|up|down))((?:\+\2)+)", line, re.IGNORECASE)
+        if repeated:
+            result.extend(["key " + repeated[1]] * (1 + repeated[3].count("+")))
+            continue
+        page = re.fullmatch(r"key page[+ _-](up|down)", line, re.IGNORECASE)
+        result.append("key page" + page[1].lower() if page else _ARROWS.get(line, line))
+    return result
 
 
 def _plain(line, command, cfg):
@@ -218,9 +243,9 @@ def history_content(output, lines, cfg):
     if end:
         raw.pop()
     wrappers = [i for i in range(skip, len(lines)) if re.match(r"^(?:(?:type|select|open)[ \t]+)?\{", lines[i])]
-    if lines == raw and not wrappers:
+    clean = [click_line(s) for s in lines]
+    if clean == raw and not wrappers:
         return output
-    clean = lines.copy()
     try:
         for i in range(skip, len(lines)):
             command = read_action(lines[i], cfg)

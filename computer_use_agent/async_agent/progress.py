@@ -16,7 +16,8 @@ PROOF = (
 EVIDENCE = "复核上述历史。先写一行可核对的进展证据，再单独一行给出 HELP 或 OK。"
 GRAMMAR = (
     "操作首行 fact 加空格和简短笔记，随后每行一条命令。"
-    "命令首词只用 {windows}click、double、scroll、click_xy、double_xy、scroll_xy、key、type、{select}{replace}wait。"
+    "命令首词只用 {windows}click、double、right_click、scroll、click_xy、double_xy、right_click_xy、"
+    "scroll_xy、key、type、{select}{replace}wait。"
     "引用控件直接写数字。答复只写 done 加空格和内容。末行只写 END，观察由系统提供。"
 )
 VERIFY = (

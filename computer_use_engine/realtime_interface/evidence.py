@@ -245,7 +245,7 @@ def _focused_value(tree, ref, old):
         if not raw.startswith(value):
             return None
         end = len(value)
-    suffix = rf"(?:, Enabled: (?:\?|true|false))?(?: \| {_GRID}\d+ \S.*)?"
+    suffix = rf"(?:, Enabled: (?:\?|true|false))?(?:, Action list: incomplete)?(?: \| {_GRID}\d+ \S.*)?"
     if re.fullmatch(suffix, raw[end:]):
         return value
     return None

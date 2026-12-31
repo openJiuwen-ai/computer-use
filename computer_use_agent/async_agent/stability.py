@@ -5,7 +5,7 @@ from collections import deque
 from PIL import Image, ImageChops, ImageFilter
 
 # Milliseconds from the input receipt (or current observation for a standalone wait).
-QUIET, HISTORY, TRANSITION, UNCHANGED, LIMIT = 150, 440, 1000, 1800, 2200
+QUIET, HISTORY, UNCHANGED, TRANSITION, LIMIT = 150, 440, 440, 900, 1000
 SIZE, GRID = (384, 216), (48, 27)
 AREA = 255 * GRID[0] * GRID[1]
 
@@ -18,7 +18,8 @@ def changes(before, after):
 class Stability:
     """All times are on one caller-supplied monotonic clock in ms."""
 
-    def __init__(self, start, *, local=False):
+    def __init__(self, start, *, local=False, guard=True):
+        self.guard = guard and not local
         self.start = start
         self.earliest = start
         self.local = local
@@ -58,7 +59,7 @@ class Stability:
             self.motion = at
         # A broad transition or continuing animation can leave an empty shell
         # briefly quiet. Count this grace period from the input, never restart it.
-        if not self.local and (fresh >= 0.02 or sum(moving.tobytes()) >= 0.005 * AREA):
+        if self.guard and (fresh >= 0.02 or sum(moving.tobytes()) >= 0.005 * AREA):
             self.earliest = self.start + TRANSITION
 
         # Small persistent edits count on a still screen. During playback require
@@ -70,11 +71,14 @@ class Stability:
     def result(self, now):
         # Elapsed wall time alone cannot confirm a quiet display.
         quiet = self.confirmed is not None and self.confirmed >= (self.motion or self.start) + QUIET
-        if quiet and self.displaced and self.confirmed >= self.earliest:
+        stable = quiet and self.displaced
+        if stable and (not self.guard or self.confirmed >= self.earliest):
             return "settled"
-        local_quiet = self.local and quiet and now - self.start >= HISTORY
-        if not self.displaced and (now - self.start >= UNCHANGED or local_quiet):
+        # A missing change is inconclusive. Never renew this budget on motion.
+        idle = TRANSITION if self.guard else UNCHANGED
+        moving_input = self.local and self.motion is not None and not quiet
+        if not self.displaced and not moving_input and now >= self.start + idle:
             return "unknown"
-        if now - self.start >= LIMIT:
+        if now >= self.start + LIMIT:
             return "limit"
         return None

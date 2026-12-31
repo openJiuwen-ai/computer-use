@@ -44,7 +44,7 @@ def step(desktop, generate_commands):
 
 `observation.state()` 返回本次应用、标题、原始树和图像尺寸。桌面模式还会尝试提供核对过的插入点或选区，位置从第 1 行、第 1 列开始。`observation.state(after=上次实际交付的观察)` 可返回相同窗口的未变化摘要或差异。Agent 以模型实际看到的观察为基准。换窗口或压缩历史后重新交付当前树。保留的原始观察和元素引用不受展示变化影响。
 
-指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。使用该窗口同一次 `App.read(view="both")` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。仅此模式可用 `focus_window` 重新聚焦。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
+指定窗口需要同时传 `Runtime(app="应用名", title="精确窗口标题", interval=None)`。首次选中时置前一次。随后 `observe()` 和 `latest_image()` 采样时不会再要求置前父窗口，以免打断临时编辑或弹出菜单。需要重新聚焦时可显式执行 `focus_window`。完整观察使用该窗口同一次 `App.read(view="both", allow_foreground=False)` 的树、图像和绑定。键盘输入明确传入窗口，鼠标引用留在读取它的 SDK 连接上。跨应用查询、切换与整屏拖动限桌面模式。`execute` 可传 `cancel=threading.Event()`，宿主叫停时置位，派发前核对一次。已送达系统的输入可能继续完成。
 
 调用 `latest_image()` 可以在两次决策间单独检查界面变化。全局 Hybrid 模式按前台窗口所在屏幕取帧，纯截图模式使用主屏。指定窗口模式只返回该窗口的截图。采样不读取前台无障碍树，不推进观察历史，也不替换动作绑定。可选参数 `thumbnail_size=(384, 216)` 在压缩 JPEG 前生成固定尺寸的 RGB 缩略图，保存在 `Screenshot.thumbnail_rgb`。
 

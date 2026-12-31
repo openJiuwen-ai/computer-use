@@ -27,14 +27,14 @@ class ObserveUI:
         view: Requested tree, image, or combined observation.
         full: Request a complete tree rather than an eligible diff.
         menu_path: Menu hierarchy to inspect, or None for the current window.
-        allow_foreground: Permit foreground preparation on Windows. macOS reads remain in the background.
+        allow_foreground: None follows the session. False opts out of foreground preparation.
     """
 
     owner: UIHandle
     view: str
     full: bool
     menu_path: Sequence[str] | None
-    allow_foreground: bool = False
+    allow_foreground: bool | None = None
     window: int | None = None
 
 

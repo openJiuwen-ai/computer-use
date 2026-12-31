@@ -6,6 +6,24 @@ import XCTest
 
 final class NativeGlobalClickExposureTests: XCTestCase {
     @MainActor
+    func testTransientEditorRequiresExactElementAndWindow() {
+        let editor = AXUIElementCreateApplication(getpid())
+        let other = AXUIElementCreateSystemWide()
+        func target(owner: AXUIElement) -> NativeGlobalClickTarget {
+            NativeGlobalClickTarget(application: .current, window: 42, windowElement: owner,
+                                    element: editor, point: { .zero })
+        }
+        let original = target(owner: editor)
+        XCTAssertTrue(original.matchesEditor(editor, role: kAXTextFieldRole, id: 42))
+        XCTAssertTrue(original.matchesEditor(editor, role: kAXTextAreaRole, id: 42))
+        XCTAssertFalse(original.matchesEditor(other, role: kAXTextFieldRole, id: 42))
+        XCTAssertFalse(original.matchesEditor(editor, role: kAXTextFieldRole, id: 43))
+        XCTAssertFalse(original.matchesEditor(editor, role: kAXTextFieldRole, id: nil))
+        XCTAssertFalse(original.matchesEditor(editor, role: kAXButtonRole, id: 42))
+        XCTAssertFalse(target(owner: other).matchesEditor(editor, role: kAXTextFieldRole, id: 42))
+    }
+
+    @MainActor
     func testPopupChoiceNeedsOriginalOwnerExactReceiverAndLiveProof() throws {
         typealias Exposure = NativeGlobalClickTarget.Exposure
         let hit = Exposure(window: 2, hit: 9)
