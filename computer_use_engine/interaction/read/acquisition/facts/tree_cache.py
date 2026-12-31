@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from threading import RLock
 from typing import TYPE_CHECKING, NamedTuple
+from weakref import WeakKeyDictionary
 
 from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
@@ -42,6 +43,8 @@ _write_epoch = object()
 _lock = RLock()
 _MAX_ENTRIES = 8
 _entries: dict[tuple, tuple[float, CollectedFacts]] = {}
+# Keep provider payloads out of native facts and use a separate eviction quota.
+_surfaces = WeakKeyDictionary()
 _hits = 0
 _misses = 0
 
@@ -128,7 +131,10 @@ def desktop_epoch():
 def clear() -> None:
     """Drop every retained batch, for example when the driver session is replaced."""
     with _lock:
+        global _write_epoch
+        _write_epoch = object()
         _entries.clear()
+        _surfaces.clear()
 
 
 def discard(instance: str, *, session: str | None = None, surface: str | None = None) -> int:
@@ -229,6 +235,11 @@ def _obsolete(key):
     return isinstance(key, CacheKey) and key.write_epoch is not None and key.write_epoch is not _write_epoch
 
 
+def window_lifetime() -> float:
+    """Bound any event-backed snapshot independently of the session TTL."""
+    return min(_WINDOW_TTL_S, _TTL_S)
+
+
 def probe_timeout(expiry, remaining_ms):
     """Bound IPC separately from the 1 ms native event wait. Reserve a real walk."""
     ttl_ms = int((expiry - time.monotonic()) * 1000)
@@ -236,12 +247,41 @@ def probe_timeout(expiry, remaining_ms):
     return allowance if allowance >= _MIN_PROBE_MS else 0
 
 
-def _candidate(key):
+def _retain(entries, key, expiry, value):
+    while len(entries) >= _MAX_ENTRIES and key not in entries:
+        oldest = min(entries, key=lambda entry: entries[entry][0])
+        entries.pop(oldest, None)
+    entries[key] = (expiry, value)
+
+
+def _surface_enabled():
+    return incremental() and not forced_generation()
+
+
+def retain_surface(owner, epoch, expiry, value):
+    """Publish only validated provider snapshots. Refresh never extends the lease."""
+    with _lock:
+        if _surface_enabled() and epoch is _write_epoch and expiry > time.monotonic():
+            _retain(_surfaces, owner, expiry, (epoch, value))
+
+
+def take_surface(owner):
+    """Consume once so a failed or cancelled refresh cannot reuse its base."""
+    with _lock:
+        entry = _candidate(owner, _surfaces)
+        _surfaces.pop(owner, None)
+        if entry and _surface_enabled() and entry[1][0] is _write_epoch:
+            return entry[1][1]
+    return None
+
+
+def _candidate(key, entries=None):
+    entries = _entries if entries is None else entries
     with _lock:
         now = time.monotonic()
-        for entry in [name for name, (expiry, _) in _entries.items() if expiry <= now or _obsolete(name)]:
-            _entries.pop(entry, None)
-        return _entries.get(key)
+        for entry in [name for name, (expiry, _) in entries.items() if expiry <= now or _obsolete(name)]:
+            entries.pop(entry, None)
+        return entries.get(key)
 
 
 def desktop_candidate(epoch) -> bool:
@@ -385,7 +425,7 @@ def store(key: CacheKey | tuple, facts: CollectedFacts) -> None:
     """Retain this batch for the current generation, bounding both age and entry count."""
     window = _requires_probe(key)
     token = _window_token(key, facts) if window else key[1]
-    lifetime = min(_WINDOW_TTL_S, _TTL_S) if window or incremental() else _TTL_S
+    lifetime = window_lifetime() if window or incremental() else _TTL_S
     with _lock:
         if _obsolete(key):
             return
@@ -398,10 +438,7 @@ def store(key: CacheKey | tuple, facts: CollectedFacts) -> None:
                 same_session = isinstance(prior, CacheKey) and prior.session == key.session
                 if same_session and prior.desktop is not None and prior.desktop is not key.desktop:
                     del _entries[prior]
-        while len(_entries) >= _MAX_ENTRIES and key not in _entries:
-            oldest = min(_entries, key=lambda entry: _entries[entry][0])
-            _entries.pop(oldest, None)
-        _entries[key] = (time.monotonic() + lifetime, facts)
+        _retain(_entries, key, time.monotonic() + lifetime, facts)
     diagnostic({"kind": "native_tree_cache", "result": "store", "entries": len(_entries), "token": token})
 
 

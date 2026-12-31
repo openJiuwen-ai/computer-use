@@ -142,7 +142,7 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
     const nested = hit?.closest('a[href],button,input,select,textarea,[role=button],[role=link]');
     if (!el.contains(hit) || (nested && nested !== el && el.contains(nested))) {
         const pendingLayout = loading && (hit === document.documentElement || hit === document.body);
-        return {reason:"target_obscured", loading:pendingLayout};
+        return {reason:"target_obscured", loading:pendingLayout, x, y};
     }
     if (kind === "type" && stage === "keys") {
         if (editor || !(el instanceof HTMLTextAreaElement || ["text","search","url"].includes(el.type)))
@@ -181,7 +181,8 @@ _INSPECT = """function(kind, stage, within, prefix, keys, picker) {
         }
         if (el.getRootNode().activeElement !== el) return {reason:"focus_changed"};
     }
-    return {x,y,editor,quantity,disclosure,focused:document.hasFocus()};
+    const blank = el.matches('a[href][target="_blank" i],area[href][target="_blank" i]');
+    return {x,y,editor,quantity,disclosure,focused:document.hasFocus(),blank};
 }""".replace("isProtectedField", IS_PROTECTED_FIELD).replace("inspectDisclosure", DISCLOSURE)
 
 
@@ -206,7 +207,10 @@ async def _inspect(tab, object_id, action, stage, prefix=None):
     if result is None or "exceptionDetails" in response:
         raise Rejected("receiver_unknown")
     if result.get("reason") and not result.get("loading"):
-        raise Rejected(result["reason"])
+        error = Rejected(result["reason"])
+        if result["reason"] == "target_obscured" and "x" in result and "y" in result:
+            error.point = (result["x"], result["y"])
+        raise error
     return result
 
 
@@ -356,9 +360,20 @@ async def interact_node(tab, action: dict, attempt: Attempt, backend_node_id: in
             finally:
                 if initial and attempt.dispatch != "notDispatched":
                     tab.last_disclosure = (key, initial["state"])
+            if point.get("blank"):
+                return {"opensNewTab": True}
         else:
             if prepared["quantity"] != point["quantity"]:
                 raise Rejected("input_changed")
             return await _replace(tab, object_id, action, attempt, point, verify)
     finally:
-        await tab.session.send("Runtime.releaseObject", {"objectId": object_id})
+        try:
+            await tab.session.send("Runtime.releaseObject", {"objectId": object_id})
+        except RuntimeError:
+            # A committed navigation destroys the handle with its isolated world.
+            # Never infer input acknowledgement from navigation alone.
+            if kind != "click" or attempt.dispatch != "dispatched" or attempt.cleanup != "complete":
+                raise
+            loader = (await tab.frame()).get("loaderId")
+            if not loader or not frame.get("loaderId") or loader == frame["loaderId"]:
+                raise

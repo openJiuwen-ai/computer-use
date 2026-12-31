@@ -41,6 +41,7 @@ class _Tab(BoundPage):
         return cls(None, Session(browser, attached["sessionId"]), target_id)
 
     async def detach(self):
+        await self.stop_observing()
         await self.session.detach()
 
     async def window(self) -> dict:
