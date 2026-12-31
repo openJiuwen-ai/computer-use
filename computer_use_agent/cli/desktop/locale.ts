@@ -267,6 +267,7 @@ const englishUI: Record<string, string> = {
   "需要补充": "Input needed",
   "结果未核实": "Unverified",
   "任务异常": "Task error",
+  "会话异常": "Session error",
   "画面中断": "Capture interrupted",
   "已结束": "Finished",
   "已取消": "Cancelled",

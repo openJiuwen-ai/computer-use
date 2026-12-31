@@ -40,6 +40,8 @@ class RealtimeMetrics:
         self.actions = []
         self.frame_ages = []
         self.responses = 0
+        self.receipt_continuations = self.continuations_with_calls = 0
+        self.input_boundaries = 0
         self.outcome = None
         self.corrections = 0
         self.input_tokens = 0
@@ -52,6 +54,7 @@ class RealtimeMetrics:
         self.timeline = []
         self.audio_ms = 0
         self.diagnostic_id = None
+        self.local_queue_full = False
         self.failure_detail = ""
         self.failure_kind = ""
         self.vision_mode = "off"
@@ -176,6 +179,13 @@ class RealtimeMetrics:
         self._vision_requests[-1].update(video_tokens=self.last_video_tokens, completed=True)
         if self.last_video_tokens is not None:
             self.peak_video_tokens = max(self.peak_video_tokens or 0, self.last_video_tokens)
+        self._add_usage(response)
+
+    def record_boundary(self, response: Response):
+        self.input_boundaries += 1
+        self._add_usage(response)
+
+    def _add_usage(self, response):
         if self.input_tokens is not None:
             self.input_tokens = None if response.input_tokens is None else self.input_tokens + response.input_tokens
         if self.output_tokens is not None:
@@ -212,6 +222,15 @@ class RealtimeMetrics:
             "tool_intervals_ms": [_ms(a, b) for a, b in zip(self.actions, self.actions[1:])],
             "frame_ages_ms": list(self.frame_ages),
             "responses": self.responses,
+            **({"input_boundaries": self.input_boundaries} if self.input_boundaries else {}),
+            **(
+                {
+                    "receipt_continuations": self.receipt_continuations,
+                    "continuations_with_calls": self.continuations_with_calls,
+                }
+                if self.receipt_continuations
+                else {}
+            ),
             "input_tokens": self.input_tokens if self.responses else None,
             "last_input_tokens": self.last_input_tokens,
             "peak_input_tokens": self.peak_input_tokens,

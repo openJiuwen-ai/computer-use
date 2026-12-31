@@ -7,6 +7,7 @@ import json
 import tomllib
 from base64 import b64decode
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
-from computer_use_agent.realtime import DashScopeRealtime, FunctionCall, Response, ToolSpec
+from computer_use_agent.realtime import DashScopeRealtime, FunctionCall, Response, ToolSpec, dashscope_realtime
 from computer_use_agent.realtime.session import read_response
 
 
@@ -320,18 +321,102 @@ def test_tool_output_precedes_visual_input_and_one_confirmed_continuation(socket
     assert kinds[-2:] == ["input_audio_buffer.commit", "response.create"]
     start = kinds.index("conversation.item.create") + 1
     chunks = requests[start:-2]
-    offsets = []
-    size = 0
-    for item in chunks:
-        if item["type"] == "input_audio_buffer.append":
-            audio = b64decode(item["audio"])
-            assert audio == bytes(3200)
-            size += len(audio)
-        else:
-            assert item["type"] == "input_image_buffer.append" and b64decode(item["image"]) == image()
-            offsets.append(size)
-    assert len(offsets) == 2 and offsets[0] > 0 and offsets[1] - offsets[0] >= 32000
-    assert size - offsets[-1] >= 32000
+    assert [item["type"] for item in chunks] == [
+        "input_audio_buffer.append",
+        "input_image_buffer.append",
+        "input_audio_buffer.append",
+        "input_image_buffer.append",
+        "input_audio_buffer.append",
+    ]
+    assert [b64decode(item["audio"]) for item in chunks[::2]] == [bytes(3200), bytes(32000), bytes(32000)]
+    assert [b64decode(item["image"]) for item in chunks[1::2]] == [image(), image()]
+
+
+def test_nine_typed_screenshots_space_media_through_commit(socket, monkeypatch):
+    clock = 0.0
+    writes = []
+
+    async def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    async def record(payload):
+        writes.append((json.loads(payload)["type"], clock))
+
+    monkeypatch.setattr(dashscope_realtime, "monotonic", lambda: clock)
+    monkeypatch.setattr(dashscope_realtime, "sleep", advance)
+    socket.send.side_effect = record
+
+    async def run():
+        async with client(text="inspect") as session:
+            for index in range(9):
+                call = {"type": "function_call", **CALL, "call_id": str(index)}
+                output = [call] if index < 8 else []
+                socket.events.extend([ACK, event("response.done", response={"status": "completed", "output": output})])
+                await session.stream_frame(image())
+                await session.decide()
+                reply = await read_response(session, str, None, set())
+                if reply.calls:
+                    await session.send_tool_result(reply.calls[0].call_id, "ok")
+            assert session.audio_bytes == 9 * 35200
+
+    asyncio.run(run())
+    media = [(kind, at) for kind, at in writes if kind.startswith("input_")]
+    assert len(media) == 9 * 4
+    for start in range(0, len(media), 4):
+        end = start + 4
+        kinds, times = zip(*media[start:end])
+        assert kinds == (
+            "input_audio_buffer.append",
+            "input_image_buffer.append",
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit",
+        )
+        assert [b - a for a, b in pairwise(times)] == pytest.approx([0.04] * 3)
+    assert sum(kind == "response.create" for kind, _ in writes) == 9
+
+
+def test_real_speech_reduces_padding_without_rounding_or_extra_delay(socket, monkeypatch):
+    clock = 0.0
+    sleep = AsyncMock()
+    monkeypatch.setattr(dashscope_realtime, "monotonic", lambda: clock)
+    monkeypatch.setattr(dashscope_realtime, "sleep", sleep)
+    socket.events.append(ACK)
+    speech = b"ab" * 4250
+
+    async def run():
+        nonlocal clock
+        async with client() as session:
+            await session.push_audio(b"cd")
+            await session.stream_frame(image())
+            await session.push_audio(speech)
+            sleep.assert_not_awaited()
+            clock += 0.5
+            await session.decide()
+            sleep.assert_awaited_once()
+
+    asyncio.run(run())
+    chunks = [b64decode(item["audio"]) for item in sent(socket) if "audio" in item]
+    assert chunks == [b"cd", speech, bytes(32000 - len(speech))]
+
+
+def test_stop_while_waiting_after_image_never_sends_padding_or_commit(socket, monkeypatch):
+    monkeypatch.setattr(dashscope_realtime, "monotonic", lambda: 1.0)
+    monkeypatch.setattr(dashscope_realtime, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
+
+    async def run():
+        async with client() as session:
+            await session.push_audio(b"ab")
+            await session.stream_frame(image())
+            with pytest.raises(asyncio.CancelledError):
+                await session.decide()
+
+    asyncio.run(run())
+    assert [item["type"] for item in sent(socket)] == [
+        "session.update",
+        "input_audio_buffer.append",
+        "input_image_buffer.append",
+    ]
 
 
 def test_realtime_installs_async_socks_support():

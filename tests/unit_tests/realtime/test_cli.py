@@ -105,7 +105,7 @@ def test_window_sample_and_tool_scope(audio, monkeypatch, peer, capsys, typed, t
     task = ["--task", "test task"] if typed else ["--audio", audio]
     assert realtime.cli([*task, "--app", "App", "--window", "Title", "--mode", "execute", "--metrics"]) == 0
     stats = json.loads(capsys.readouterr().err)
-    assert stats["completed"] and stats["responses"] == 2
+    assert stats["completed"] and stats["responses"] == 3 and stats["receipt_continuations"] == 1
     assert stats["outcome"] == "completed" and stats["corrections"] == 0
     assert stats["tool_calls"] == 1 and stats["frames_sent"] == 2
     assert stats["first_tool_ms"] >= 0 and stats["frame_ages_ms"][0] >= 0

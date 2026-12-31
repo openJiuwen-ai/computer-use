@@ -482,7 +482,7 @@ async def serve(
     def configure_realtime_input(stream):
         if desktop:
             stream.allow_global_input = execution == "foreground" and not restricted
-            stream.input_mode = "foreground" if stream.allow_global_input else "default"
+            stream.input_mode = "foreground" if stream.allow_global_input else "background"
         else:
             stream.allow_global_input = common.get("allow_global_input") is True and not restricted
 

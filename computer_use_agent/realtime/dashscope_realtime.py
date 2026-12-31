@@ -3,9 +3,11 @@
 """Alibaba Cloud Model Studio Realtime over WebSocket, client-controlled audio commits."""
 
 import re
+from asyncio import sleep
 from base64 import b64encode
 from dataclasses import asdict
 from io import BytesIO
+from time import monotonic
 from urllib.parse import urlencode
 
 from PIL import Image
@@ -15,6 +17,8 @@ from .websocket_session import WebSocketSession
 
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 SILENT_CHUNK = bytes(3200)  # 100 ms of mono 16 kHz s16le PCM.
+_FRAME_AUDIO_BYTES = 32000  # One second on the audio timeline.
+_MEDIA_GAP = 0.040  # Spread synthetic media writes without delaying each live PCM chunk.
 _PCM = {
     "type": "pcm",
     "sample_rate": 16000,
@@ -56,6 +60,7 @@ class DashScopeRealtime(WebSocketSession):
         url = f"{base}?{query}"
         self._guidance = ("", None)
         self._spacing = 0
+        self._media_ready_at = 0.0
         self._typed = text is not None
         if self._typed:
             instructions = f"{instructions}\nUser task (typed, no speech): {text}".strip()
@@ -69,7 +74,7 @@ class DashScopeRealtime(WebSocketSession):
     async def _start_input(self):
         if self._typed:
             # The DashScope protocol requires audio before a frame or commit.
-            await self.push_audio(SILENT_CHUNK)
+            await self._send_silence(SILENT_CHUNK)
 
     def _encode_audio(self, pcm):
         self._spacing = max(0, self._spacing - len(pcm))
@@ -90,19 +95,41 @@ class DashScopeRealtime(WebSocketSession):
     async def clear_media(self):
         await super().clear_media()
         self._spacing = 0
+        self._media_ready_at = 0.0
+
+    async def _wait_media(self):
+        delay = self._media_ready_at - monotonic()
+        if delay > 0:
+            await sleep(delay)
+
+    async def _send_silence(self, pcm):
+        await self._wait_media()
+        await self.push_audio(pcm)
+        self._media_ready_at = monotonic() + _MEDIA_GAP
 
     async def _pad_frame(self):
-        while self._spacing:
-            await self.push_audio(SILENT_CHUNK)
+        # Live PCM already advanced the timeline. Send only the remaining silence
+        # in one message, leaving a gap before the next image or commit.
+        if self._spacing:
+            await self._send_silence(bytes(self._spacing))
+        await self._wait_media()
 
     async def stream_frame(self, jpeg, *, on_sent=None):
-        await self._pad_frame()
         if not self._has_audio:
-            await self.push_audio(SILENT_CHUNK)
+            await self._send_silence(SILENT_CHUNK)
+        await self._pad_frame()
         await self.push_frame(jpeg)
-        self._spacing = 32000
+        self._media_ready_at = monotonic() + _MEDIA_GAP
+        self._spacing = _FRAME_AUDIO_BYTES
         if on_sent is not None:
             on_sent()
+
+    async def continue_receipts(self):
+        """Continue the current tool turn without a new commit or a session update."""
+        self._require("input", "tools")
+        if self._has_audio:
+            raise RuntimeError("Uncommitted media before tool continuation")
+        await self._request()
 
     async def decide(self, guidance="", *, available=None):
         """Commit only new media. A tool result alone can trigger a continuation."""
@@ -118,7 +145,8 @@ class DashScopeRealtime(WebSocketSession):
             await self._send("session.update", session=update)
             await self._wait("session.updated")
             self._guidance = (guidance, available)
-        await self._pad_frame()
+        if self._spacing:
+            await self._pad_frame()
         if self._has_audio:
             await self._commit_audio()
         await self._request()

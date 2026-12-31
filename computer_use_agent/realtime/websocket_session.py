@@ -14,6 +14,9 @@ from uuid import uuid4
 
 from .diagnostics import ServiceError
 from .session import FunctionCall, Response
+from .wire_diagnostics import WireDiagnostics
+
+_RESPONSE_FAILURE = object()
 
 
 def _reject_redirect(error):
@@ -37,8 +40,6 @@ def _token_count(value):
 
 
 def _completed(response, arguments):
-    if response.get("status") != "completed":
-        raise ServiceError({"type": "response.done", "response": response})
     calls = []
     for item in response.get("output", []):
         if item["type"] == "function_call":
@@ -89,6 +90,7 @@ class WebSocketSession(ABC):
         self._deferred = deque()
         self._inbox = self._acks = None
         self._response_ids = set()
+        self._wire = WireDiagnostics()
 
     def _require(self, *state):
         if self._state not in state:
@@ -135,12 +137,20 @@ class WebSocketSession(ABC):
     async def _send(self, kind, **fields):
         data = {"event_id": "event_" + uuid4().hex, "type": kind, **fields}
         async with asyncio.timeout(self._timeout):
-            await self._ws.send(json.dumps(data, ensure_ascii=False))
+            payload = json.dumps(data, ensure_ascii=False)
+            entry = self._wire.sending(data, len(payload))
+            await self._ws.send(payload)
+            self._wire.sent(entry)
 
     async def _read_wire(self):
         event = json.loads(await self._ws.recv())
-        if event["type"] in ("error", "response.failed"):
-            raise ServiceError(event)
+        kind = event["type"]
+        self._wire.received(kind)
+        if kind in ("error", "response.failed"):
+            raise ServiceError(event, self._wire)
+        if kind == "response.done" and event["response"].get("status") != "completed":
+            # Freeze the wire state at receipt, but check cancellation and response identity first.
+            event[_RESPONSE_FAILURE] = ServiceError(event, self._wire)
         return event
 
     def start_reader(self, group, on_output=None):
@@ -249,8 +259,9 @@ class WebSocketSession(ABC):
             if kind == "response.done":
                 if self._cancelled:
                     raise RuntimeError("Realtime response cancelled")
-                final = event["response"]
-                reply = _completed(final, arguments)
+                if _RESPONSE_FAILURE in event:
+                    raise event[_RESPONSE_FAILURE]
+                reply = _completed(event["response"], arguments)
                 if response_id is not None and self._inbox is not None:
                     self._response_ids.add(response_id)
                 incoming = tuple(c.call_id for c in reply.calls)
@@ -267,8 +278,9 @@ class WebSocketSession(ABC):
             if kind in ("response.text.delta", "response.output_text.delta"):
                 streamed.add(part)
                 yield event["delta"]
-            elif kind in ("response.text.done", "response.output_text.done") and part not in streamed:
-                yield event["text"]
+            elif kind in ("response.text.done", "response.output_text.done"):
+                if part not in streamed:
+                    yield event["text"]
             elif kind == "response.function_call_arguments.done":
                 call_id = event["call_id"]
                 if call_id in arguments:

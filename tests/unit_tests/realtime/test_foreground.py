@@ -2,12 +2,14 @@
 """Realtime transport driving the same short commands and offline screen as the serial agent."""
 
 import asyncio
+import json
 from base64 import b64decode
 from dataclasses import replace
 from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
+from computer_use import ComputerUseError
 from peer import PCM, Peer, speak, stream_fixture, wait_output
 from PIL import Image
 
@@ -16,6 +18,126 @@ from computer_use_agent.async_agent.tests.fixtures_async import Screen
 from computer_use_agent.cli import realtime
 from computer_use_agent.live.vision import MODEL_IMAGE
 from computer_use_agent.realtime.foreground import _wire_jpeg
+
+
+class DesktopReads(Screen):
+    """Simulate the ordered, on-demand SDK cursor, including incomplete samples."""
+
+    def __init__(self, *reads):
+        super().__init__()
+        self.reads = iter(reads)
+        self.attempts = 0
+
+    def observe(self, *, after):
+        self.attempts += 1
+        result = next(self.reads, None)
+        if isinstance(result, Exception):
+            raise result
+        view = super().observe(after=after)
+        if isinstance(result, dict):
+            self.frames[-1] = replace(view, text=result["tree"], _state=json.dumps(result))
+        elif result == "missing_image":
+            self.frames[-1] = replace(view, image=None)
+        elif result == "invalid_image":
+            state = json.dumps({"tree": "", "accessibility": "unavailable"})
+            self.frames[-1] = replace(view, image=replace(view.image, jpeg=b"PRIVATE"), text="", _state=state)
+        return self.frames[-1]
+
+
+def run_desktop(monkeypatch, tmp_path, screen, *commands):
+    monkeypatch.setattr(agent, "Runtime", Mock(return_value=screen))
+    monkeypatch.setattr("sys.platform", "darwin")
+
+    async def run():
+        peer, stream, emit, events = stream_fixture(monkeypatch)
+        stream.input_mode = "foreground"
+        stream.allow_global_input = True
+        calls = [("computer_use", str(i), {"commands": command}) for i, command in enumerate(commands)]
+        calls.append(("finish_task", "end", {"status": "completed", "message": "完成", "evidence": "FRAME: 已显示"}))
+        peer.on_request = lambda: peer.complete(calls.pop(0))
+        async with asyncio.timeout(5):
+            await emit("start", kind="text", text="PRIVATE")
+            await stream.job
+        return events[-1], peer.outputs()
+
+    event, outputs = asyncio.run(run())
+    (path,) = (tmp_path / "logs" / "realtime").glob("*.jsonl")
+    raw = path.read_text()
+    assert "PRIVATE" not in raw + str(event)
+    return event, outputs, json.loads(raw)
+
+
+def test_macos_uses_current_image_during_explicit_ax_gap_and_recovers(monkeypatch, tmp_path):
+    gap = {"tree": "", "accessibility": "unavailable"}
+    screen = DesktopReads(gap, gap, None)
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, "click_xy 3 5", "key enter")
+    assert event["type"] == "done" and event["outcome"] == "completed"
+    assert outputs["0"]["observation"] == gap
+    assert outputs["1"]["observation"]["tree"] == screen.tree
+    assert record["frames_sent"] == 3 and screen.sent == ["click_xy 3 5", "key enter"]
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("PRIVATE"), {"tree": ""}, "missing_image"])
+def test_retry_only_the_observation_and_keep_each_receipt_once(monkeypatch, tmp_path, failure):
+    screen = DesktopReads(None, failure, {"tree": "0 window Fresh"})
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, "key tab\nkey enter")
+    assert event["type"] == "done" and screen.attempts == 3
+    assert screen.sent == ["key tab", "key enter"]
+    assert [r["status"] for r in outputs["0"]["receipts"]] == ["dispatched", "dispatched"]
+    assert outputs["0"]["observation"]["tree"] == "0 window Fresh"
+    assert record["capture_failures_total"] == record["vision_recoveries"] == 1
+
+
+def test_menu_resample_retries_without_repeating_the_input(monkeypatch, tmp_path):
+    monkeypatch.setattr("computer_use_agent.async_agent.device.MENU_SETTLE_MS", 200)
+    menu = {"tree": "1 menu item Open"}
+    screen = DesktopReads(menu, menu, RuntimeError("PRIVATE"), {"tree": "0 window Editor"})
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, "key enter")
+    assert event["type"] == "done" and screen.sent == ["key enter"]
+    assert outputs["0"]["observation"]["tree"] == "0 window Editor"
+    assert record["vision_recoveries"] == 1
+
+
+def test_sdk_permission_failure_after_partial_batch_is_not_retried(monkeypatch, tmp_path):
+    error = RuntimeError("PRIVATE")
+    error.__cause__ = ComputerUseError(
+        {"code": "permission_required", "target": "PRIVATE", "detail": "PRIVATE", "effect": "none"}
+    )
+    screen = DesktopReads(None, error)
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, "key tab\nbad_command\nkey enter")
+    assert not outputs and screen.attempts == 2 and screen.sent == ["key tab"]
+    assert "权限不足" in event["text"] and "已派发" in event["text"] and "按键已派发" in event["detail"]
+    assert record["reason"] == "permission_required" and record["dispatch_count"] == 1
+
+
+@pytest.mark.parametrize("command, sent", [("key enter", True), ("bad_command", False)])
+def test_exhausted_read_keeps_actual_dispatch_and_redacts_error(monkeypatch, tmp_path, command, sent):
+    screen = DesktopReads(None, RuntimeError("PRIVATE"), TimeoutError("PRIVATE"))
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen, command)
+    assert event["type"] == "error" and "读取桌面超时" in event["text"]
+    assert ("已派发" in event["text"]) == sent
+    assert ("按键已派发" in event["detail"]) == sent and "尚未收到回执" not in event["detail"]
+    assert screen.attempts == 3 and screen.sent == ([command] if sent else [])
+    assert not outputs and record["responses"] == 1
+    assert record["stage"] == "capture" and record["reason"] == "timeout"
+    assert record["failure_kind"] == "observation_failed" and record["capture_failures_total"] == 2
+    assert record["dispatch_count"] == int(sent)
+
+
+@pytest.mark.parametrize(
+    "first, reason, notice",
+    [
+        ({"tree": ""}, "missing_tree", "无障碍"),
+        ("missing_image", "missing_desktop_image", "截图"),
+        ("invalid_image", "missing_desktop_image", "截图"),
+    ],
+)
+def test_incomplete_initial_frame_does_not_start_a_decision(monkeypatch, tmp_path, first, reason, notice):
+    screen = DesktopReads(first)
+    event, outputs, record = run_desktop(monkeypatch, tmp_path, screen)
+    assert event["type"] == "error" and notice in event["text"] and "已派发" not in event["text"]
+    assert not outputs and not screen.sent and screen.attempts == 1
+    assert record["reason"] == record["initial_vision_error"] == reason and not record["responses"]
 
 
 @pytest.mark.parametrize("voice", [False, True])
@@ -68,6 +190,8 @@ def test_foreground_uses_short_commands_and_observes_the_result(monkeypatch, voi
 
     assert "已打开" in asyncio.run(run())
     assert metrics.outcome == "completed" and metrics.tool_image_frames == 1
+    assert len(peer.continuations) == (1 if provider == "dashscope" else 0)
+    assert metrics.responses == 2 + len(peer.continuations) and len(metrics.actions) == 1
     assert factory.call_args.args == ("hybrid",) and factory.call_args.kwargs["activate_controls"]
     assert screen.closed and peer.closed
     if voice:
@@ -156,6 +280,7 @@ def test_foreground_cancel_stops_unsubmitted_commands_and_closes_device(monkeypa
             return result
 
     screen = Busy()
+    metrics = realtime.RealtimeMetrics()
     peer = Peer(monkeypatch)
     monkeypatch.setattr(agent, "Runtime", Mock(return_value=screen))
 
@@ -165,7 +290,7 @@ def test_foreground_cancel_stops_unsubmitted_commands_and_closes_device(monkeypa
         args = realtime.parse_args(["--task", "打开应用", "--mode", "execute", "--allow-global-input"])
         args.input_mode = "foreground"
         async with asyncio.timeout(6):
-            job = asyncio.create_task(realtime.run_turn(args, realtime.RealtimeMetrics()))
+            job = asyncio.create_task(realtime.run_turn(args, metrics))
             await peer.requests.get()
             peer.complete(("computer_use", "start", {"commands": 'open "Editor"\nkey enter'}))
             await entered.wait()
@@ -176,6 +301,7 @@ def test_foreground_cancel_stops_unsubmitted_commands_and_closes_device(monkeypa
     loop = None
     asyncio.run(run())
     assert screen.sent == ['open "Editor"'] and screen.closed and peer.closed
+    assert metrics.failure_kind == "user_stopped" and "已派发" in metrics.failure_detail
 
 
 def test_spoken_followup_uses_a_fresh_desktop_observation(monkeypatch):
@@ -213,3 +339,41 @@ def test_foreground_image_budget_preserves_device_pixels():
     assert len(encoded) <= MODEL_IMAGE.max_bytes < raw.tell()
     with Image.open(BytesIO(encoded)) as decoded:
         assert decoded.size == image.size
+
+
+@pytest.mark.parametrize("voice", [False, True])
+def test_receipt_can_continue_with_an_action_then_finish_from_fresh_readback(monkeypatch, voice):
+    screen = Screen()
+    monkeypatch.setattr(agent, "Runtime", Mock(return_value=screen))
+    peer = Peer(monkeypatch)
+    metrics = realtime.RealtimeMetrics()
+    calls = [
+        ("computer_use", "open", {"commands": 'open "Editor"'}),
+        ("computer_use", "next", {"commands": "key tab"}),
+        ("finish_task", "done", {"status": "completed", "message": "完成", "evidence": "Focused"}),
+    ]
+
+    def respond():
+        screen.tree = "0 window Editor" if len(calls) == 3 else "1 text Focused"
+        peer.complete(calls.pop(0))
+
+    peer.on_request = peer.on_continuation = respond
+
+    async def audio():
+        yield b"\x00\x10" * 16000
+
+    async def run():
+        source = ["--audio", "-"] if voice else ["--task", "操作编辑器"]
+        args = realtime.parse_args([*source, "--mode", "execute", "--allow-global-input"])
+        args.input_mode = "foreground"
+        async with asyncio.timeout(6):
+            return await realtime.run_turn(args, metrics, audio_chunks=audio() if voice else None)
+
+    assert "完成" in asyncio.run(run())
+    assert metrics.outcome == "completed" and metrics.corrections == 0
+    assert screen.sent == ['open "Editor"', "key tab"]
+    assert list(peer.outputs()) == ["open", "next", "done"]
+    assert peer.outputs()["next"]["success"] and peer.outputs()["done"]["success"]
+    assert metrics.responses == 3 and len(metrics.actions) == 2
+    assert all(m.get("session", {}).get("tools") != [] for m in peer.outgoing)
+    assert peer.connect.await_count == 1

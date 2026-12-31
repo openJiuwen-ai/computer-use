@@ -30,6 +30,12 @@ _INPUTS = {
 }
 
 
+def desktop_inputs(name, arguments):
+    if isinstance(arguments, dict) and isinstance(arguments.get("title"), str):
+        arguments = {**arguments, "title": trim(arguments["title"])}
+    return _INPUTS[name].parse(arguments)
+
+
 def _tool_text(text: str, image_count: int) -> str:
     """Correct openJiuwen's attachment notice only for images omitted by this bridge."""
     notice = f"{image_count} image(s) attached as multimodal input."
@@ -215,10 +221,7 @@ class DesktopExecutor:
             raise ValueError("duplicate desktop tool call ID")
         if not any(tool.name == call.name for tool in self.tools):
             raise ValueError("Unknown realtime desktop tool")
-        arguments = call.arguments
-        if isinstance(arguments, dict) and isinstance(arguments.get("title"), str):
-            arguments = {**arguments, "title": trim(arguments["title"])}
-        inputs = _INPUTS[call.name].parse(arguments)
+        inputs = desktop_inputs(call.name, call.arguments)
 
         # Reserve before any await. Cancellation or a lost reply cannot rule out dispatch.
         self._seen.add(call.call_id)

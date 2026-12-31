@@ -45,7 +45,7 @@ _REJECTIONS = {
 FAILURE_KINDS = (
     frozenset(_FAILURES)
     | frozenset(_REJECTIONS)
-    | {"no_receipt", "not_sent", "call_limit", "user_stopped", "blocked", "needs_input"}
+    | {"no_receipt", "observation_failed", "not_sent", "call_limit", "user_stopped", "blocked", "needs_input"}
 )
 _ACTIONS = {
     "click": "点击",
@@ -130,6 +130,10 @@ class DesktopReport:
             return
         self._record_receipts(facts.receipts)
         self._publish("user_stopped", f"第 {self._number} 次工具调用已停止。")
+
+    def observation_failed(self, facts):
+        self.returned(facts, not facts.progress["isError"], None, ())
+        self._publish("observation_failed", f"第 {self._number} 次调用后未能读取桌面。")
 
     def _record_receipts(self, receipts):
         for receipt in receipts:

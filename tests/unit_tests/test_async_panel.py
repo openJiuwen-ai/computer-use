@@ -346,7 +346,7 @@ def test_desktop_realtime_turns_follow_the_selected_execution_mode(monkeypatch):
             assert sent[-1]["type"] == "done" and sent[-1]["id"] == target
 
     asyncio.run(live.serve(lines(), lambda data: sent.append(json.loads(data)), store=store, normal=store.open))
-    assert scopes == [(True, "foreground", "-"), (False, "default", None), (True, "foreground", None)]
+    assert scopes == [(True, "foreground", "-"), (False, "background", None), (True, "foreground", None)]
 
 
 def test_first_launch_rejects_unknown_models_and_never_echoes_keys(monkeypatch):

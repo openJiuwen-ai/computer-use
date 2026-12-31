@@ -217,6 +217,8 @@ const outcomes = new Map(
 );
 
 class PanelTask {
+  private readonly dashscopeRealtime =
+    desktopRealtime(settings.current) && settings.current.provider?.toLowerCase() === "dashscope";
   start = performance.now();
   collapsed = false;
   stopping = false;
@@ -280,6 +282,15 @@ class PanelTask {
   get warning() {
     if (this.running) return this.vision === "unavailable";
     return !!this.outcome && !["completed", "answered"].includes(this.outcome);
+  }
+  get stopped() {
+    return this.outcome === "stopped" || (this.dashscopeRealtime && this.outcome === "cancelled");
+  }
+  get activityResult() {
+    if (this.stopped) return t("已停止");
+    if (!this.warning) return t("已完成");
+    if (!this.dashscopeRealtime || !outcomes.has(this.outcome)) return t("未完成");
+    return this.outcome === "error" ? t("会话异常") : this.phase;
   }
   get selected() {
     return this.rounds.find((round) => round.number === ui.round) ?? this.rounds.at(-1);
