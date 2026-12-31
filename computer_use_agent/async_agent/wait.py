@@ -1,6 +1,7 @@
 """Sample only for an explicit wait. Intermediate observations never enter the transcript."""
 
 import asyncio
+import re
 import time
 from io import BytesIO
 
@@ -42,6 +43,21 @@ async def monitor(port, state, clock):
         await asyncio.sleep(max(0.005, (period - clock() + start) / 1000))
 
 
+_WEB = re.compile(r"(?im)(?:\b(?:root|ax)?web\s*area\b|(?:^|\|)\s*(?:region:\s*)?\d+ (?:document|link)\b)")
+
+
+def loading_guard(ui, batch):
+    """Keep the loading grace for web content, unknown views and changes of application."""
+    tree = ui.get("tree") or ""
+    return (
+        not batch
+        or not tree.strip()
+        or ui.get("accessibility") == "unavailable"
+        or any(c["op"] == "open" for c in batch)
+        or bool(_WEB.search(tree))
+    )
+
+
 def local_input(cmd):
     op = cmd["op"]
     if op == "type":
@@ -70,11 +86,11 @@ async def settle(actions, call, frame):
     last = next((e for e in reversed(trace.log["events"]) if e["kind"] == "dispatch"), None)
     if last is not None:
         anchor = max(anchor, last["end"])
-    # A standalone wait, a click or any mixed navigation batch keeps the
-    # loading timer. Never infer the current action from an older turn.
     batch = [e["command"] for e in trace.log["events"] if e["kind"] == "dispatch" and e["call"] == call]
     local = bool(batch) and all(map(local_input, batch))
-    state = Stability(anchor, local=local)
+    ui = {} if local else frame.view.state()
+    guard = not local and loading_guard(ui, batch)
+    state = Stability(anchor, local=local, guard=guard)
     if frame.view.image is not None:
         state.image(thumbnail(frame.view.image), anchor - 1, anchor - 1)
     timeout = max(0.0, (anchor + LIMIT - trace.now()) / 1000)
@@ -98,6 +114,7 @@ async def settle(actions, call, frame):
         displaced=state.displaced,
         frames=state.frames,
         reads=0,
+        loading_guard=state.guard,
         changed_ms=state.changed,
         motion_ms=state.motion,
         confirmed_ms=state.confirmed,

@@ -30,7 +30,8 @@ _UIA_FOREGROUND_FIELDS = (
     "NativeWindowHandle", "BoundingRectangle", "IsOffscreen", "IsEnabled", "HasKeyboardFocus",
     "IsKeyboardFocusable", "IsPassword", "SelectionItem.IsSelected", "Toggle.ToggleState",
     "ExpandCollapse.ExpandCollapseState", "Window.IsModal", "Value.Value", "Value.IsReadOnly",
-    "RangeValue.Value", "GridItem.Row", "GridItem.Column", "AccessKey", "AcceleratorKey",
+    "RangeValue.Value", "RangeValue.Minimum", "RangeValue.Maximum",
+    "GridItem.Row", "GridItem.Column", "AccessKey", "AcceleratorKey",
     "Text.DocumentRange", "Text.Selection", "Text.CaretRange",
     "UIA.ReferenceScope", "UIA.ReferenceScopeEvidence", "Win32.WindowContentScope",
 )
@@ -118,6 +119,7 @@ def read_fields(request, platform, features, options):
             "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXURL", "AXDocument",
             "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXExpanded", "AXFocused", "AXPlaceholderValue",
             "AXHelp", "AXValueDescription", "AXRowIndexRange", "AXColumnIndexRange", "AXModal", "AXDisclosing",
+            "AXMinValue", "AXMaxValue",
         ]
 
     relations = () if request.scope_kind == "applicationContent" else followed_relations(platform, features)

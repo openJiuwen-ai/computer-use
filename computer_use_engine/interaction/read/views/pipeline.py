@@ -97,7 +97,7 @@ class InterfaceReadPipeline:
         full: bool,
         menu_path: Sequence[str] | None,
         *,
-        allow_foreground: bool = False,
+        allow_foreground: bool | None = None,
         related: RelatedRead | None = None,
         on_observation=None, on_related=None,
         explicit_read=False, explicit_window=False,
@@ -115,6 +115,9 @@ class InterfaceReadPipeline:
         controller, instance = self.controller, ui._instance
         # Follow-up observations must not steal focus back from a newly opened window.
         foreground_read = explicit_read and foreground_enabled(controller)
+        # A live sample needs the foreground tree, not keyboard focus. Raising
+        # its owner can dismiss a temporary editor before the tree is read.
+        passive = foreground_read and allow_foreground is False
         visible = False
         if foreground_enabled(controller) and menu_path is None:
             platform = await connected_platform(controller)
@@ -146,13 +149,14 @@ class InterfaceReadPipeline:
                 foreground_tree() if visible else nullcontext(),
             ):
                 directory, first = await resolve(
-                    controller, ui, view, lookup_installed=explicit_read and menu_path is None,
+                    controller, ui, view, lookup_installed=explicit_read and menu_path is None and not passive,
+                    **({"allow_startup": False} if passive else {}),
                     **({"sampled": sampled} if sampled is not None else {}),
                 )
             if response is not None and await response.check_presentation(controller, related, directory):
                 # A presentation wait can change the recipient or replace
                 # the newly discovered window. Collect current facts again.
-                directory, first = await resolve(controller, ui, view)
+                directory, first = await resolve(controller, ui, view, allow_startup=not passive)
         except ComputerUseError as error:
             source = observation_source(controller.transport.platform)
             explicit_fixed_read = isinstance(error, FixedWindowUnconfirmed) and explicit_read
@@ -168,7 +172,7 @@ class InterfaceReadPipeline:
                 if warning:
                     warnings.warn(warning, FutureWarning, stacklevel=2)
         source = observation_source(directory["platform"])
-        prepare = foreground_read or (allow_foreground and directory["platform"] == "windows")
+        prepare = (foreground_read and not passive) or (allow_foreground is True and directory["platform"] == "windows")
         async with source.prepared(controller, ui, directory, first, prepare) as preparation:
             already_front = (
                 foreground_read and preparation is not None and preparation["foreground"]

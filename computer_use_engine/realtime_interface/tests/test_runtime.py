@@ -441,7 +441,7 @@ class RuntimeTests(unittest.TestCase):
             rt.execute("key b", frame=frame)
 
 
-def captured(text, role="button", native=12, *, screenshot=None, member=True):
+def captured(text, role="button", native=12, *, screenshot=None, member=True, space="macos:screen"):
     windows = [{"ref": 3, "native_window": 12, "current": True, "title": "Draft"}]
     meta = {"application": "A", "windows": windows, "input_state": "member" if member else "other"}
 
@@ -450,7 +450,7 @@ def captured(text, role="button", native=12, *, screenshot=None, member=True):
             data = "Captured interface metadata: " + json.dumps(meta)
         else:
             source = json.dumps({"scope": ["app", 7, native]})
-            box = json.dumps({"space": "macos:screen", "x": -7, "y": 11, "width": 2, "height": 2})
+            box = json.dumps({"space": space, "x": -7, "y": 11, "width": 2, "height": 2})
             data = f'Details\nSource: {source}\n\t"role": "{role}"\n\t"geometry.bounds": {box}\n'
         return SimpleNamespace(text=data, next=None)
 
@@ -476,10 +476,10 @@ class HybridTests(unittest.TestCase):
             reader.app.return_value.read.assert_called_once()
 
     def test_implicit_activations_choose_one_transport_and_explicit_mouse_stays_mouse(self):
-        for role, pointer_first in (("button", True), ("link", True), ("popup_button", False)):
+        for role, pointer_first in (("button", True), ("link", True), ("popup_button", False), ("menu_item", False)):
             with self.subTest(role=role), rig(interval=None, activate_controls=True) as (rt, _, reader, _), rt:
                 app = reader.app.return_value
-                app.read.return_value = captured("1 control", role)
+                app.read.return_value = captured("1 control", role, native=25 if role == "menu_item" else 12)
                 element = app.element.return_value
                 sent = SimpleNamespace(stage="input", state="invoked", mechanism="AXPress")
                 attempt = SimpleNamespace(actual=SimpleNamespace(effects=[sent]))
@@ -578,6 +578,15 @@ class HybridTests(unittest.TestCase):
             self.assertNotIn("已选原文", partial.state()["文本位置"])
             self.assertIsNone(rt.execute('select "ABC"', frame=partial).dispatch_ns)
             self.assertEqual(element.select_text.call_count, 1)
+
+    def test_incomplete_actions_do_not_truncate_a_verified_text_value(self):
+        from computer_use.realtime_interface.evidence import _focused_value
+
+        fields = {"role": "text_field", "control_value.value": "record.txt", "states.focused": True}
+        tree = "24 text field (reports focus) Value: record.txt, Action list: incomplete"
+        self.assertEqual(_focused_value(tree, 24, fields), "record.txt")
+        self.assertIsNone(_focused_value(tree, 24, fields | {"control_value.value": "record"}))
+        self.assertIsNone(_focused_value(tree + " more", 24, fields))
 
     def test_windows_rebuilt_tree_encodes_once_without_a_cache_candidate(self):
         with patch(MODULE + ".desktop.sys.platform", "win32"), rig(interval=None) as (rt, _, reader, camera), rt:
@@ -744,26 +753,35 @@ class HybridTests(unittest.TestCase):
             retain_foreground_window(windows[1])
             reader.list_windows.return_value.windows = windows
             rt.observe(timeout=2)
-            reader.app.return_value.read.assert_called_once_with(window=6, view="tree", full=True, visual="never")
+            reader.app.return_value.read.assert_called_once_with(
+                window=6, view="tree", full=True, visual="never", allow_foreground=False
+            )
 
     def test_windows_checkbox_and_menu_use_bound_mouse_click_and_pixel_feedback(self):
         for role in ("checkbox", "menu_item"):
             with self.subTest(role=role), rig(interval=None) as (rt, _, reader, _), rt:
-                cap = captured("1 control", role)
-                details = cap.read_details
-
-                def windows_details(details=details, **kwargs):
-                    page = details(**kwargs)
-                    page.text = page.text.replace("macos:screen", "windows:screen")
-                    return page
-
-                cap.read_details = windows_details
                 app = reader.app.return_value
-                app.read.return_value = cap
+                app.read.return_value = captured("1 control", role, space="windows:screen")
                 result = rt.execute("click 1", frame=rt.observe(timeout=2))
                 app.element.return_value.perform_action.assert_not_called()
                 reader.click.assert_called_once_with(ClickOption(), target=app.element.return_value)
                 self.assertEqual(result.feedback["image_xy"], [2, 1])
+
+    @patch.object(sys, "platform", "win32")
+    def test_windows_right_click_preserves_button_and_receiver(self):
+        with rig(interval=None, activate_controls=True) as (rt, writer, reader, _), rt:
+            app = reader.app.return_value
+            app.read.return_value = captured("Window 1\nTree: full\n1 button", space="windows:screen")
+            frame = rt.observe(timeout=2)
+            self.assertTrue(rt.execute("right_click 1", frame=frame).ok)
+            reader.click.assert_called_once_with(ClickOption(button="right"), target=app.element.return_value)
+            app.element.return_value.perform_action.assert_not_called()
+            app.element.return_value.activate.assert_not_called()
+            writer.click.assert_not_called()
+            frame = rt.observe(after=frame, timeout=2)
+            self.assertTrue(rt.execute("right_click_xy 2 1", frame=frame).ok)
+            writer.click.assert_called_once_with(ClickOption(button="right"), at=(-6.0, 12.0))
+            self.assertEqual(reader.click.call_count, 1)
 
     def test_explicit_active_window_header_keeps_its_observation_reference(self):
         from computer_use.realtime_interface.evidence import published_windows
@@ -940,6 +958,7 @@ class HybridTests(unittest.TestCase):
         writer, reader = connection(), connection()
         window = SimpleNamespace(title="Draft", app_id=7, window_ref=3, app_is_foreground=True)
         reader.list_windows.return_value.windows = (window,)
+        reader.show_window.return_value = SENT
         buffer = BytesIO()
         Image.new("RGB", (80, 60)).save(buffer, "PNG")
         app = reader.app.return_value
@@ -957,10 +976,13 @@ class HybridTests(unittest.TestCase):
             self.assertTrue(rt.execute("double_xy 10 10", frame=obs).ok)
             app.point.return_value.at.assert_called_once_with((20, 20))
             self.assertIs(reader.click.call_args.kwargs["target"], app.point.return_value.at.return_value)
-            app.read.assert_called_once_with(window=3, view="both", full=True, visual="never")
+            app.read.assert_called_once_with(window=3, view="both", full=True, visual="never", allow_foreground=False)
             self.assertEqual(rt.scope, "window")
             self.assertEqual(rt.latest_image().source, (80, 60))
-            app.read.assert_called_with(window=3, view="image", full=True, visual="never")
+            app.read.assert_called_with(window=3, view="image", full=True, visual="never", allow_foreground=False)
+            reader.show_window.assert_called_once_with(window=3)
+            self.assertTrue(rt.execute("focus_window", frame=obs).ok)
+            self.assertEqual(reader.show_window.call_args_list, [call(window=3), call(window=3)])
             self.assertEqual(rt.frames_since(), (obs,))
             self.assertFalse(rt.execute("open B", frame=obs).ok)
             self.assertFalse(rt.execute("list_windows", frame=obs).ok)
@@ -1055,4 +1077,6 @@ class HybridTests(unittest.TestCase):
             Runtime(prefer_diff=True)
         with rig(interval=None, prefer_diff=True) as (rt, _, reader, _), rt:
             rt.observe(timeout=2)
-            reader.app.return_value.read.assert_called_once_with(view="tree", full=False, visual="never")
+            reader.app.return_value.read.assert_called_once_with(
+                view="tree", full=False, visual="never", allow_foreground=False
+            )

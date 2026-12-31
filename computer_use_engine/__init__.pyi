@@ -274,10 +274,10 @@ class App:
     def element(
         self, target: ElementSelector, *, timeout_ms: int = 3000, window: int | None = None, fresh: bool = False
     ) -> Element | VisualElement: ...
-    # 自动展示当前应用或窗口的观察，并返回观察对象。
+    # 自动展示当前应用或窗口的观察。前台模式显式传 False 时只采样，不拉起应用或提升窗口。
     def read(
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
-        allow_foreground: bool = False, window: int | None = None,
+        allow_foreground: bool | None = None, window: int | None = None,
         visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 

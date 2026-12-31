@@ -25,6 +25,7 @@ key 组合键，修饰键以 + 连接。type 后接一个 JSON 字符串，按�
 {open_command}
 wait 单独一行，不带参数，自动等到界面稳定。每批结束均会观察。仅当用户指定等待时长才附加毫秒数。仅写实际需要的指令，无代码围栏。
 只在当前有截图时使用坐标。当前有无障碍树时用 click 编号 激活控件。也可用 double 编号、scroll 编号 down。
+右键用 right_click 编号 或 right_click_xy x y。
 scroll 和 scroll_xy 默认自动确定步长。方向后可加 pages=0.25 指定距离（0 < pages ≤ 1，全局操作按屏幕比例计）。
 你始终是同一个助手，深度档和快速档都可以直接操作或作答。依据最新观察核实进展。
 每轮只选一种纯文本格式，首词后用空格，不用冒号、XML、工具标记或代码块。末行写 END。不要代写回执或观察。
@@ -98,9 +99,9 @@ def observation(frame, events, deep, previous=None):
 
 
 def has_menu(frame):
-    # AX role on a numbered tree line, never a match on a document title.
+    # A closing menu can keep its own window after its items disappear.
     tree = frame.state().get("tree") or ""
-    return re.search(r"(?m)^[ \t]*\d+ menu item\b", tree)
+    return re.search(r"(?m)^(?:[ \t]*\d+ menu item\b|Menu for (?:W\d+|window=\d+):)", tree)
 
 
 class Serial:
