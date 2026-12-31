@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from computer_use.interaction.write.background_click import check_background_click
 from computer_use.interaction.write.model import AttemptOutcome, RecordedStep
 from computer_use.interaction.write.progress import failure
 from computer_use.native.contracts import Dispatch
@@ -43,6 +44,7 @@ async def send_native_unit(invocation: NativeInvocation, native: NativePort, sta
     if check is not None:
         await check()
         budget = min(budget, bound.remaining())
+    check_background_click(command, plan.resolved)
     state.steps.append(RecordedStep(command))
     try:
         step = await native.execute(bound.operation, len(state.steps), command, budget)

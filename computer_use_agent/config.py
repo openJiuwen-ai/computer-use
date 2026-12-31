@@ -51,6 +51,7 @@ class AgentConfig:
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     check_desktop: bool = False
     pause_on_user_input: bool = False
+    background_clicks: bool = False
     continuous_observation: bool = False
     browser: bool = False
     browser_auto: bool = True
@@ -72,6 +73,13 @@ class AgentConfig:
             raise TypeError("browser_local_query must be a boolean")
         if not isinstance(self.check_desktop, bool) or not isinstance(self.pause_on_user_input, bool):
             raise TypeError("check_desktop and pause_on_user_input must be booleans")
+        if not isinstance(self.background_clicks, bool):
+            raise TypeError("background_clicks must be a boolean")
+        if self.background_clicks and (
+            not self.pause_on_user_input or self.allow_global_input or self.input_mode != "default" or self.mcp
+            or self.browser
+        ):
+            raise ValueError("background_clicks requires built-in default desktop, idle checks and no global input")
         if not isinstance(self.continuous_observation, bool):
             raise TypeError("continuous_observation must be a boolean")
         if not isinstance(self.browser, bool) or not isinstance(self.browser_headless, bool):

@@ -13,6 +13,7 @@ from uuid import uuid4
 from anyio import fail_after
 from anyio.abc import ObjectSendStream
 from computer_use.protocol.primitives import is_exact_type
+from computer_use_mcp.background_click import CAPABILITY as BACKGROUND_CLICK
 from computer_use_mcp.progress import PROGRESS_HISTORY_LIMIT, interruption_notice, unconfirmed_posts, without_delivery
 from mcp import ClientSession, McpError, StdioServerParameters, types
 from mcp.client.stdio import get_default_environment, stdio_client
@@ -304,7 +305,11 @@ class McpConnection:
         finally:
             self.session = self._requests = self._interrupted = self._recovered = self._reported_recovery = None
 
-    async def call(self, name, arguments, *, before_dispatch=None):
+    def supports_background_click(self):
+        features = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
+        return features.get(BACKGROUND_CLICK) == {"version": 1}
+
+    async def call(self, name, arguments, *, before_dispatch=None, background_click=False):
         turn = self._turn.get()
         async with self._lock:
             if turn is not None and turn.inactive:
@@ -334,7 +339,16 @@ class McpConnection:
                 if recovery is None or recovery is not self._reported_recovery:
                     self._remember_recovery(reset, recovery)
                 self._reported_recovery = None
-            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch)
+            extra = {}
+            if background_click:
+                if name != "computer_use" or not self.supports_background_click():
+                    return CallToolResult(
+                        isError=True,
+                        _meta={"computer-use": {"scriptDispatched": False, "backgroundClick": "deferred"}},
+                        content=[TextContent(type="text", text="Background click unavailable. No input sent.")],
+                    )
+                extra["meta"] = {BACKGROUND_CLICK: True}
+            result = await self._invoke(name, arguments, turn=turn, before_dispatch=before_dispatch, **extra)
             return self._deliver_reset(result, recovery) if explicit and recovery else self._deliver(result)
 
     def _deliver_reset(self, reset, recovery):
@@ -384,7 +398,7 @@ class McpConnection:
             if (script or web) and turn.stopped:
                 return turn.rejected_call(stopped=True)
             if name == "computer_use" and capabilities.get(_ACTIVITY_SCOPE) == {"version": 1}:
-                meta = {_ACTIVITY_SCOPE: {"id": turn.id}}
+                meta = {**(meta or {}), _ACTIVITY_SCOPE: {"id": turn.id}}
         metadata = {"meta": meta} if meta is not None else {}
         # Decide under the connection lock. Other scripts may have run while
         # the route waited for the desktop or for a prior call to finish.

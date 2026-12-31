@@ -221,6 +221,7 @@ class Runtime:
             set_preview_handler(latest_preview_sink(preview))
         with execution_scope(self.executor):
             self.task_namespace = self.namespace()
+            self._initial_computer = self.task_namespace["computer"]
         # Retain the host's original handle independently of later script assignments.
         self._list_windows = None
         if os.environ.get("COMPUTER_USE_REALTIME_WINDOW_CATALOGUE") == "1":
@@ -1518,6 +1519,8 @@ class Runtime:
             return marked
 
         meta = result["_meta"]["computer-use"]
+        if "backgroundClick" in run:
+            meta["backgroundClick"] = run["backgroundClick"]
         if "observedWindow" in run and not result.get("isError"):
             window = run["observedWindow"]
             image = _observed_image(run, result["content"], acknowledged)
@@ -1637,7 +1640,12 @@ class Runtime:
             try:
                 run["script_thread"] = threading.get_ident()
                 run["evaluationStarted"] = True
-                exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
+                if "backgroundClick" in run:
+                    from .background_click import execute
+
+                    execute(compiled, self.task_namespace, self._initial_computer, run)
+                else:
+                    exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
             except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary
                 # asyncio.Future cannot carry an escaping StopIteration as its exception.
                 return error
@@ -1761,12 +1769,11 @@ class Runtime:
                     raise _ExecutionCancelled()
                 if message.get("clearBaselines") is True:
                     self.presenter.invalidate()
-                compiled = compile(
-                    code + "\n",
-                    "computer-use-agent.py",
-                    "exec",
-                    dont_inherit=True,
-                )
+                if message.get("backgroundClick") is True:
+                    run["backgroundClick"] = "deferred"
+                    compiled = code
+                else:
+                    compiled = compile(code + "\n", "computer-use-agent.py", "exec", dont_inherit=True)
                 worker = asyncio.create_task(asyncio.to_thread(self.evaluate, compiled, run))
                 try:
                     # Cancelling the waiting task cannot abandon the executing

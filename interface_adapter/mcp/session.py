@@ -34,6 +34,7 @@ CLEANUP_TIMEOUT_SECONDS = 5
 RESET_NOTICE = "Execution session cleared. Python variables and handles cleared."
 
 _LOG = logging.getLogger(__name__)
+background_click_only = ContextVar("computer_use_background_click_only", default=False)
 clear_tree_baselines = ContextVar("computer_use_clear_tree_baselines", default=False)
 
 
@@ -430,6 +431,7 @@ class ExecutionSession:
                     dict(
                         code=code,
                         executionId=id_,
+                        **({"backgroundClick": True} if background_click_only.get() else {}),
                         **({"clearBaselines": True} if clear_tree_baselines.get() else {}),
                         **({"activityScope": activity_scope} if activity_scope is not None else {}),
                     ),
@@ -848,7 +850,7 @@ class ExecutionSession:
         ]
         diagnostic_fields = (
             "receipts", "failure", "dragResults", "verification", "terminalDiagnostic", "terminalSuffixChars",
-            "captureNotices", "captureFloor", "observationBlocks", "observationContext",
+            "captureNotices", "captureFloor", "observationBlocks", "observationContext", "backgroundClick",
         )
         result["_meta"] = {
             **result.get("_meta", {}),

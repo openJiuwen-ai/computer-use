@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from mcp.types import TextContent
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
 from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_content
@@ -20,6 +21,7 @@ from openjiuwen.core.runner.runner import Runner
 from computer_use.browser.schema import input_schema as browser_input_schema
 from computer_use.browser.schema import normalize_action
 from computer_use.protocol.primitives import is_exact_type
+from computer_use_mcp.background_click import request as background_click_request
 from computer_use_mcp.browser import TOOL_NAME as BROWSER_TOOL
 from computer_use_mcp.browser import description as browser_description
 from computer_use_mcp.instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, input_description
@@ -622,9 +624,15 @@ class ComputerUseToolkit:
         arguments = {"kind": inputs.get("kind")} if name == BROWSER_TOOL else inputs
         self.emit("tool_call", {"name": name, "arguments": arguments})
         pause = self._pause if name in ("computer_use", BROWSER_TOOL) else None
+        constrained = False
         if pause is not None and not self.connection.turn_stopped:
             try:
-                advisory = await pause.wait(self.emit)
+                constrained = (
+                    name == "computer_use" and self.config.background_clicks and isinstance(inputs, dict)
+                    and self.connection.supports_background_click()
+                    and background_click_request(inputs.get("code")) is not None and await pause.busy()
+                )
+                advisory = None if constrained else await pause.wait(self.emit)
             except asyncio.CancelledError:
                 self.emit(
                     "tool_cancelled",
@@ -638,6 +646,8 @@ class ComputerUseToolkit:
         started = time.monotonic()
         try:
             options = {"before_dispatch": dispatch} if dispatch is not None else {}
+            if constrained:
+                options["background_click"] = True
             result = await self.connection.call(name, inputs, **options)
         except asyncio.CancelledError:
             effect = "none" if dispatch is not None and not dispatch.sent else "possible"
@@ -651,6 +661,12 @@ class ComputerUseToolkit:
             self._record_gui_sample(sample_gui and effect == "possible", inputs, started, None)
             raise
         completed = time.monotonic()
+        if constrained:
+            outcome = (result.meta or {}).get("computer-use", {}).get("backgroundClick")
+            self.emit("desktop_background_click", {"outcome": outcome or "unknown"})
+            if outcome == "deferred" and not self.connection.turn_stopped:
+                advisory = await pause.wait_after_activity(self.emit)
+                result.content.append(TextContent(type="text", text=advisory))
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         self._record_gui_sample(sample_gui, inputs, started, raw)
         if name == BROWSER_TOOL:

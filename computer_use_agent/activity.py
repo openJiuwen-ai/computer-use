@@ -130,6 +130,10 @@ class DesktopPause:
     def _sample(self):
         return self._probe(), time.monotonic()
 
+    async def busy(self):
+        idle = await self._idle()
+        return idle is not None and idle < _ACTIVE_WITHIN
+
     async def wait(self, emit):
         """Return a model advisory when user activity supersedes the pending call."""
         idle = await self._idle()
@@ -141,6 +145,11 @@ class DesktopPause:
         if idle >= _ACTIVE_WITHIN:
             return None
 
+        return await self.wait_after_activity(emit)
+
+    async def wait_after_activity(self, emit):
+        """Retain the same five-second quiet period after a constrained plan declined the click."""
+        idle = 0.0
         emit("desktop_paused", {})
         deadline = time.monotonic() + _MAX_WAIT
         while idle is not None and idle < _RESUME_AFTER:
