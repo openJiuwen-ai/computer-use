@@ -1,4 +1,4 @@
-"""Share pixel sampling between explicit waits and active decisions. Intermediate observations never enter the transcript."""
+"""Share pixel sampling across waits and decisions without recording intermediate observations."""
 
 import asyncio
 import re

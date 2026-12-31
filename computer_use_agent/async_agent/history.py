@@ -118,7 +118,7 @@ def web_history(messages, observation):
         if needs_base:
             needs_base = False
             continue
-        if i + 1 < len(messages) and '"cursor"' in str(messages[i+1]["content"]):
+        if i + 1 < len(messages) and '"cursor"' in str(messages[i + 1]["content"]):
             continue
         result[i] = brief_web(messages[i], parsed)
     return result

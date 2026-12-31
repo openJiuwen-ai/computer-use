@@ -46,7 +46,8 @@ def stable(view):
     messages = [{"role": "system", "content": PROOF}]
     browser = getattr(view.frame, "web", None) is not None
     for msg in view.messages[1:]:
-        if browser and (parsed := web_state(msg)):
+        parsed = web_state(msg) if browser else None
+        if parsed:
             msg = brief_web(msg, parsed, review=True)
         parts = msg["content"]
         if msg["role"] == "assistant":

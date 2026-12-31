@@ -182,8 +182,11 @@ class BrowserSession:
         self._handoff: _Handoff | None = None
         self._closed = False
 
-    def _subscribe(self, snapshot, records, final, ref):
-        if self._closed or self._handoff or self._config["endpoint"] or not self._adapter:
+    def subscribe_scene(self, snapshot, records, final, ref):
+        """Return a cancellable scene check for an active, privately owned browser."""
+        if self._closed or self._handoff:
+            return None
+        if self._config["endpoint"] or not self._adapter:
             return None
         return self._computer.subscribe(self._adapter.wait_scene(snapshot, records, final=final, ref=ref))
 

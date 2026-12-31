@@ -112,7 +112,7 @@ class BrowserWorker:
     async def wait_scene(self, snapshot, *, records=False, final=False, ref=None):
         if self._closing or self.borrowed or not self._session:
             return False
-        future = self._session._subscribe(snapshot, records, final, ref)
+        future = self._session.subscribe_scene(snapshot, records, final, ref)
         return await asyncio.wrap_future(future) if future is not None else False
 
     async def drain(self):

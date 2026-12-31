@@ -19,6 +19,11 @@ from computer_use_agent.async_agent.device import Device
 from computer_use_agent.turn_updates import turn_updates
 
 
+class LiveScreen(Screen):
+    def latest_image(self):
+        return self.image
+
+
 class SceneTests(unittest.IsolatedAsyncioTestCase):
     def test_answer_scope_never_relaxes_actions_or_conditional_facts(self):
         from computer_use_agent.async_agent.web import answer_scope
@@ -50,8 +55,7 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
             await agent.aclose()
 
     async def test_desktop_change_discards_even_a_late_click(self):
-        screen = Screen()
-        screen.latest_image = lambda: screen.image
+        screen = LiveScreen()
         observations = []
 
         async def model(request):
@@ -140,8 +144,7 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actions, ["navigate", "snapshot"])
 
     async def test_small_edit_waits_for_completion_but_rejects_old_click(self):
-        screen = Screen()
-        screen.latest_image = lambda: screen.image
+        screen = LiveScreen()
         finished = []
 
         async def model(request):
@@ -162,8 +165,7 @@ class SceneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(screen.sent, [])
 
     async def test_late_desktop_handoff_blocks_entire_batch(self):
-        screen = Screen()
-        screen.latest_image = lambda: screen.image
+        screen = LiveScreen()
         data = BytesIO()
         Image.new("RGB", (64, 32), "white").save(data, "JPEG")
 

@@ -28,8 +28,10 @@ def test_post_click_scope():
         web = WebSession()
         web.worker = AsyncMock(borrowed=False)
         key = "b" * 32
+
         def click(ref):
             return json.dumps({"kind": "click", "target": {"by": "ref", "snapshotId": key, "ref": ref}})
+
         web.worker.call.return_value = {"status": "error", "reason": "target_obscured",
                                         "obstruction": {"ref": "e3", "snapshotId": key}}
         await web.call(click("e1"))
