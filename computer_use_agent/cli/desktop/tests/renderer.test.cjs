@@ -358,7 +358,7 @@ test("desktop pickers show choices without technical summaries or idle instructi
     assert.deepEqual(actions(popup()), ["back", "run-foreground", "run-background"]);
     assert.match(popup(), language === "en" ? /Responds in real time/ : /实时响应你的指令/);
     assert.match(popup(), language === "en" ? /Works independently/ : /尽可能在后台独立执行/);
-    assert.match(popup(), /data-act="run-background"[^>]*class="option execution-choice on"|class="option execution-choice on"[^>]*data-act="run-background"/);
+    assert.match(popup(), /data-act="run-foreground"[^>]*class="option execution-choice on"|class="option execution-choice on"[^>]*data-act="run-foreground"/);
     assert.equal(capabilityText(capabilities), "");
     assert.match(capabilityText({ ...capabilities, vision: "unsupported" }), /截图|screenshot/i);
     assert.match(capabilityText({ ...capabilities, images: "inline" }), /慢|slow/i);
@@ -723,6 +723,35 @@ test("diagnostic detail is developer only, including copied replies", () => {
     const task = new PanelTask("1", { kind: "text" });
     task.receive({ type: "done", text: "answer", detail: "internal detail" });
     assert.equal(task.reply, dev ? "answer\ninternal detail" : "");
+  }
+});
+
+test("release desktop displays the observation failure and dispatch warning without private detail", () => {
+  const text = "读取桌面超时。已派发的操作可能生效，请核对窗口。";
+  for (const language of ["zh-CN", "en-US"]) {
+    const { configure, PanelTask } = panel(false, true, false, { navigator: { platform: "MacIntel", language } });
+    configure({ type: "status", asyncAgent: true, configured: true });
+    const task = new PanelTask("1", { kind: "text" });
+    task.receive({ type: "error", text, detail: "private" });
+    assert.equal(task.reply, language === "zh-CN" ? text :
+      "Reading the desktop timed out. Actions already sent may have taken effect. Check the window.");
+  }
+});
+
+test("release distinguishes a realtime server queue error from a local queue error", () => {
+  const warnings = [
+    ["实时模型服务端报告队列已满。会话已中断，重试前请核对桌面。",
+      "The realtime model server reported a full queue. The session ended. Check the desktop before retrying."],
+    ["CUA 本地队列已满，会话已中断。", "The local CUA queue is full. The session ended."],
+  ];
+  for (const language of ["zh-CN", "en-US"]) {
+    const { configure, PanelTask } = panel(false, true, false, { navigator: { platform: "MacIntel", language } });
+    configure({ type: "status", asyncAgent: true, configured: true });
+    for (const [text, english] of warnings) {
+      const task = new PanelTask("1", { kind: "voice" });
+      task.receive({ type: "error", text, detail: "private" });
+      assert.equal(task.reply, language === "zh-CN" ? text : english);
+    }
   }
 });
 
@@ -1449,6 +1478,37 @@ test("the desktop agent shows replies and allows a typed supplement alongside St
   assert.match(ui.formattedReply(task.reply), /&lt;a&gt;回答/);
   assert.doesNotMatch(ui.releaseTask(), /<a>/);
   assert.match(ui.releaseTask(), /data-act="copy"/);
+});
+
+test("DashScope realtime shows the session outcome for the original desktop task", () => {
+  const models = [
+    { id: "qwen", mode: "realtime", protocol: "realtime", provider: "dashscope" },
+    { id: "gpt", mode: "realtime", protocol: "realtime", provider: "openai" },
+    { id: "chat", mode: "normal", protocol: "chat_completions", provider: "dashscope" },
+  ];
+  for (const executionMode of ["foreground", "background"]) {
+    const p = panel(false, true);
+    const select = modelId => p.configure({ type: "status", asyncAgent: true, executionMode, models, modelId });
+    for (const [event, label] of [
+      [{ type: "cancelled" }, "已停止"],
+      [{ type: "done", outcome: "stopped" }, "已停止"],
+      [{ type: "done", outcome: "unverified" }, "结果未核实"],
+      [{ type: "error" }, "会话异常"],
+      [{ type: "done", outcome: "completed" }, "已完成"],
+    ]) {
+      for (const id of ["qwen", "gpt", "chat"]) {
+        select(id);
+        const task = new p.PanelTask("1", { kind: "text" });
+        p.setTask(task);
+        select(id === "qwen" ? "gpt" : "qwen");
+        task.receive(event);
+        const expected = id === "qwen" || ["stopped", "completed"].includes(event.outcome) ? label : "未完成";
+        const row = p.releaseTask();
+        assert.match(row, new RegExp('role="status">' + expected + "</span>"));
+        assert.equal(row.includes("idle-dot"), expected === "已停止");
+      }
+    }
+  }
 });
 
 test("background holds the tool title until another call, stop or completion", () => {

@@ -14,7 +14,24 @@ PCM = base64.b64encode(b"\x00\x10" * 1600).decode()
 class Peer:
     def __init__(self, monkeypatch):
         pytest.importorskip("websockets.asyncio.client")
+        from computer_use_agent.realtime import DashScopeRealtime
+
+        # The wire format intentionally has no flag distinguishing a continuation
+        # from an ordinary decision. Observe the real request without rewriting it.
+        original = DashScopeRealtime.continue_receipts
+
+        async def continuing(session):
+            self._continuing = True
+            try:
+                await original(session)
+            finally:
+                self._continuing = False
+
+        monkeypatch.setattr(DashScopeRealtime, "continue_receipts", continuing)
         self.on_request = None
+        self.on_continuation = self.request_image
+        self.continuations = []
+        self._continuing = False
         self.incoming = asyncio.Queue()
         self.outgoing = []
         self.requests = asyncio.Queue()
@@ -47,6 +64,10 @@ class Peer:
     async def close(self):
         self.closed = True
 
+    def request_image(self):
+        self.reply("response.text.delta", delta="Waiting for image")
+        self.complete(usage={"input_tokens": 20, "output_tokens": 2})
+
     async def send(self, data):
         item = json.loads(data)
         self.outgoing.append(item)
@@ -57,12 +78,16 @@ class Peer:
         elif item["type"] == "input_audio_buffer.clear":
             self.reply("input_audio_buffer.cleared")
         elif item["type"] == "response.create":
+            if self._continuing:
+                self.continuations.append(item)
+                self.on_continuation()
+                return
             self.requests.put_nowait(item)
             if self.on_request:
                 self.on_request()
 
     def visible_tools(self):
-        latest = next(m["session"] for m in reversed(self.outgoing) if m.get("session", {}).get("tools"))
+        latest = next(m["session"] for m in reversed(self.outgoing) if "tools" in m.get("session", {}))
         return {tool["function"]["name"] for tool in latest["tools"]}
 
     def outputs(self):

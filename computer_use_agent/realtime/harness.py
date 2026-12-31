@@ -67,13 +67,21 @@ class RealtimeTurn:
         self.pending = deque()
         self.failure = None
         self.stopped = asyncio.Event()
+        follow = getattr(vision, "follow", None)
+        self.prepare = None
+        background = getattr(args, "input_mode", None) == "background"
+        if background:
+            from .background import BackgroundCommands
+
+            commands = BackgroundCommands(follow)
+            self.prepare, follow = commands.prepare, commands.observed
         self.client_id = uuid4().hex
         model = Model(
             model_client_config=ModelClientConfig(client_provider=_PROVIDER, client_id=self.client_id),
             model_config=ModelRequestConfig(model=args.model),
         )
         config = AgentConfig(
-            allow_global_input=args.allow_global_input,
+            allow_global_input=args.allow_global_input and not background,
             routing=RoutingConfig(enabled=False),
         )
         self.agent = create_agent(
@@ -97,7 +105,7 @@ class RealtimeTurn:
 
         self.executor = DesktopExecutor(
             self.agent.toolkit,
-            follow_window=getattr(vision, "follow", None),
+            follow_window=follow,
             metrics=metrics,
             on_dispatch=before_dispatch,
             check_target=check_target,
@@ -160,7 +168,7 @@ class RealtimeTurn:
         return self.task.final_results
 
     async def _decision(self):
-        actions = await self.task.next_calls(self.runtime, self.remaining, self._check_active)
+        actions = await self.task.next_calls(self.runtime, self.remaining, self._check_active, prepare=self.prepare)
         if not actions:
             return AssistantMessageChunk(content=self.task.message or "结果未核实。", finish_reason="stop")
         if any(call.name not in {tool.name for tool in self.executor.tools} for call in actions):

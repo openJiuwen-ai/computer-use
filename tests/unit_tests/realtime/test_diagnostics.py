@@ -5,10 +5,10 @@
 import asyncio
 import json
 import os
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from peer import Peer
+from peer import Peer, stream_fixture
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.frames import Close
@@ -17,6 +17,7 @@ from websockets.http11 import Response as HTTPResponse
 from computer_use_agent.cli import realtime, realtime_ui
 from computer_use_agent.realtime import diagnostics
 from computer_use_agent.realtime.session import Response
+from computer_use_agent.realtime.wire_diagnostics import WireDiagnostics
 
 PRIVATE = "sensitive_marker"
 
@@ -66,16 +67,249 @@ def panel_error(*, dev=True):
 @pytest.mark.parametrize("kind", ["error", "response.failed", "response.done"])
 @pytest.mark.usefixtures("panel_protocol")
 def test_panel_service_failure_has_one_safe_reference(connect, kind, tmp_path):
-    service = {"code": "context_length_exceeded", "message": PRIVATE}
+    service = {"code": "context_length_exceeded", "type": "invalid_request_error", "message": PRIVATE}
     response = {"status": "failed", "status_details": {"error": service}}
     event = {"error": service} if kind == "error" else {"response": response}
     connect(json.dumps({"type": kind, **event}))
     message = panel_error()
     record = single_record(tmp_path, message)
     assert record["provider_code"] == "context_length_exceeded"
+    assert record["error_source"] == "model_server"
     assert record["event"] == kind
     assert record["provider"] == "dashscope"
     assert "上下文" in message
+    assert record["provider_error"]["type"] == "invalid_request_error"
+    assert record["wire"]["reference"] == "absent"
+    assert record["wire"]["sent"]["response.create"] == 1
+    assert record["wire"]["received"]["input_audio_buffer.committed"] == 1
+
+
+@pytest.mark.usefixtures("panel_protocol")
+@pytest.mark.parametrize("kind", ["error", "response.failed", "response.done"])
+def test_server_queue_full_names_the_source_without_replaying_or_disclosing(connect, kind, tmp_path):
+    error = {"type": "invalid_request_error", "message": f"Queue overflow {PRIVATE}"}
+    response = {"status": "failed", "status_details": {"error": error}}
+    fields = {"error": error} if kind == "error" else {"response": response}
+    connect(json.dumps({"type": kind, **fields}))
+    message = panel_error(dev=False)
+    assert "实时模型服务端报告队列已满" in message and "会话已中断" in message
+    (path,) = (tmp_path / "realtime").glob("*.jsonl")
+    raw = path.read_text()
+    assert PRIVATE not in raw + message
+    record = json.loads(raw)
+    assert record["error_source"] == "model_server" and record["failure_kind"] == "queue_overflow"
+    assert record["provider_code"] == "invalid_request_error" and record["event"] == kind
+    assert record["wire"]["sent"]["response.create"] == 1
+
+
+def test_server_queue_full_cli_preserves_code(connect, tmp_path, capsys):
+    error = {"type": "invalid_request_error", "message": f"Input queue is full {PRIVATE}"}
+    connect(json.dumps({"type": "error", "error": error}))
+    assert realtime.cli(["--task", PRIVATE]) == 1
+    output = capsys.readouterr().err
+    record = single_record(tmp_path, output)
+    assert "server" in output and "queue" in output and "invalid_request_error" in output
+    assert record["failure_kind"] == "queue_overflow"
+
+
+def test_queue_error_keeps_prior_desktop_failure_separate(connect, tmp_path):
+    metrics = realtime.RealtimeMetrics()
+    metrics.failure_kind = "invalid_request"
+    connect(json.dumps({"type": "error", "error": {"code": "queue_full"}}))
+    with pytest.raises(diagnostics.ServiceError):
+        asyncio.run(realtime.run_turn(realtime.parse_args(["--task", PRIVATE]), metrics))
+    row = single_record(tmp_path, metrics.diagnostic_id)
+    assert row["failure_kind"] == "queue_overflow" and row["desktop_failure_kind"] == "invalid_request"
+
+
+@pytest.mark.usefixtures("panel_protocol")
+def test_local_queue_full_does_not_blame_the_server(connect, tmp_path):
+    connect(asyncio.QueueFull(PRIVATE))
+    message = panel_error()
+    record = single_record(tmp_path, message)
+    assert "CUA 本地" in message and "服务端" not in message
+    assert record["error_source"] == "cua" and record["failure_kind"] == "queue_overflow"
+    assert "provider_error" not in record
+
+
+@pytest.mark.usefixtures("panel_protocol")
+def test_local_speech_backlog_is_logged_as_an_error_instead_of_user_stop(monkeypatch, tmp_path):
+    peer, stream, emit, events = stream_fixture(monkeypatch)
+
+    async def run():
+        async with asyncio.timeout(5):
+            await emit("start", kind="text", text=PRIVATE, listening=True)
+            await peer.requests.get()
+            await emit("speech_start", utterance=PRIVATE)
+            for _ in range(stream.speech.media.maxsize):
+                await emit("speech_audio", utterance=PRIVATE, pcm="YWI=")
+
+    asyncio.run(run())
+    assert events[-1]["type"] == "error" and "CUA 本地" in events[-1]["text"]
+    (path,) = (tmp_path / "logs" / "realtime").glob("*.jsonl")
+    row = json.loads(path.read_text())
+    assert row["outcome"] == "error" and row["error_source"] == "cua"
+    assert row["failure_kind"] == "queue_overflow" and "provider_error" not in row
+
+
+def test_invalid_request_alone_is_not_a_queue_overflow():
+    error = diagnostics.ServiceError({"type": "error", "error": {"type": "invalid_request_error"}})
+    assert "队列" not in error.message and "invalid_request_error" in error.message
+    assert "failure_kind" not in diagnostics._fields(error)
+
+
+@pytest.mark.parametrize("mode", ["foreground", "background"])
+@pytest.mark.parametrize("provider", ["dashscope", "openai"])
+def test_delayed_service_error_correlates_only_a_client_reference(monkeypatch, tmp_path, mode, provider):
+    from computer_use_agent.async_agent import agent
+    from computer_use_agent.async_agent.tests.fixtures_async import Screen
+
+    if mode == "background":
+        pytest.importorskip("openjiuwen")
+    monkeypatch.setenv("OPENAI_REALTIME_API_KEY", "local")
+    monkeypatch.setattr(agent, "Runtime", Mock(return_value=Screen()))
+    peer, stream, emit, events = stream_fixture(monkeypatch, provider=provider)
+    stream.input_mode = mode
+    stream.allow_global_input = mode == "foreground"
+    initial = {}
+
+    def fail():
+        initial.update(next(e for e in peer.outgoing if e["type"] == "session.update"))
+        error = {
+            "type": "invalid_request_error",
+            "code": PRIVATE,
+            "message": f"Invalid modalities: {PRIVATE}",
+            "param": "session.modalities",
+            "event_id": initial["event_id"],
+        }
+        peer.reply("error", error=error, event_id=peer.outgoing[-1]["event_id"])
+
+    async def run():
+        peer.on_request = fail
+        async with asyncio.timeout(10):
+            await emit("start", kind="text", text=PRIVATE)
+            await stream.job
+
+    asyncio.run(run())
+    assert events[-1]["type"] == "error" and peer.closed
+    (path,) = (tmp_path / "logs" / "realtime").glob("failure-*.jsonl")
+    raw = path.read_text()
+    assert PRIVATE not in raw + str(events)
+    assert all(event["event_id"] not in raw for event in peer.outgoing)
+    row = json.loads(raw)
+    assert row["execution_mode"] == mode and row["input_kind"] == "text"
+    assert row["provider_error"]["param"] == "session.modalities"
+    assert row["provider_error"]["code"] == "unknown"
+    wire = row["wire"]
+    assert wire["reference"] == "matched" and wire["related"]["seq"] == 1
+    assert wire["related"]["type"] == "session.update"
+    assert wire["recent"][-1]["type"] == "response.create"
+    if provider == "openai":
+        assert wire["recent"][1]["item_type"] == "input_text"
+        assert "input_audio_buffer.commit" not in wire["sent"]
+
+
+def test_rejected_commit_distinguishes_tool_receipt_from_last_image(monkeypatch, tmp_path):
+    from computer_use_agent.async_agent import agent
+    from computer_use_agent.async_agent.tests.fixtures_async import Screen
+
+    screen = Screen()
+    monkeypatch.setattr(agent, "Runtime", Mock(return_value=screen))
+    peer, stream, emit, events = stream_fixture(monkeypatch)
+    stream.input_mode = "foreground"
+    stream.allow_global_input = True
+    send = peer.send
+
+    async def reject(data):
+        event = json.loads(data)
+        if event["type"] == "input_audio_buffer.commit" and screen.sent:
+            receipt = next(e for e in peer.outgoing if e["type"] == "conversation.item.create")
+            peer.reply("error", error={"event_id": receipt["event_id"], "message": "Invalid call_id " + PRIVATE})
+            return
+        await send(data)
+
+    async def run():
+        peer.send = reject
+        peer.on_request = lambda: peer.complete(("computer_use", PRIVATE, {"commands": "key enter"}))
+        async with asyncio.timeout(5):
+            await emit("start", kind="text", text=PRIVATE)
+            await stream.job
+
+    asyncio.run(run())
+    assert screen.sent == ["key enter"] and events[-1]["type"] == "error"
+    (path,) = (tmp_path / "logs" / "realtime").glob("failure-*.jsonl")
+    raw = path.read_text()
+    assert PRIVATE not in raw and "key enter" not in raw
+    row = json.loads(raw)
+    assert row["provider_error"]["message_hint"] == "call_id"
+    trace = row["wire"]
+    assert trace["sent"]["input_audio_buffer.commit"] == 2
+    assert trace["received"]["input_audio_buffer.committed"] == 1
+    assert trace["related"]["item_type"] == "function_call_output"
+    assert trace["recent"][-1]["type"] == "input_audio_buffer.commit"
+    assert any(item["type"] == "input_image_buffer.append" for item in trace["recent"])
+
+
+def test_wire_correlation_is_bounded_and_never_guesses_from_server_event_id():
+    wire = WireDiagnostics()
+    for index in range(140):
+        entry = wire.sending({"type": "input_audio_buffer.append", "event_id": f"{PRIVATE}{index}"}, 100)
+        wire.sent(entry)
+    wire.received(PRIVATE)
+    current = wire.sending({"type": "response.create", "event_id": PRIVATE}, 50)
+
+    def failure(**fields):
+        return diagnostics.ServiceError({"event_id": PRIVATE, "type": "error", "error": fields}, wire)
+
+    error = failure(param=PRIVATE, type=PRIVATE, message=PRIVATE, code=PRIVATE)
+    assert error.wire["reference"] == "absent" and "related" not in error.wire
+    assert PRIVATE not in json.dumps(diagnostics._fields(error))
+    assert len(error.wire["recent"]) == 24
+    assert error.wire["sent"] == {"input_audio_buffer.append": 140}
+    assert failure(event_id=PRIVATE + "0").wire["reference"] == "unmatched"
+    assert failure(event_id=[PRIVATE]).wire["reference"] == "absent"
+    pending = failure(event_id=PRIVATE)
+    wire.sent(current)
+    assert pending.wire["related"]["seq"] == 141 and not pending.wire["related"]["sent"]
+    assert not pending.wire["recent"][-1]["sent"]
+
+
+def test_late_service_error_reports_the_already_confirmed_outcome(monkeypatch, tmp_path):
+    from computer_use_agent.async_agent import agent
+    from computer_use_agent.async_agent.tests.fixtures_async import Screen
+
+    monkeypatch.setattr(agent, "Runtime", Mock(return_value=Screen()))
+    peer, stream, emit, events = stream_fixture(monkeypatch)
+    stream.input_mode = "foreground"
+    stream.allow_global_input = True
+    send = peer.send
+
+    async def reject_final_receipt(data):
+        await send(data)
+        event = json.loads(data)
+        if event.get("item", {}).get("call_id") == PRIVATE:
+            peer.reply("error", error={"type": "invalid_request_error", "event_id": event["event_id"]})
+            await asyncio.sleep(0)
+
+    async def run():
+        peer.send = reject_final_receipt
+        async with asyncio.timeout(5):
+            await emit("start", kind="text", text=PRIVATE)
+            await peer.requests.get()
+            peer.complete(("computer_use", "action", {"commands": "key tab"}))
+            await peer.requests.get()
+            peer.complete(("finish_task", PRIVATE, {"status": "completed", "message": "OK", "evidence": "FRAME: OK"}))
+            await stream.job
+
+    asyncio.run(run())
+    assert events[-1]["type"] == "error"
+    (path,) = (tmp_path / "logs" / "realtime").glob("failure-*.jsonl")
+    raw = path.read_text()
+    assert PRIVATE not in raw
+    row = json.loads(raw)
+    assert row["outcome"] == "error" and row["outcome_before_error"] == "completed"
+    assert row["wire"]["related"]["item_type"] == "function_call_output"
+    assert row["wire"]["received"]["input_audio_buffer.committed"] == 2
 
 
 @pytest.mark.usefixtures("panel_protocol")

@@ -17,7 +17,9 @@ from .executor import UserStopped
 from .report import FAILURE_KINDS
 
 # Provider messages and even arbitrary string-valued codes can echo request data.
+_QUEUE_CODES = {"queue_overflow", "queue_full", "QueueOverflow", "QueueFull"}
 _CODES = {
+    *_QUEUE_CODES,
     "context_length_exceeded",
     "input_too_long",
     "invalid_request_error",
@@ -42,6 +44,48 @@ _CODES = {
     "ServiceUnavailable",
     "ModelNotFound",
 }
+_PARAMS = {
+    "audio",
+    "image",
+    "call_id",
+    "item",
+    "item.call_id",
+    "item.type",
+    "item.output",
+    "item.content",
+    "session",
+    "session.modalities",
+    "session.audio",
+    "session.instructions",
+    "session.tools",
+    "session.turn_detection",
+    "session.input_audio_format",
+    "session.tool_choice",
+    "response",
+    "response.instructions",
+    "response.tools",
+    "response.tool_choice",
+    "response.modalities",
+    "input_audio_buffer",
+    "input_image_buffer",
+}
+_MESSAGE_HINTS = {
+    "queue_overflow": ("queue overflow", "queue is full", "queue full", "队列已满", "队列溢出"),
+    "empty_audio": ("buffer too small", "empty audio", "audio buffer is empty", "buffer is empty"),
+    "active_response": ("active response", "response in progress"),
+    "call_id": ("call_id", "call id"),
+    "tool_output": ("function_call_output", "function call output", "tool output"),
+    "audio_commit": ("input_audio_buffer.commit", "commit audio", "committing input audio"),
+    "image_buffer": ("input_image_buffer", "image buffer"),
+    "audio_buffer": ("input_audio_buffer", "audio buffer"),
+    "context_length": ("context length", "input token limit", "context_length"),
+    "payload_size": ("too large", "size limit", "exceeds the maximum"),
+    "rate_limit": ("rate limit", "too many requests"),
+    "image": ("image", "jpeg", "图片"),
+    "audio": ("audio", "音频"),
+    "tools": ("function call", "tool"),
+    "modalities": ("modalities",),
+}
 _VISION_REASONS = {
     "No visible windows for the selected application": "no_visible_windows",
     "The selected window did not provide a screenshot": "missing_window_image",
@@ -56,6 +100,9 @@ _CAPTURE_CLASSES = (ComputerUseError, PermissionError, TimeoutError, OSError, Ru
 _CAPTURE_REASONS = {
     *_VISION_REASONS.values(),
     "capture_failed",
+    "missing_desktop_image",
+    "missing_tree",
+    "observation_unavailable",
     "no_foreground_window",
     "panel_foreground",
     "window_list_unavailable",
@@ -110,6 +157,9 @@ _COUNTS = (
     "frames_sent",
     "tool_calls",
     "responses",
+    "receipt_continuations",
+    "input_boundaries",
+    "continuations_with_calls",
     "input_tokens",
     "last_input_tokens",
     "peak_input_tokens",
@@ -152,13 +202,30 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
+def _provider_error(error):
+    # A provider can quote arbitrary user input even in a parameter name. Emit fixed labels only.
+    param = error.get("param")
+    message = error.get("message")
+    text = message[:2048].lower() if isinstance(message, str) else ""
+    hint = next((key for key, words in _MESSAGE_HINTS.items() if any(word in text for word in words)), "unknown")
+    code = error.get("code")
+    return {
+        "type": _code(error.get("type")),
+        "code": code if code in ("COMMON_ERROR", "unknown_parameter", "missing_required_parameter") else _code(code),
+        "param": param if isinstance(param, str) and param in _PARAMS else "unknown",
+        "message_hint": hint,
+    }
+
+
 class ServiceError(RuntimeError):
     """Only retain protocol categories from an unsuccessful service event."""
 
-    def __init__(self, event):
+    def __init__(self, event, wire=None):
         response = _mapping(event.get("response")) or event
         details = _mapping(response.get("status_details"))
-        error = _mapping(event.get("error") or details.get("error") or response.get("error"))
+        error = _mapping(event.get("error")) or _mapping(details.get("error")) or _mapping(response.get("error"))
+        self.provider_error = _provider_error(error or response)
+        self.wire = wire.snapshot(error.get("event_id")) if wire is not None else None
         kind = event.get("type")
         self.event = kind if kind in ("error", "response.failed", "response.done") else "unknown"
         self.code = _code(
@@ -166,10 +233,14 @@ class ServiceError(RuntimeError):
         )
         status = response.get("status")
         self.status = status if status in ("failed", "incomplete", "cancelled") else "unknown"
-        super().__init__(f"Realtime error: {self.code}")
+        self.queue_overflow = self.code in _QUEUE_CODES or self.provider_error["message_hint"] == "queue_overflow"
+        description = "reported a full queue" if self.queue_overflow else "returned an error"
+        super().__init__(f"Realtime model server {description} ({self.code}).")
 
     @property
     def message(self):
+        if self.queue_overflow:
+            return "实时模型服务端报告队列已满。会话已中断，重试前请核对桌面。"
         if self.code in ("context_length_exceeded", "input_too_long", "InputTokenExceeded"):
             return "实时模型上下文超出限制。"
         if self.code in ("rate_limit_exceeded", "Throttling", "429"):
@@ -192,6 +263,15 @@ def vision_error(error):
     return "capture_failed"
 
 
+class DesktopReadError(RuntimeError):
+    """Only the controlled reason and real input count cross the panel boundary."""
+
+    def __init__(self, reason, dispatch_count):
+        self.reason = vision_error(reason)
+        self.dispatch_count = dispatch_count
+        super().__init__(self.reason)
+
+
 def capture_failure(stage, error):
     """Only fixed stages, exception base types and reason codes can enter the local log."""
     category = next((cls.__name__ for cls in _CAPTURE_CLASSES if isinstance(error, cls)), "Exception")
@@ -200,6 +280,8 @@ def capture_failure(stage, error):
 
 def _stage(error):
     # Classify known frame names only. No source lines, locals, paths or traceback dumps.
+    if isinstance(error, DesktopReadError):
+        return "capture"
     stage = "session"
     frame = error.__traceback__
     while frame:
@@ -210,8 +292,24 @@ def _stage(error):
 
 
 def _fields(error):
+    if isinstance(error, asyncio.QueueFull):
+        return {"exception": "QueueFull", "error_source": "cua", "failure_kind": "queue_overflow"}
+    if isinstance(error, DesktopReadError):
+        return {"exception": "DesktopReadError", "reason": error.reason, "dispatch_count": error.dispatch_count}
     if isinstance(error, ServiceError):
-        return {"exception": "ServiceError", "event": error.event, "provider_code": error.code, "status": error.status}
+        fields = {
+            "exception": "ServiceError",
+            "error_source": "model_server",
+            "event": error.event,
+            "provider_code": error.code,
+            "provider_error": error.provider_error,
+            "status": error.status,
+        }
+        if error.queue_overflow:
+            fields["failure_kind"] = "queue_overflow"
+        if error.wire is not None:
+            fields["wire"] = error.wire
+        return fields
     with suppress(ImportError):
         from websockets.exceptions import ConnectionClosed, InvalidStatus
 
@@ -248,6 +346,15 @@ def _record(error, metrics, args, *, outcome="error"):
     row = {"time": now.isoformat(timespec="milliseconds"), "id": key}
     if error is not None:
         row.update(stage=_stage(error), **_fields(error))
+        if metrics.outcome in ("completed", "answered", "blocked", "partial", "needs_input", "unverified"):
+            row["outcome_before_error"] = metrics.outcome
+    mode = getattr(args, "input_mode", None)
+    if mode in ("foreground", "background"):
+        row["execution_mode"] = mode
+    if getattr(args, "task", None) is not None:
+        row["input_kind"] = "text"
+    elif getattr(args, "audio", None) is not None:
+        row["input_kind"] = "audio"
     if outcome in {
         "completed",
         "answered",
@@ -261,7 +368,8 @@ def _record(error, metrics, args, *, outcome="error"):
     }:
         row["outcome"] = outcome
     if metrics.failure_kind in FAILURE_KINDS:
-        row["failure_kind"] = metrics.failure_kind
+        # The last desktop receipt can describe an earlier failure, independent of the terminal error.
+        row["desktop_failure_kind" if "error_source" in row else "failure_kind"] = metrics.failure_kind
     if metrics.vision_mode in {"auto", "pinned", "desktop", "off"}:
         row["vision_mode"] = metrics.vision_mode
     if metrics.vision_state in {"waiting", "capturing", "sent", "unavailable", "off"}:
@@ -309,7 +417,10 @@ async def failure_record(args, metrics):
     except (UserStopped, asyncio.CancelledError):
         if getattr(args, "panel", False):
             with suppress(Exception):
-                _record(None, metrics, args, outcome="cancelled")
+                if metrics.local_queue_full:
+                    _record(asyncio.QueueFull(), metrics, args)
+                else:
+                    _record(None, metrics, args, outcome="cancelled")
         raise
     except Exception as error:
         with suppress(Exception):

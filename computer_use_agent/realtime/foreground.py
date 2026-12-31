@@ -7,19 +7,21 @@ from contextlib import asynccontextmanager
 from io import BytesIO
 from time import monotonic
 
+from computer_use import ComputerUseError
 from PIL import Image
 
 from ..async_agent import operand
 from ..async_agent.agent import create_runtime, opened_runtime
 from ..async_agent.commands import click_line
 from ..async_agent.common import pack
-from ..async_agent.device import Device
+from ..async_agent.device import Device, IncompleteCapture
 from ..async_agent.journal import Journal
 from ..async_agent.react import command_instructions
 from ..async_agent.replies import output_lines
 from ..async_agent.wire import DeviceTrace
 from ..live.vision import MODEL_IMAGE, ActionVision, Frame, FrameSampler
 from ..outcome import execution_facts
+from .diagnostics import DesktopReadError
 from .executor import ToolReply
 from .report import DesktopReport
 from .runtime import SKIPPED
@@ -56,12 +58,17 @@ def _replay_key(lines):
     return tuple(click_line(line) for line in lines)
 
 
-def _progress(receipts, success, dispatched):
+def _progress(receipts, dispatched, *, success=None):
     actions = [
         {"intent": item["command"]["op"], "status": item["status"]}
         for item in receipts
         if item["status"] in {"requested", "dispatched", "verified"}
     ]
+    # Skips and actual SDK refusals can both have effect="none". Only the latter are failures.
+    failed = next((item for item in receipts if item["status"] != "not sent" and "effect" in item), None)
+    # A failed read or cancellation can interrupt execute before it returns a batch result.
+    if success is None:
+        success = failed is None
     progress = {
         "completion": "finished",
         "isError": not success,
@@ -69,10 +76,52 @@ def _progress(receipts, success, dispatched):
         "receiptCount": len(actions),
         "dispatchCount": dispatched,
     }
-    if not success:
-        failed = next(item for item in receipts if "effect" in item)
+    if not success and failed is not None:
         progress["failure"] = {"code": failed.get("code"), "effect": failed["effect"]}
     return progress
+
+
+def _usable_image(screenshot):
+    # With no AX bindings, the image must decode on the device's coordinate grid.
+    try:
+        with Image.open(BytesIO(screenshot.jpeg), formats=("JPEG",)) as image:
+            if image.size != (screenshot.width, screenshot.height):
+                return False
+            image.load()
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+class _ForegroundDevice(Device):
+    image_only_platforms = (*Device.image_only_platforms, "darwin")
+
+    def __init__(self, port, journal, cancelled, metrics):
+        super().__init__(port, journal, cancelled)
+        self.metrics = metrics
+
+    async def _observe(self, previous):
+        # An action and its receipt precede the read. Never re-enter execute to recover a frame.
+        retry = previous is not None
+        while True:
+            try:
+                view, state = await super()._observe(previous)
+                image_only = state.get("accessibility") == "unavailable"
+                if image_only and not await asyncio.to_thread(_usable_image, view.image):
+                    raise IncompleteCapture(view, "missing_desktop_image")
+                return view, state
+            except (ComputerUseError, RuntimeError, OSError, ValueError) as error:
+                # Runtime.observe wraps sampling exceptions. Classify the cause without its text.
+                cause = error.__cause__ if isinstance(error, RuntimeError) and error.__cause__ else error
+                if isinstance(error, IncompleteCapture):
+                    previous = error.view
+                    cause = error.reason
+                self.metrics.capture_failed("read", cause)
+                reason = self.metrics.last_vision_error
+                if not retry or reason in {"permission_required", "invalid_request"}:
+                    self.metrics.vision_status("unavailable")
+                    raise DesktopReadError(reason, self.issued) from error
+                retry = False
 
 
 @asynccontextmanager
@@ -82,7 +131,7 @@ async def foreground_turn(args, metrics, tool_started, checking):
     async with opened_runtime(port, cancelled):
         journal = Journal()
         journal.begin(DeviceTrace(args.profile.provider, args.model))
-        device = Device(port, journal, cancelled)
+        device = _ForegroundDevice(port, journal, cancelled, metrics)
         yield ForegroundTurn(device, args, metrics, tool_started, checking)
 
 
@@ -170,17 +219,29 @@ class ForegroundTurn:
         device = self.device
         previous, cut, issued = device.current, device.journal.cut, device.issued
         lines = output_lines(call.arguments["commands"])
-        success = await device.execute("realtime", self.number, previous, lines)
-        if early and device.issued > issued:
-            self.early.add(_replay_key(lines))
-        await device.settle_menu(previous)
-        events = device.journal.events(device.journal.cut, cut)
-        receipts = [event.value for event in events if event.kind == "receipt"]
-        local = {"execution_progress": _progress(receipts, success, device.issued - issued)}
+        try:
+            success = await device.execute("realtime", self.number, previous, lines)
+            if early and device.issued > issued:
+                self.early.add(_replay_key(lines))
+            await device.settle_menu(previous)
+        except (DesktopReadError, asyncio.CancelledError) as error:
+            receipts = self._receipts(cut)
+            facts = execution_facts({"execution_progress": _progress(receipts, device.issued - issued)})
+            if isinstance(error, asyncio.CancelledError):
+                self.report.stopped(facts)
+            else:
+                self.report.observation_failed(facts)
+            raise
+        receipts = self._receipts(cut)
+        local = {"execution_progress": _progress(receipts, device.issued - issued, success=success)}
         state = device.current.state()
         self.can_check_frame = success
-        self.readback = (state.get("tree", ""),) if success else ()
+        self.readback = (state.get("tree", ""),) if success and state.get("accessibility") != "unavailable" else ()
         self.report.returned(execution_facts(local), success, None, self.readback)
         content = pack({"success": success, "receipts": receipts, "observation": state})
         self.metrics.tool_result(content, content)
         return ToolReply(success, content, local)
+
+    def _receipts(self, cut):
+        journal = self.device.journal
+        return [event.value for event in journal.events(journal.cut, cut) if event.kind == "receipt"]

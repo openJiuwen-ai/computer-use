@@ -74,7 +74,7 @@ class DesktopTask:
         self.revision = 0
         self.final_results = {}
 
-    async def next_calls(self, runtime: "RealtimeRuntime", remaining, check_active=None):
+    async def next_calls(self, runtime: "RealtimeRuntime", remaining, check_active=None, *, prepare=None):
         """Both desktop protocols share speech revisions, retries, limits and final receipts."""
         while True:
             reply = await runtime.next_decision()
@@ -83,14 +83,20 @@ class DesktopTask:
             if runtime.revision != self.revision:
                 self.revision = runtime.revision
                 self.executor.new_goal()
-            handled = await self.review(
-                runtime,
-                reply.calls,
-                remaining=remaining,
-                final_frame=bool(runtime.vision and runtime.vision.final_observed),
-            )
-            if not handled:
-                return reply.calls
+            try:
+                calls = prepare(reply.calls) if prepare else reply.calls
+            except ValueError as error:
+                self._desktop_requested = True
+                await self._reject(runtime, reply.calls, "no_decision", str(error))
+            else:
+                handled = await self.review(
+                    runtime,
+                    calls,
+                    remaining=remaining,
+                    final_frame=bool(runtime.vision and runtime.vision.final_observed),
+                )
+                if not handled:
+                    return calls
             if self.outcome == "unverified" and await runtime.defer_limit(reply.calls):
                 self.outcome = None
                 continue
@@ -192,6 +198,9 @@ class DesktopTask:
             else:
                 return False
 
+        return await self._reject(runtime, calls, rejection, reason)
+
+    async def _reject(self, runtime, calls, rejection, reason):
         if self.corrections >= 2:
             self.outcome = "unverified"
             self.executor.report.rejected(rejection, self.corrections)

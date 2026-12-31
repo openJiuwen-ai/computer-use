@@ -11,7 +11,12 @@ from uuid import uuid4
 from . import config
 from .models import _CONNECTION_KEYS, ModelCatalog, SelectionError, credential
 
+DEFAULT_EXECUTION = "foreground"
 _CHANGED = "模型配置已被其他程序更改，请重新启动后再编辑。"
+
+
+def execution_fields(execution=DEFAULT_EXECUTION):
+    return {"executionMode": execution, "globalInput": execution == "foreground"}
 
 
 def _text(value, name, limit, *, required=False):
@@ -273,7 +278,7 @@ class ModelStore:
     def panel(self, selected):
         fields = {"manageModels": True}
         if self.desktop:
-            fields.update(asyncAgent=True, chatOnly=False, executionMode="background", globalInput=False)
+            fields.update(asyncAgent=True, chatOnly=False, **execution_fields())
         if not self.catalog:
             return dict(fields, defaultModel="", modelId="", models=[])
         result = self.catalog.panel(selected)

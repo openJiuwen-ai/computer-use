@@ -52,8 +52,11 @@ def test_ordinary_agent_is_lazy_scoped_and_resumable_in_the_same_panel(models, m
     switch = {"action": "switch_execution", "request": "mode", "executionMode": "background"}
 
     async def commands():
-        assert len(background) == 1 and not foreground
+        assert len(foreground) == 1 and not background
         assert sent[-1]["asyncAgent"]
+        assert sent[-1]["executionMode"] == "foreground" and sent[-1]["globalInput"]
+        yield switch
+        assert sent[-1]["success"]
         assert sent[-1]["executionMode"] == "background" and not sent[-1]["globalInput"]
         (panel,) = background
         toolkit = panel.agent.toolkit
@@ -249,6 +252,8 @@ def test_failed_switch_leaves_foreground_and_log_io_does_not_block_commands(mode
         raise RuntimeError("secret-model-diagnostic")
 
     async def commands():
+        yield {"action": "switch_execution", "request": "back", "executionMode": "background"}
+        assert sent[-1]["success"] and not sent[-1]["globalInput"]
         yield {"action": "switch_execution", "request": "front", "executionMode": "foreground"}
         # Changing models closes the standby session, so switching back must create a new one.
         yield {"action": "switch_model", "modelId": "other", "request": "change"}
@@ -311,6 +316,7 @@ def test_shared_deep_setting_preserves_both_sessions(models, monkeypatch):
 
     async def inputs():
         assert sent[-1]["reasoning"] == {"high": True, "fast": False}
+        yield command("switch_execution", executionMode="background")
         model = panels["background"].model
         assert model.model_config.extra_body == {"reasoning_effort": "high"}
         yield command("switch_execution", executionMode="foreground")
